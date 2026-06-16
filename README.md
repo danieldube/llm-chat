@@ -7,6 +7,7 @@ A Python CLI for local roleplay chat sessions powered by `llama.cpp` and OpenAI-
 - Structured roleplay prompt and character profile loading
 - Automatic `llama-server` startup and readiness checks
 - Console chat loop with reset and quit commands
+- **Character long-term memory**: Store facts in `roleplay/memories.md`, retrieved contextually per turn
 - Clear error messages with actionable hints
 - Verbose debug mode for troubleshooting
 - Project configured with modern `src/` layout and quality tooling defaults
@@ -35,6 +36,41 @@ llm-chat \
 ```
 
 Assets are loaded from the `roleplay/` directory by default.
+
+### Memory (Character Long-Term Facts)
+
+Add persistent character facts to `roleplay/memories.md`:
+
+```markdown
+# Background
+- Born in Berlin
+- Grew up in a coastal town
+- Loves reading mystery novels
+
+Her family moved to the city when she was 12.
+She has two younger siblings.
+
+# Career
+- Studied psychology at university
+- Works as a therapist
+```
+
+Memories are auto-loaded, indexed in `generated/memories.db`, and injected contextually into chat turns:
+
+```bash
+You> Where are you from?
+Character: A coastal town originally, actually...
+```
+
+**Configuration**:
+```bash
+llm-chat --memories /custom/path.md              # File location
+llm-chat --memory-top-k 10                       # Retrieve more facts (default: 5)
+llm-chat --memory-max-tokens 1200                # Token budget (default: 800)
+llm-chat --memory-db-path /tmp/memories.db       # Database location
+```
+
+Memory is optional; if `roleplay/memories.md` is missing, chat works normally.
 
 ### Verbose Mode
 
@@ -88,6 +124,19 @@ lsof -i :8080              # Check port
 cat generated/llama-server.log | tail -30  # View errors
 ```
 
+### Memory Not Retrieved in Chat
+1. Check file exists: `ls -la roleplay/memories.md`
+2. Verify DB was created: `sqlite3 generated/memories.db ".tables"`
+3. Run with `--verbose` to see memory loading
+4. Try specific queries (e.g., "Where are you from?" vs "Tell me about yourself")
+
+### Troubleshooting Memory Database
+```bash
+# Reset database (re-parses roleplay/memories.md)
+rm generated/memories.db
+llm-chat
+```
+
 ## Development
 
 Install with dev extras:
@@ -118,13 +167,24 @@ mypy src
 - Add or update tests for behavioral changes
 - Ensure all quality checks pass before requesting review
 - See `AGENTS.md` for error handling patterns and architecture
+- Memory feature architecture:
+  - Core: `src/llm_chat/cli.py` (MemoryRepository, parse_memory_markdown, estimate_tokens)
+  - Tests: `tests/test_cli.py` (47 tests covering all phases)
+  - Future phases: semantic retrieval, reranking, auto-summarization, contradiction detection
+  - Can be extended without modifying existing chat logic
 
 ## Project Layout
 
 - `src/llm_chat/`: package source code
 - `tests/`: automated tests
-- `roleplay/`: runtime roleplay assets (system prompt, character profile, generation settings)
-- `generated/`: runtime logs (`llama-server.log`)
+- `roleplay/`: runtime roleplay assets
+  - `system_prompt.txt`: system prompt
+  - `character_profile.txt`: character description
+  - `generation_params.json`: model generation settings
+  - `memories.md` (optional): character facts for long-term memory
+- `generated/`: runtime output
+  - `llama-server.log`: server logs
+  - `memories.db` (auto-created): memory database with FTS5 index
 
 ## License
 

@@ -1,0 +1,234 @@
+"""Character memory subsystem: storage, retrieval, and indexing."""
+
+from __future__ import annotations
+
+import hashlib
+import re
+import sqlite3
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+from llm_chat.errors import ChatCliError
+
+
+@dataclass(frozen=True)
+class MemoryRecord:
+    """A single memory entry with stable ID for upsert operations."""
+
+    id: str
+    content: str
+    source_line: int | None = None
+
+
+def estimate_tokens(text: str) -> int:
+    """Rough token estimation: ~4 chars per token (conservative)."""
+    return max(1, len(text) // 4)
+
+
+def parse_memory_markdown(content: str) -> list[MemoryRecord]:
+    """Parse roleplay/memories.md into atomic memory records.
+
+    Supports bullet points and paragraph blocks.
+    Each memory gets a deterministic ID based on content hash.
+    """
+    memories: list[MemoryRecord] = []
+    lines = content.split("\n")
+    current_block: list[str] = []
+    line_num = 1
+
+    for line in lines:
+        stripped = line.strip()
+
+        # Skip empty lines and comments
+        if not stripped or stripped.startswith("#"):
+            if current_block:
+                # Flush pending block
+                memory_text = " ".join(current_block).strip()
+                if memory_text:
+                    memory_id = hashlib.sha256(memory_text.encode()).hexdigest()[:16]
+                    memories.append(
+                        MemoryRecord(id=memory_id, content=memory_text, source_line=line_num)
+                    )
+                current_block = []
+            line_num += 1
+            continue
+
+        # Bullet point: flush previous block and start new memory
+        if stripped.startswith(("-", "*", "•")):
+            if current_block:
+                memory_text = " ".join(current_block).strip()
+                if memory_text:
+                    memory_id = hashlib.sha256(memory_text.encode()).hexdigest()[:16]
+                    memories.append(
+                        MemoryRecord(id=memory_id, content=memory_text, source_line=line_num)
+                    )
+            # Extract bullet content (remove marker)
+            bullet_content = re.sub(r"^[-*•]\s+", "", stripped)
+            current_block = [bullet_content]
+        else:
+            # Continuation of paragraph
+            current_block.append(stripped)
+
+        line_num += 1
+
+    # Flush final block
+    if current_block:
+        memory_text = " ".join(current_block).strip()
+        if memory_text:
+            memory_id = hashlib.sha256(memory_text.encode()).hexdigest()[:16]
+            memories.append(MemoryRecord(id=memory_id, content=memory_text, source_line=line_num))
+
+    return memories
+
+
+class MemoryRepository:
+    """SQLite-backed memory store with FTS5 indexing."""
+
+    def __init__(self, db_path: Path, verbose: bool = False) -> None:
+        self._db_path = db_path
+        self._verbose = verbose
+        self._connection: sqlite3.Connection | None = None
+
+    def initialize(self) -> None:
+        """Create DB schema if not exists. Idempotent."""
+        try:
+            self._db_path.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(str(self._db_path))
+            cursor = conn.cursor()
+
+            # Create main memory table
+            cursor.execute(
+                """
+                CREATE TABLE IF NOT EXISTS memories (
+                    id TEXT PRIMARY KEY,
+                    content TEXT NOT NULL,
+                    source_line INTEGER,
+                    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+                )
+                """
+            )
+
+            # Create FTS5 virtual table for full-text search
+            cursor.execute(
+                """
+                CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
+                    id UNINDEXED,
+                    content
+                )
+                """
+            )
+
+            conn.commit()
+            conn.close()
+            if self._verbose:
+                print(f"[*] Memory database initialized: {self._db_path}", file=sys.stderr)
+        except Exception as error:
+            raise ChatCliError(
+                f"Failed to initialize memory database: {error}",
+                hints=[
+                    f"Check that the directory {self._db_path.parent} is writable",
+                    "Try deleting the corrupted database and restarting",
+                    f"Database path: {self._db_path}",
+                ],
+            ) from error
+
+    def upsert_memories(self, memories: list[MemoryRecord]) -> None:
+        """Insert or update memories, deduplicating by ID."""
+        if not memories:
+            return
+        try:
+            conn = sqlite3.connect(str(self._db_path))
+            cursor = conn.cursor()
+
+            for memory in memories:
+                # Upsert into main table
+                cursor.execute(
+                    """
+                    INSERT INTO memories (id, content, source_line, updated_at)
+                    VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+                    ON CONFLICT(id) DO UPDATE SET content=excluded.content,
+                    source_line=excluded.source_line, updated_at=CURRENT_TIMESTAMP
+                    """,
+                    (memory.id, memory.content, memory.source_line),
+                )
+
+                # Upsert into FTS table (delete + re-insert for simplicity)
+                cursor.execute("DELETE FROM memories_fts WHERE id = ?", (memory.id,))
+                cursor.execute(
+                    "INSERT INTO memories_fts (id, content) VALUES (?, ?)",
+                    (memory.id, memory.content),
+                )
+
+            conn.commit()
+            conn.close()
+            if self._verbose:
+                print(f"[*] Upserted {len(memories)} memories", file=sys.stderr)
+        except Exception as error:
+            raise ChatCliError(
+                f"Failed to save memories to database: {error}",
+                hints=[
+                    "Check database file permissions",
+                    "Ensure the database is not locked by another process",
+                    f"Database path: {self._db_path}",
+                ],
+            ) from error
+
+    def retrieve_memories(self, query: str, top_k: int = 5) -> list[str]:
+        """Retrieve top-k memories via FTS5 ranking."""
+        fts_query = self._to_fts_query(query)
+        if not fts_query:
+            return []
+        try:
+            conn = sqlite3.connect(str(self._db_path))
+            cursor = conn.cursor()
+
+            # FTS5 search with ranking by relevance
+            cursor.execute(
+                """
+                SELECT content FROM memories_fts
+                WHERE content MATCH ?
+                ORDER BY rank
+                LIMIT ?
+                """,
+                (fts_query, top_k),
+            )
+
+            results = [row[0] for row in cursor.fetchall()]
+            conn.close()
+            return results
+        except sqlite3.Error as error:
+            raise ChatCliError(
+                f"Memory retrieval failed: {error}",
+                hints=[
+                    "Check that generated/memories.db is readable and not corrupted",
+                    "Try deleting generated/memories.db to rebuild from roleplay/memories.md",
+                    "Simplify special characters in queries if this persists",
+                ],
+            ) from error
+
+    def _to_fts_query(self, query: str) -> str:
+        """Convert free-form user text into a safe FTS5 AND query.
+
+        Example: "When are you born?" -> '"when" AND "are" AND "you" AND "born"'
+        """
+        tokens = re.findall(r"[A-Za-z0-9_]+", query.lower())
+        if not tokens:
+            return ""
+        return " AND ".join(f'"{token}"' for token in tokens)
+
+    def count_memories(self) -> int:
+        """Return total count of memories."""
+        try:
+            conn = sqlite3.connect(str(self._db_path))
+            cursor = conn.cursor()
+            cursor.execute("SELECT COUNT(*) FROM memories")
+            result = cursor.fetchone()
+            conn.close()
+            return int(result[0]) if result else 0
+        except Exception:
+            return 0
+
+
+
