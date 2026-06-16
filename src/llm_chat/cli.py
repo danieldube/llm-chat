@@ -35,6 +35,9 @@ DEFAULT_CHAT_HISTORY_DIR = Path("generated/chats")
 DEFAULT_LOG_PATH = Path("generated/llama-server.log")
 DEFAULT_MEMORY_TOP_K = 5
 DEFAULT_MEMORY_MAX_TOKENS = 800
+DEFAULT_CONTEXT_MAX_TOKENS = 3000
+DEFAULT_SUMMARY_MAX_TOKENS = 400
+DEFAULT_CONTEXT_KEEP_RECENT_MESSAGES = 8
 
 
 def positive_int(value: str) -> int:
@@ -155,6 +158,33 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=positive_int,
         default=DEFAULT_MEMORY_MAX_TOKENS,
         help=f"Max tokens to allocate to memory context (default: {DEFAULT_MEMORY_MAX_TOKENS})",
+    )
+    parser.add_argument(
+        "--context-max-tokens",
+        type=positive_int,
+        default=DEFAULT_CONTEXT_MAX_TOKENS,
+        help=(
+            "Approximate max tokens to allocate to per-request context "
+            f"(default: {DEFAULT_CONTEXT_MAX_TOKENS})"
+        ),
+    )
+    parser.add_argument(
+        "--summary-max-tokens",
+        type=positive_int,
+        default=DEFAULT_SUMMARY_MAX_TOKENS,
+        help=(
+            "Approximate token budget for summarizing older turns when trimming context "
+            f"(default: {DEFAULT_SUMMARY_MAX_TOKENS})"
+        ),
+    )
+    parser.add_argument(
+        "--context-keep-recent-messages",
+        type=positive_int,
+        default=DEFAULT_CONTEXT_KEEP_RECENT_MESSAGES,
+        help=(
+            "Minimum number of most recent messages to always keep in request context "
+            f"(default: {DEFAULT_CONTEXT_KEEP_RECENT_MESSAGES})"
+        ),
     )
     parser.add_argument(
         "--chat-debug-log-file",
@@ -315,6 +345,9 @@ def run(argv: list[str] | None = None) -> int:
             chat_id=selected_chat_id,
             initial_messages=initial_messages,
             chat_lock=chat_lock,
+            context_max_tokens=args.context_max_tokens,
+            summary_max_tokens=args.summary_max_tokens,
+            context_keep_recent_messages=args.context_keep_recent_messages,
         )
 
         print(f"llama-server ready at {server_options.base_url}")

@@ -140,6 +140,91 @@ class ChatStreamingTests(unittest.TestCase):
         self.assertIsNotNone(FakeSpinner.last_instance)
         self.assertEqual(FakeSpinner.last_instance.stop_calls, [True, False])
 
+    def test_request_reply_injects_summary_when_context_is_trimmed(self) -> None:
+        class MockClient(HttpJsonClient):
+            last_payload: dict[str, Any] | None = None
+
+            def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any:
+                MockClient.last_payload = payload
+                yield "Trimmed"
+
+            def post_json(self, path: str, payload: dict[str, Any]) -> Any:
+                return {"choices": [{"message": {"content": "Trimmed"}}]}
+
+        session = ChatSession(
+            self.assets,
+            self.settings,
+            MockClient("http://localhost:8080"),
+            context_max_tokens=140,
+            summary_max_tokens=30,
+            context_keep_recent_messages=1,
+        )
+        session._messages = [
+            {"role": "user", "content": "Turn one " + ("detail " * 40)},
+            {"role": "assistant", "content": "Reply one " + ("detail " * 40)},
+            {"role": "user", "content": "Turn two " + ("detail " * 40)},
+            {"role": "assistant", "content": "Reply two " + ("detail " * 40)},
+            {"role": "user", "content": "Final question with details " + ("detail " * 20)},
+        ]
+
+        with redirect_stdout(io.StringIO()):
+            reply = session._request_reply()
+
+        self.assertEqual(reply, "Trimmed")
+        self.assertIsNotNone(MockClient.last_payload)
+        sent_messages = MockClient.last_payload["messages"]
+        self.assertGreaterEqual(len(sent_messages), 2)
+        self.assertTrue(
+            any(
+                message["role"] == "system"
+                and "Conversation summary (earlier turns):" in message["content"]
+                for message in sent_messages
+            )
+        )
+        self.assertEqual(
+            sent_messages[-1]["content"], "Final question with details " + ("detail " * 20)
+        )
+
+    def test_context_compression_writes_detailed_debug_log(self) -> None:
+        class MockClient(HttpJsonClient):
+            def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any:
+                yield "Compressed"
+
+            def post_json(self, path: str, payload: dict[str, Any]) -> Any:
+                return {"choices": [{"message": {"content": "Compressed"}}]}
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            debug_log = Path(tmp_dir) / "chat-debug.log"
+            session = ChatSession(
+                self.assets,
+                self.settings,
+                MockClient("http://localhost:8080"),
+                debug_log_path=debug_log,
+                context_max_tokens=140,
+                summary_max_tokens=30,
+                context_keep_recent_messages=1,
+            )
+            session._messages = [
+                {"role": "user", "content": "Turn one " + ("detail " * 40)},
+                {"role": "assistant", "content": "Reply one " + ("detail " * 40)},
+                {"role": "user", "content": "Turn two " + ("detail " * 40)},
+                {"role": "assistant", "content": "Reply two " + ("detail " * 40)},
+                {"role": "user", "content": "Final question with details " + ("detail " * 20)},
+            ]
+
+            with redirect_stdout(io.StringIO()):
+                reply = session._request_reply()
+
+            self.assertEqual(reply, "Compressed")
+            trace = debug_log.read_text(encoding="utf-8")
+            self.assertIn("Context assembly:", trace)
+            self.assertIn("Recent-window selection:", trace)
+            self.assertIn("Summary draft:", trace)
+            self.assertIn("Context compression applied:", trace)
+            self.assertIn("Request envelope:", trace)
+            self.assertIn("compression_ratio_est=", trace)
+            self.assertIn("history_token_savings_est=", trace)
+
 
 class ChatSwitchingTests(unittest.TestCase):
     """Verify chat switching and persistence commands."""

@@ -36,6 +36,9 @@ class ChatSession:
         chat_id: str | None = None,
         initial_messages: list[dict[str, str]] | None = None,
         chat_lock: ChatLockHandle | None = None,
+        context_max_tokens: int | None = None,
+        summary_max_tokens: int = 400,
+        context_keep_recent_messages: int = 8,
     ) -> None:
         self._assets = assets
         self._generation_settings = generation_settings
@@ -48,6 +51,9 @@ class ChatSession:
         self._chat_id = chat_id
         self._chat_lock = chat_lock
         self._messages: list[dict[str, str]] = list(initial_messages or [])
+        self._context_max_tokens = context_max_tokens
+        self._summary_max_tokens = summary_max_tokens
+        self._context_keep_recent_messages = context_keep_recent_messages
 
     def run(self) -> None:
         """Run interactive chat loop."""
@@ -133,16 +139,225 @@ class ChatSession:
         elif self._memory_repo is None:
             self._debug("Memory retrieval skipped: memory repository not configured")
 
+        request_messages = self._build_request_messages(system_message)
+        payload_messages = [
+            {"role": "system", "content": system_message},
+            *request_messages,
+        ]
+        request_context_tokens = self._messages_token_cost(payload_messages)
+        raw_history_tokens = self._messages_token_cost(self._messages)
+        sent_history_tokens = self._messages_token_cost(request_messages)
+        compression_ratio = (
+            (raw_history_tokens / sent_history_tokens) if sent_history_tokens > 0 else 1.0
+        )
+        history_token_savings = max(0, raw_history_tokens - sent_history_tokens)
+        self._debug(
+            "Request envelope: "
+            f"message_count={len(payload_messages)}, context_tokens_est={request_context_tokens}, "
+            f"raw_history_tokens_est={raw_history_tokens}, sent_history_tokens_est={sent_history_tokens}, "
+            f"history_token_savings_est={history_token_savings}, "
+            f"compression_ratio_est={compression_ratio:.2f}, "
+            f"generation_max_tokens={self._generation_settings.max_tokens}, "
+            f"estimated_total_tokens={request_context_tokens + self._generation_settings.max_tokens}"
+        )
         payload = {
             "model": "local",
             "stream": True,
-            "messages": [
-                {"role": "system", "content": system_message},
-                *self._messages,
-            ],
+            "messages": payload_messages,
             **self._generation_settings.to_request_options(),
         }
         return self._stream_reply(payload)
+
+    def _build_request_messages(self, system_message: str) -> list[dict[str, str]]:
+        """Assemble bounded request history so latency does not grow unbounded over long chats."""
+        if self._context_max_tokens is None:
+            self._debug("Context assembly: disabled (context_max_tokens=None), sending full history")
+            return list(self._messages)
+
+        total_history_messages = len(self._messages)
+        total_history_tokens = self._messages_token_cost(self._messages)
+        system_tokens = estimate_tokens(system_message)
+        budget_for_history = self._context_max_tokens - estimate_tokens(system_message)
+        self._debug(
+            "Context assembly: "
+            f"max_tokens={self._context_max_tokens}, system_tokens={system_tokens}, "
+            f"history_budget={budget_for_history}, history_messages={total_history_messages}, "
+            f"history_tokens_est={total_history_tokens}, keep_recent={self._context_keep_recent_messages}, "
+            f"summary_max_tokens={self._summary_max_tokens}"
+        )
+        if budget_for_history <= 0:
+            self._debug(
+                "Context budget too small after system prompt; "
+                f"system_tokens={system_tokens}, max_tokens={self._context_max_tokens}; "
+                "sending latest message only"
+            )
+            return self._messages[-1:] if self._messages else []
+
+        selected_recent, remaining_budget, cut_index = self._select_recent_messages(budget_for_history)
+        selected_recent_tokens = self._messages_token_cost(selected_recent)
+        self._debug(
+            "Recent-window selection: "
+            f"selected_messages={len(selected_recent)}, selected_tokens_est={selected_recent_tokens}, "
+            f"cut_index={cut_index}, remaining_budget={remaining_budget}"
+        )
+        if cut_index == 0:
+            self._debug("Context assembly: no summarization needed; full history fits in budget")
+            return selected_recent
+
+        older_messages = self._messages[:cut_index]
+        older_tokens = self._messages_token_cost(older_messages)
+        summary_text, summarized_count, omitted_count, summary_lines = self._summarize_messages_with_details(
+            older_messages
+        )
+        if not summary_text:
+            self._debug(
+                "Summary generation produced no text; "
+                f"older_messages={len(older_messages)}, older_tokens_est={older_tokens}"
+            )
+            return selected_recent
+
+        summary_message = {
+            "role": "system",
+            "content": f"Conversation summary (earlier turns):\n{summary_text}",
+        }
+        summary_tokens = self._message_token_cost(summary_message)
+        self._debug(
+            "Summary draft: "
+            f"source_messages={len(older_messages)}, summarized_messages={summarized_count}, "
+            f"omitted_messages={omitted_count}, summary_lines={summary_lines}, "
+            f"source_tokens_est={older_tokens}, summary_tokens_est={summary_tokens}, "
+            f"available_budget={remaining_budget}"
+        )
+        dropped_recent_count = 0
+        while summary_tokens > remaining_budget and len(selected_recent) > 1:
+            dropped_recent = selected_recent.pop(0)
+            dropped_tokens = self._message_token_cost(dropped_recent)
+            remaining_budget += dropped_tokens
+            dropped_recent_count += 1
+            self._debug(
+                "Dropped oldest recent message to fit summary into context budget "
+                f"(role={dropped_recent.get('role')}, tokens={dropped_tokens}, "
+                f"preview={self._debug_preview(dropped_recent.get('content', ''))!r}, "
+                f"remaining={remaining_budget})"
+            )
+
+        if summary_tokens > remaining_budget:
+            self._debug(
+                "Skipping summary injection because it does not fit remaining context budget "
+                f"(required={summary_tokens}, available={remaining_budget}, "
+                f"recent_messages_kept={len(selected_recent)})"
+            )
+            return selected_recent
+
+        self._debug(
+            "Context compression applied: "
+            f"older_messages={len(older_messages)}, recent_messages={len(selected_recent)}, "
+            f"dropped_recent={dropped_recent_count}, omitted_from_summary={omitted_count}, "
+            f"summary_tokens={summary_tokens}, budget={budget_for_history}"
+        )
+        return [summary_message, *selected_recent]
+
+    def _select_recent_messages(
+        self, budget_for_history: int
+    ) -> tuple[list[dict[str, str]], int, int]:
+        """Select the newest messages within budget, always keeping a minimum tail window."""
+        if not self._messages:
+            return [], budget_for_history, 0
+
+        total_messages = len(self._messages)
+        forced_keep = min(self._context_keep_recent_messages, total_messages)
+        cutoff = total_messages - forced_keep
+        selected: list[dict[str, str]] = list(self._messages[cutoff:])
+        used_tokens = self._messages_token_cost(selected)
+        cut_index = cutoff
+
+        while cut_index > 0 and used_tokens < budget_for_history:
+            candidate = self._messages[cut_index - 1]
+            candidate_cost = self._message_token_cost(candidate)
+            if used_tokens + candidate_cost > budget_for_history:
+                break
+            selected.insert(0, candidate)
+            used_tokens += candidate_cost
+            cut_index -= 1
+
+        return selected, max(0, budget_for_history - used_tokens), cut_index
+
+    def _summarize_messages(self, messages: list[dict[str, str]]) -> str:
+        """Build a compact rolling summary from older turns using a token cap."""
+        summary_text, _summarized_count, _omitted_count, _summary_lines = (
+            self._summarize_messages_with_details(messages)
+        )
+        return summary_text
+
+    def _summarize_messages_with_details(
+        self, messages: list[dict[str, str]]
+    ) -> tuple[str, int, int, int]:
+        """Build summary text and return detail counters for debug logging."""
+        if not messages:
+            return "", 0, 0, 0
+
+        lines: list[str] = []
+        used_tokens = 0
+        summarized_count = 0
+        omitted_count = 0
+        per_line_budget = max(8, self._summary_max_tokens // 8)
+        for message in messages:
+            speaker = "You" if message.get("role") == "user" else self._assets.character_name
+            content = self._truncate_text_by_tokens(message.get("content", ""), per_line_budget)
+            if not content:
+                omitted_count += 1
+                continue
+            line = f"- {speaker}: {content}"
+            line_tokens = estimate_tokens(line)
+            if used_tokens + line_tokens > self._summary_max_tokens:
+                omitted_count += 1
+                break
+            lines.append(line)
+            used_tokens += line_tokens
+            summarized_count += 1
+
+        omitted_count += max(0, len(messages) - summarized_count - omitted_count)
+
+        return "\n".join(lines), summarized_count, omitted_count, len(lines)
+
+    def _debug_preview(self, text: str, max_chars: int = 80) -> str:
+        """Return a compact one-line preview for debug traces."""
+        one_line = " ".join(text.split())
+        if len(one_line) <= max_chars:
+            return one_line
+        return f"{one_line[:max_chars]}..."
+
+    def _truncate_text_by_tokens(self, text: str, token_budget: int) -> str:
+        """Trim text to roughly fit token budget while preserving readability."""
+        if token_budget <= 0:
+            return ""
+        if estimate_tokens(text) <= token_budget:
+            return text.strip()
+
+        words = text.split()
+        if not words:
+            return ""
+
+        kept_words: list[str] = []
+        for word in words:
+            candidate = " ".join([*kept_words, word])
+            if estimate_tokens(candidate) > token_budget:
+                break
+            kept_words.append(word)
+
+        if not kept_words:
+            return words[0][: max(1, token_budget * 4)]
+        return f"{' '.join(kept_words)} ..."
+
+    def _messages_token_cost(self, messages: list[dict[str, str]]) -> int:
+        """Estimate request token cost for a list of role/content messages."""
+        return sum(self._message_token_cost(message) for message in messages)
+
+    def _message_token_cost(self, message: dict[str, str]) -> int:
+        """Estimate request token cost for a single chat message."""
+        return estimate_tokens(message.get("role", "")) + estimate_tokens(
+            message.get("content", "")
+        ) + 4
 
     def _stream_reply(self, payload: dict[str, object]) -> str:
         """Stream the assistant response to terminal while collecting full text."""

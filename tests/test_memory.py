@@ -483,6 +483,26 @@ class MemoryCliOptionsTests(unittest.TestCase):
         self.assertEqual(args.chat_debug_log_file, Path("generated/chat-debug.log"))
         self.assertEqual(args.chat_history_dir, Path("generated/chats"))
         self.assertEqual(args.chat_id, "latest")
+        self.assertEqual(args.context_max_tokens, 3000)
+        self.assertEqual(args.summary_max_tokens, 400)
+        self.assertEqual(args.context_keep_recent_messages, 8)
+
+    def test_context_options_arguments(self) -> None:
+        from llm_chat.cli import parse_args
+
+        args = parse_args(
+            [
+                "--context-max-tokens",
+                "2048",
+                "--summary-max-tokens",
+                "256",
+                "--context-keep-recent-messages",
+                "6",
+            ]
+        )
+        self.assertEqual(args.context_max_tokens, 2048)
+        self.assertEqual(args.summary_max_tokens, 256)
+        self.assertEqual(args.context_keep_recent_messages, 6)
 
     def test_chat_debug_log_file_argument(self) -> None:
         from llm_chat.cli import parse_args
