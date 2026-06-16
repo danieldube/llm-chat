@@ -1,0 +1,86 @@
+# AGENTS Guide for `llm-chat`
+
+## Project snapshot
+- Single-package Python CLI (`src/llm_chat/cli.py`) that starts a local `llama.cpp` server and runs an interactive chat loop.
+- No web app or service split: process management, HTTP client, prompt assembly, and terminal UX all live in `cli.py`.
+- Runtime assets are file-driven from `roleplay/` (`system_prompt.txt`, `character_profile.txt`, `generation_params.json`).
+- Generated runtime output goes to `generated/` (notably `generated/llama-server.log`).
+
+## Core architecture and data flow
+- Entry points: `llm-chat` console script (`pyproject.toml`) and legacy wrapper `chat_cli.py` both call `llm_chat.cli:entrypoint`.
+- `run()` wires the app in this order: parse args -> load assets -> load generation settings -> build `ServerOptions` -> start `LlamaServerProcess` -> create `HttpJsonClient` -> start `ChatSession`.
+- `LlamaServerProcess.start()` launches `build/bin/llama-server` from `--llama-cpp-path`, streams stdout/stderr to log file, then polls `/health` until `{"status":"ok"}`.
+- `ChatSession` keeps in-memory `messages` and sends OpenAI-style payloads to `/v1/chat/completions` with a combined system message (`system_prompt + character profile`).
+- All domain failures surface as `ChatCliError`; `entrypoint()` is the only place that prints `error: ...` and returns exit code `1`.
+
+## Important project conventions
+- Keep changes in `src/llm_chat/cli.py` cohesive: this repo intentionally centralizes behavior instead of splitting many modules.
+- Preserve dataclass contracts (`RoleplayAssets`, `GenerationSettings`, `ServerOptions`); downstream code assumes these exact fields.
+- Generation config is strict: `GenerationSettings.from_json_file()` requires all seven keys and `max_tokens > 0`.
+- Character naming depends on parsing `^Name:` from profile text (`RoleplayAssets.character_name`); keep this format if editing roleplay files.
+- Terminal clearing only happens when both stdin/stdout are TTY (`clear_terminal()`), so non-interactive runs should avoid escape-noise.
+
+## Developer workflows
+- Setup (from `README.md`):
+  - `python3 -m venv .venv && source .venv/bin/activate`
+  - `pip install -e .[dev]`
+- Run CLI:
+  - `llm-chat --llama-cpp-path ~/projects/llama.cpp --model <hf-model-ref>`
+- Test command used by maintainers (`Makefile`):
+  - `make test` (executes `PYTHONPATH=src python3 -m unittest discover -s tests -v`)
+- Quality checks:
+  - `make lint` (`ruff check .`)
+  - `make typecheck` (`mypy src` with strict mode)
+  - `make format` (`ruff format .`)
+
+## Testing and change patterns to follow
+- Existing tests use `unittest` in `tests/test_cli.py` (not pytest-style functions despite pytest config in `pyproject.toml`).
+- Current coverage focuses on validation/parsing boundaries: arg validation, required JSON keys, required text file non-emptiness, character name extraction.
+- For new behavior, mirror this style: small `unittest.TestCase` classes and temp files via `tempfile.TemporaryDirectory()`.
+- If startup/chat behavior changes, verify failure messages still point users to `generated/llama-server.log` where relevant.
+
+## External integration points
+- Hard dependency: local `llama.cpp` checkout containing `build/bin/llama-server`.
+- HTTP endpoints expected from server:
+  - `GET /health` -> readiness JSON with `status == "ok"`
+  - `POST /v1/chat/completions` -> OpenAI-compatible `choices[0].message.content`
+- Network stack uses stdlib `urllib` (`HttpJsonClient`), not `requests`; keep error handling aligned with `HTTPError`/`URLError` mapping to `ChatCliError`.
+
+## Error handling and debugging
+- **Error Architecture**: `ChatCliError` is the single exception class for all user-facing failures. It supports three enhancement levels:
+  1. `message` (required): What went wrong
+  2. `hints` (optional): List of actionable next steps for users (e.g., "Try X", "Check Y")
+  3. `log_path` (optional): Reference to relevant log file (e.g., `generated/llama-server.log`)
+
+- **Error Message Writing Guidelines**:
+  - Be specific: "max_tokens must be a positive integer, got 0" (not "invalid value")
+  - Include context: Show what was found if relevant (e.g., JSON error with line number)
+  - Provide 2-3 actionable hints per error (not just 1)
+  - Reference log files when subprocess/network operations are involved
+  - Avoid jargon; explain terms users might not know
+
+- **Example Error Pattern**:
+  ```python
+  raise ChatCliError(
+      f"llama-server executable not found: {executable_path}",
+      hints=[
+          "Verify llama.cpp is cloned and built: git clone https://...",
+          f"Build with: make -C {path}",
+          f"Or use --llama-cpp-path to specify the correct location",
+          f"Expected path: {executable_path}",
+      ],
+  )
+  ```
+
+- **Verbose Mode**: `--verbose` flag threads through `run()` to enable startup progress logging ("Loading assets...", "Starting server..."). Useful for diagnosing which step fails or hangs.
+
+- **entrypoint() Behavior**:
+  - Formats `ChatCliError` messages, hints, and log references for user readability
+  - Catches `KeyboardInterrupt` gracefully
+  - Shows full traceback only for non-`ChatCliError` exceptions (true bugs)
+  - Always returns exit code 1 on any failure
+
+- **Testing Error Paths**: Use `tempfile.TemporaryDirectory()` to simulate file I/O errors. Test both the error message text and the presence of hints. See `tests/test_cli.py` for examples (`ChatCliErrorTests`, `GenerationSettingsErrorTests`, `ReadRequiredTextTests`).
+
+- **Log File Structure**: All subprocess stdout/stderr is redirected to `generated/llama-server.log` (created if missing). Error messages reference this path so users can inspect raw server output when errors occur.
+
