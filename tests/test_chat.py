@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import io
+import tempfile
 import unittest
 from contextlib import redirect_stdout
+from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
 from llm_chat.assets import GenerationSettings, RoleplayAssets
 import llm_chat.chat as chat_module
 from llm_chat.chat import ChatSession
+from llm_chat.history import ChatHistoryRepository
 from llm_chat.server import HttpJsonClient
 
 
@@ -136,6 +139,85 @@ class ChatStreamingTests(unittest.TestCase):
         self.assertIn("Alice> Long answer part 1 and part 2", stream.getvalue())
         self.assertIsNotNone(FakeSpinner.last_instance)
         self.assertEqual(FakeSpinner.last_instance.stop_calls, [True, False])
+
+
+class ChatSwitchingTests(unittest.TestCase):
+    """Verify chat switching and persistence commands."""
+
+    def setUp(self) -> None:
+        self.assets = RoleplayAssets(
+            system_prompt="You are helpful",
+            character_profile="Name: Alice\nRole: Assistant",
+        )
+        self.settings = GenerationSettings(
+            temperature=0.8,
+            top_p=0.9,
+            min_p=0.05,
+            repeat_penalty=1.1,
+            presence_penalty=0.1,
+            frequency_penalty=0.2,
+            max_tokens=200,
+        )
+
+    def test_newchat_and_switch_commands_change_active_history(self) -> None:
+        class MockClient(HttpJsonClient):
+            def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any:
+                yield "reply"
+
+            def post_json(self, path: str, payload: dict[str, Any]) -> Any:
+                return {"choices": [{"message": {"content": "reply"}}]}
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            history_repo = ChatHistoryRepository(Path(tmp_dir) / "chats")
+            first_chat_id = history_repo.create_chat("Alice")
+            session = ChatSession(
+                self.assets,
+                self.settings,
+                MockClient("http://localhost:8080"),
+                history_repo=history_repo,
+                chat_id=first_chat_id,
+                initial_messages=[],
+            )
+
+            with (
+                patch("builtins.input", side_effect=["hello", "/newchat", "/switch " + first_chat_id, "/quit"]),
+                redirect_stdout(io.StringIO()),
+            ):
+                session.run()
+
+            original_messages = history_repo.load_chat("Alice", first_chat_id)
+            self.assertEqual(len(original_messages), 2)
+            self.assertEqual(original_messages[0]["content"], "hello")
+
+    def test_preloaded_messages_render_without_errors(self) -> None:
+        class MockClient(HttpJsonClient):
+            def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any:
+                return iter(())
+
+            def post_json(self, path: str, payload: dict[str, Any]) -> Any:
+                return {"choices": [{"message": {"content": "reply"}}]}
+
+        session = ChatSession(
+            self.assets,
+            self.settings,
+            MockClient("http://localhost:8080"),
+            chat_id="chat-1",
+            initial_messages=[
+                {"role": "user", "content": "old"},
+                {"role": "assistant", "content": "reply"},
+            ],
+        )
+
+        stream = io.StringIO()
+        with (
+            patch("builtins.input", side_effect=["/quit"]),
+            redirect_stdout(stream),
+        ):
+            session.run()
+
+        rendered = stream.getvalue()
+        self.assertIn("Chat: chat-1", rendered)
+        self.assertIn("old", rendered)
 
 
 if __name__ == "__main__":

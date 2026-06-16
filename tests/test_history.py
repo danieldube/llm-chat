@@ -1,0 +1,102 @@
+"""Tests for chat history repository."""
+
+from __future__ import annotations
+
+import multiprocessing
+import tempfile
+import unittest
+from pathlib import Path
+
+from llm_chat.errors import ChatCliError
+from llm_chat.history import ChatHistoryRepository
+
+
+def _try_acquire_lock(base_dir: str, character_name: str, chat_id: str, queue: multiprocessing.Queue) -> None:
+    repo = ChatHistoryRepository(Path(base_dir))
+    try:
+        lock = repo.acquire_chat_lock(character_name, chat_id)
+        lock.release()
+        queue.put("acquired")
+    except ChatCliError as error:
+        queue.put(error.message)
+
+
+class ChatHistoryRepositoryTests(unittest.TestCase):
+    """Validate chat history create/load/list flows."""
+
+    def test_create_and_load_chat_round_trip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            repo = ChatHistoryRepository(Path(tmp_dir) / "chats")
+            chat_id = repo.create_chat("Alice")
+            messages = [{"role": "user", "content": "Hello"}]
+            repo.save_chat("Alice", chat_id, messages)
+
+            loaded = repo.load_chat("Alice", chat_id)
+            self.assertEqual(loaded, messages)
+
+    def test_latest_chat_id_prefers_newest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            repo = ChatHistoryRepository(Path(tmp_dir) / "chats")
+            _first = repo.create_chat("Alice")
+            second = repo.create_chat("Alice")
+
+            latest = repo.latest_chat_id("Alice")
+            self.assertEqual(latest, second)
+
+    def test_invalid_chat_id_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            repo = ChatHistoryRepository(Path(tmp_dir) / "chats")
+            with self.assertRaises(ChatCliError):
+                repo.save_chat("Alice", "bad id with spaces", [])
+
+    def test_parallel_process_cannot_lock_same_chat_id(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            base_dir = Path(tmp_dir) / "chats"
+            repo = ChatHistoryRepository(base_dir)
+            chat_id = repo.create_chat("Alice")
+            parent_lock = repo.acquire_chat_lock("Alice", chat_id)
+
+            ctx = multiprocessing.get_context("fork")
+            queue: multiprocessing.Queue = ctx.Queue()
+            process = ctx.Process(
+                target=_try_acquire_lock,
+                args=(str(base_dir), "Alice", chat_id, queue),
+            )
+            process.start()
+            process.join(timeout=5)
+
+            parent_lock.release()
+
+            self.assertFalse(process.is_alive())
+            child_result = queue.get(timeout=2)
+            self.assertIn("already open", child_result)
+
+    def test_parallel_process_can_lock_different_chat_ids(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            base_dir = Path(tmp_dir) / "chats"
+            repo = ChatHistoryRepository(base_dir)
+            first = repo.create_chat("Alice")
+            second = repo.create_chat("Alice")
+            parent_lock = repo.acquire_chat_lock("Alice", first)
+
+            ctx = multiprocessing.get_context("fork")
+            queue: multiprocessing.Queue = ctx.Queue()
+            process = ctx.Process(
+                target=_try_acquire_lock,
+                args=(str(base_dir), "Alice", second, queue),
+            )
+            process.start()
+            process.join(timeout=5)
+
+            parent_lock.release()
+
+            self.assertFalse(process.is_alive())
+            child_result = queue.get(timeout=2)
+            self.assertEqual(child_result, "acquired")
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+

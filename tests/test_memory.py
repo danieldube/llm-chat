@@ -181,6 +181,32 @@ class MemoryDatabaseInitTests(unittest.TestCase):
 
             self.assertEqual(result[0], "Alice is genius")
 
+    def test_insert_new_memories_only_adds_missing_items(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            db_path = Path(tmp_dir) / "memories.db"
+            repo = MemoryRepository(db_path)
+            repo.initialize()
+
+            repo.upsert_memories([MemoryRecord(id="known", content="Original memory")])
+            inserted = repo.insert_new_memories(
+                [
+                    MemoryRecord(id="known", content="Changed memory should be ignored"),
+                    MemoryRecord(id="new", content="Brand new memory"),
+                ]
+            )
+
+            self.assertEqual(inserted, 1)
+            conn = sqlite3.connect(str(db_path))
+            cursor = conn.cursor()
+            cursor.execute("SELECT content FROM memories WHERE id=?", ("known",))
+            known = cursor.fetchone()[0]
+            cursor.execute("SELECT content FROM memories WHERE id=?", ("new",))
+            new = cursor.fetchone()[0]
+            conn.close()
+
+            self.assertEqual(known, "Original memory")
+            self.assertEqual(new, "Brand new memory")
+
 
 class MemoryRetrievalTests(unittest.TestCase):
     """Test memory retrieval."""
@@ -455,12 +481,30 @@ class MemoryCliOptionsTests(unittest.TestCase):
         self.assertEqual(args.memories, Path("roleplay/memories.md"))
         self.assertEqual(args.memory_db_path, Path("generated/memories.db"))
         self.assertEqual(args.chat_debug_log_file, Path("generated/chat-debug.log"))
+        self.assertEqual(args.chat_history_dir, Path("generated/chats"))
+        self.assertEqual(args.chat_id, "latest")
 
     def test_chat_debug_log_file_argument(self) -> None:
         from llm_chat.cli import parse_args
 
         args = parse_args(["--chat-debug-log-file", "/tmp/custom-chat-debug.log"])
         self.assertEqual(args.chat_debug_log_file, Path("/tmp/custom-chat-debug.log"))
+
+    def test_chat_history_options(self) -> None:
+        from llm_chat.cli import parse_args
+
+        args = parse_args(
+            [
+                "--chat-history-dir",
+                "/tmp/chats",
+                "--chat-id",
+                "session-1",
+                "--list-chats",
+            ]
+        )
+        self.assertEqual(args.chat_history_dir, Path("/tmp/chats"))
+        self.assertEqual(args.chat_id, "session-1")
+        self.assertTrue(args.list_chats)
 
 
 class SemanticRetrievalFallbackTests(unittest.TestCase):

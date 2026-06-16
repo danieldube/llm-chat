@@ -10,10 +10,14 @@ from pathlib import Path
 
 from llm_chat.assets import GenerationSettings, RoleplayAssets
 from llm_chat.errors import ChatCliError
+from llm_chat.history import ChatHistoryRepository, ChatLockHandle
 from llm_chat.memory import MemoryRepository, estimate_tokens
 from llm_chat.server import HttpJsonClient
 
 EXIT_COMMANDS = {"/exit", "/quit"}
+LIST_CHATS_COMMAND = "/chats"
+NEW_CHAT_COMMAND = "/newchat"
+SWITCH_CHAT_COMMAND = "/switch"
 
 
 class ChatSession:
@@ -28,6 +32,10 @@ class ChatSession:
         memory_top_k: int = 5,
         memory_max_tokens: int = 800,
         debug_log_path: Path | None = None,
+        history_repo: ChatHistoryRepository | None = None,
+        chat_id: str | None = None,
+        initial_messages: list[dict[str, str]] | None = None,
+        chat_lock: ChatLockHandle | None = None,
     ) -> None:
         self._assets = assets
         self._generation_settings = generation_settings
@@ -36,38 +44,59 @@ class ChatSession:
         self._memory_top_k = memory_top_k
         self._memory_max_tokens = memory_max_tokens
         self._debug_log_path = debug_log_path
-        self._messages: list[dict[str, str]] = []
+        self._history_repo = history_repo
+        self._chat_id = chat_id
+        self._chat_lock = chat_lock
+        self._messages: list[dict[str, str]] = list(initial_messages or [])
 
     def run(self) -> None:
         """Run interactive chat loop."""
         needs_full_render = True
-        while True:
-            if needs_full_render:
-                self._render()
-                needs_full_render = False
-            try:
-                user_input = input("You> ").strip()
-            except EOFError:
-                print()
-                return
-            except KeyboardInterrupt:
-                print()
-                return
+        try:
+            while True:
+                if needs_full_render:
+                    self._render()
+                    needs_full_render = False
+                try:
+                    user_input = input("You> ").strip()
+                except EOFError:
+                    print()
+                    return
+                except KeyboardInterrupt:
+                    print()
+                    return
 
-            if not user_input:
-                continue
-            if user_input in EXIT_COMMANDS:
-                return
-            if user_input == "/reset":
-                self._messages.clear()
-                needs_full_render = True
-                continue
+                if not user_input:
+                    continue
+                if user_input in EXIT_COMMANDS:
+                    self._persist_history()
+                    return
+                if user_input == "/reset":
+                    self._messages.clear()
+                    self._persist_history()
+                    needs_full_render = True
+                    continue
+                if user_input == LIST_CHATS_COMMAND:
+                    self._print_chats()
+                    continue
+                if user_input == NEW_CHAT_COMMAND:
+                    self._start_new_chat()
+                    needs_full_render = True
+                    continue
+                if user_input.startswith(f"{SWITCH_CHAT_COMMAND} "):
+                    chat_id = user_input[len(SWITCH_CHAT_COMMAND) + 1 :].strip()
+                    self._switch_chat(chat_id)
+                    needs_full_render = True
+                    continue
 
-            self._messages.append({"role": "user", "content": user_input})
-            self._debug(f"User turn: {user_input}")
-            assistant_reply = self._request_reply()
-            self._messages.append({"role": "assistant", "content": assistant_reply})
-            self._debug(f"Assistant reply: {assistant_reply}")
+                self._messages.append({"role": "user", "content": user_input})
+                self._debug(f"User turn: {user_input}")
+                assistant_reply = self._request_reply()
+                self._messages.append({"role": "assistant", "content": assistant_reply})
+                self._persist_history()
+                self._debug(f"Assistant reply: {assistant_reply}")
+        finally:
+            self._release_chat_lock()
 
     def _request_reply(self) -> str:
         """Request reply from model with optional memory context."""
@@ -230,7 +259,9 @@ class ChatSession:
         """Render current chat state to terminal."""
         clear_terminal()
         print(f"Character: {self._assets.character_name}")
-        print("Commands: /reset, /quit")
+        if self._chat_id:
+            print(f"Chat: {self._chat_id}")
+        print("Commands: /reset, /chats, /newchat, /switch <chat-id>, /quit")
         print()
         if not self._messages:
             print("Conversation is empty.")
@@ -242,6 +273,81 @@ class ChatSession:
             print(f"{speaker}:")
             print(message["content"])
             print()
+
+    def _print_chats(self) -> None:
+        """Print persisted chats for the active character."""
+        if self._history_repo is None:
+            print("No chat history repository configured.")
+            return
+
+        chats = self._history_repo.list_chats(self._assets.character_name)
+        if not chats:
+            print("No saved chats yet. Use /newchat to create one.")
+            return
+
+        print("Saved chats:")
+        for chat in chats:
+            marker = "*" if chat.chat_id == self._chat_id else " "
+            print(
+                f" {marker} {chat.chat_id} ({chat.message_count} messages, updated {chat.updated_at})"
+            )
+
+    def _start_new_chat(self) -> None:
+        """Create and switch to a new chat."""
+        if self._history_repo is None:
+            self._messages = []
+            return
+        next_chat_id = self._history_repo.create_chat(self._assets.character_name)
+        next_lock = self._history_repo.acquire_chat_lock(self._assets.character_name, next_chat_id)
+        previous_lock = self._chat_lock
+        self._chat_id = next_chat_id
+        self._chat_lock = next_lock
+        self._messages = []
+        if previous_lock is not None:
+            previous_lock.release()
+        print(f"Switched to new chat: {self._chat_id}")
+
+    def _switch_chat(self, chat_id: str) -> None:
+        """Switch to an existing chat id."""
+        if self._history_repo is None:
+            raise ChatCliError(
+                "Cannot switch chats: history repository is not configured",
+                hints=[
+                    "Start CLI with default generated directory settings",
+                    "Ensure the generated/chat-history directory is writable",
+                ],
+            )
+        if chat_id == self._chat_id:
+            print(f"Already in chat: {chat_id}")
+            return
+
+        next_lock = self._history_repo.acquire_chat_lock(self._assets.character_name, chat_id)
+        try:
+            messages = self._history_repo.load_chat(self._assets.character_name, chat_id)
+        except Exception:
+            next_lock.release()
+            raise
+
+        previous_lock = self._chat_lock
+        self._chat_id = chat_id
+        self._chat_lock = next_lock
+        self._messages = messages
+        if previous_lock is not None:
+            previous_lock.release()
+        print(f"Switched to chat: {chat_id}")
+
+    def _persist_history(self) -> None:
+        """Persist current chat transcript if persistence is configured."""
+        if self._history_repo is None or self._chat_id is None:
+            return
+        self._history_repo.save_chat(self._assets.character_name, self._chat_id, self._messages)
+
+    def _release_chat_lock(self) -> None:
+        """Release the currently held chat lock if present."""
+        if self._chat_lock is None:
+            return
+        self._chat_lock.release()
+        self._chat_lock = None
 
 
 def clear_terminal() -> None:

@@ -208,6 +208,48 @@ class MemoryRepository:
                 ],
             ) from error
 
+    def insert_new_memories(self, memories: list[MemoryRecord]) -> int:
+        """Insert only unknown memories, preserving existing rows as-is."""
+        if not memories:
+            return 0
+        inserted = 0
+        try:
+            conn = sqlite3.connect(str(self._db_path))
+            cursor = conn.cursor()
+
+            for memory in memories:
+                cursor.execute(
+                    """
+                    INSERT OR IGNORE INTO memories (id, content, source_line, updated_at)
+                    VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+                    """,
+                    (memory.id, memory.content, memory.source_line),
+                )
+                if cursor.rowcount > 0:
+                    inserted += 1
+                    cursor.execute(
+                        "INSERT INTO memories_fts (id, content) VALUES (?, ?)",
+                        (memory.id, memory.content),
+                    )
+
+            conn.commit()
+            conn.close()
+            if self._verbose:
+                print(
+                    f"[*] Added {inserted} new memories ({len(memories) - inserted} already known)",
+                    file=sys.stderr,
+                )
+            return inserted
+        except Exception as error:
+            raise ChatCliError(
+                f"Failed to add new memories to database: {error}",
+                hints=[
+                    "Check database file permissions",
+                    "Ensure the database is not locked by another process",
+                    f"Database path: {self._db_path}",
+                ],
+            ) from error
+
     def retrieve_memories(self, query: str, top_k: int = 5) -> list[str]:
         """Retrieve top-k memories via FTS5 ranking."""
         fts_query = self._to_fts_query(query)

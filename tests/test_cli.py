@@ -2,9 +2,30 @@
 
 from __future__ import annotations
 
+import json
+import multiprocessing
+import tempfile
 import unittest
+from pathlib import Path
 
-from llm_chat.cli import parse_args
+from llm_chat.cli import parse_args, run
+from llm_chat.errors import ChatCliError
+from llm_chat.history import ChatHistoryRepository
+
+
+def _acquire_chat_lock_in_child(
+    base_dir: str,
+    character_name: str,
+    chat_id: str,
+    queue: multiprocessing.Queue,
+) -> None:
+    repo = ChatHistoryRepository(Path(base_dir))
+    try:
+        lock = repo.acquire_chat_lock(character_name, chat_id)
+        lock.release()
+        queue.put("acquired")
+    except ChatCliError as error:
+        queue.put(error.message)
 
 
 class CliValidationTests(unittest.TestCase):
@@ -13,6 +34,66 @@ class CliValidationTests(unittest.TestCase):
     def test_parse_args_rejects_non_positive_port(self) -> None:
         with self.assertRaises(SystemExit):
             parse_args(["--port", "0"])
+
+    def test_startup_failure_releases_chat_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            system_prompt = root / "system_prompt.txt"
+            profile = root / "character_profile.txt"
+            generation = root / "generation_params.json"
+            history_dir = root / "chats"
+
+            system_prompt.write_text("You are helpful", encoding="utf-8")
+            profile.write_text("Name: Alice\nRole: Assistant", encoding="utf-8")
+            generation.write_text(
+                json.dumps(
+                    {
+                        "temperature": 0.8,
+                        "top_p": 0.9,
+                        "min_p": 0.05,
+                        "repeat_penalty": 1.1,
+                        "presence_penalty": 0.0,
+                        "frequency_penalty": 0.0,
+                        "max_tokens": 128,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            with self.assertRaises(ChatCliError):
+                run(
+                    [
+                        "--llama-cpp-path",
+                        str(root / "missing-llama-cpp"),
+                        "--system-prompt",
+                        str(system_prompt),
+                        "--character-profile",
+                        str(profile),
+                        "--generation-params",
+                        str(generation),
+                        "--chat-history-dir",
+                        str(history_dir),
+                        "--chat-id",
+                        "new",
+                    ]
+                )
+
+            repo = ChatHistoryRepository(history_dir)
+            chat_id = repo.latest_chat_id("Alice")
+            self.assertIsNotNone(chat_id)
+
+            ctx = multiprocessing.get_context("fork")
+            queue: multiprocessing.Queue = ctx.Queue()
+            process = ctx.Process(
+                target=_acquire_chat_lock_in_child,
+                args=(str(history_dir), "Alice", str(chat_id), queue),
+            )
+            process.start()
+            process.join(timeout=5)
+
+            self.assertFalse(process.is_alive())
+            child_result = queue.get(timeout=2)
+            self.assertEqual(child_result, "acquired")
 
 
 if __name__ == "__main__":

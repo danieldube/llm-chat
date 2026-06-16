@@ -12,6 +12,7 @@ from pathlib import Path
 from llm_chat.assets import GenerationSettings, load_roleplay_assets
 from llm_chat.chat import ChatSession
 from llm_chat.errors import ChatCliError
+from llm_chat.history import ChatHistoryRepository
 from llm_chat.memory import MemoryRepository, parse_memory_markdown
 from llm_chat.server import HttpJsonClient, LlamaServerProcess, ServerOptions
 
@@ -30,6 +31,7 @@ DEFAULT_GENERATION_PARAMS_PATH = Path("roleplay/generation_params.json")
 DEFAULT_MEMORIES_PATH = Path("roleplay/memories.md")
 DEFAULT_MEMORY_DB_PATH = Path("generated/memories.db")
 DEFAULT_CHAT_DEBUG_LOG_PATH = Path("generated/chat-debug.log")
+DEFAULT_CHAT_HISTORY_DIR = Path("generated/chats")
 DEFAULT_LOG_PATH = Path("generated/llama-server.log")
 DEFAULT_MEMORY_TOP_K = 5
 DEFAULT_MEMORY_MAX_TOKENS = 800
@@ -164,6 +166,23 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--chat-history-dir",
+        type=Path,
+        default=DEFAULT_CHAT_HISTORY_DIR,
+        help=f"Directory for persisted chat transcripts (default: {DEFAULT_CHAT_HISTORY_DIR})",
+    )
+    parser.add_argument(
+        "--chat-id",
+        type=str,
+        default="latest",
+        help="Chat to load at startup: latest, new, or a specific chat id",
+    )
+    parser.add_argument(
+        "--list-chats",
+        action="store_true",
+        help="List available chats for the current character and exit",
+    )
+    parser.add_argument(
         "--log-file",
         type=Path,
         default=DEFAULT_LOG_PATH,
@@ -202,8 +221,11 @@ def run(argv: list[str] | None = None) -> int:
             memory_records = parse_memory_markdown(memories_content)
             memory_repo = MemoryRepository(args.memory_db_path, verbose=verbose)
             memory_repo.initialize()
-            memory_repo.upsert_memories(memory_records)
-            log_step(f"Memory database ready: {len(memory_records)} memories indexed")
+            added_count = memory_repo.insert_new_memories(memory_records)
+            log_step(
+                "Memory database ready: "
+                f"{added_count} new memories added ({len(memory_records)} total in file)"
+            )
         except ChatCliError:
             raise
         except Exception as error:
@@ -218,67 +240,102 @@ def run(argv: list[str] | None = None) -> int:
     elif verbose:
         log_step(f"No memories file found at {args.memories} (optional)")
 
-    log_step(f"Configuring server: {args.host}:{args.port} with {args.model}")
-    server_options = ServerOptions(
-        llama_cpp_path=args.llama_cpp_path,
-        host=args.host,
-        port=args.port,
-        model=args.model,
-        ctx_size=args.ctx_size,
-        threads=args.threads,
-        threads_batch=args.threads_batch,
-        startup_timeout_seconds=args.startup_timeout,
-        log_path=args.log_file,
-    )
+    history_repo = ChatHistoryRepository(args.chat_history_dir)
+    selected_chat_id = args.chat_id
+    if args.list_chats:
+        chats = history_repo.list_chats(assets.character_name)
+        if not chats:
+            print(f"No saved chats for {assets.character_name}.")
+            print("Start a chat first to create one.")
+        else:
+            print(f"Saved chats for {assets.character_name}:")
+            for chat in chats:
+                print(f"- {chat.chat_id} ({chat.message_count} messages, updated {chat.updated_at})")
+        return 0
 
-    log_step(f"Starting llama-server (logging to {args.log_file})")
-    if verbose:
-        command = [
-            str(server_options.executable_path),
-            "-hf",
-            server_options.model,
-            "--host",
-            server_options.host,
-            "--port",
-            str(server_options.port),
-        ]
-        print(f"[*] Command: {' '.join(command[:5])} ...", file=sys.stderr)
+    if selected_chat_id == "latest":
+        selected_chat_id = history_repo.latest_chat_id(assets.character_name)
+        if selected_chat_id is None:
+            selected_chat_id = history_repo.create_chat(assets.character_name)
+    elif selected_chat_id == "new":
+        selected_chat_id = history_repo.create_chat(assets.character_name)
 
-    server = LlamaServerProcess(server_options, generation_settings)
-    server.start()
-
-    client = HttpJsonClient(server_options.base_url, timeout_seconds=args.request_timeout)
-    chat_debug_log_path: Path | None = None
-    if verbose:
-        chat_debug_log_path = args.chat_debug_log_file
-        chat_debug_log_path.parent.mkdir(parents=True, exist_ok=True)
-        chat_debug_log_path.write_text("", encoding="utf-8")
-        log_step(f"Writing chat/memory debug trace to {chat_debug_log_path}")
-
-    session = ChatSession(
-        assets,
-        generation_settings,
-        client,
-        memory_repo=memory_repo,
-        memory_top_k=args.memory_top_k,
-        memory_max_tokens=args.memory_max_tokens,
-        debug_log_path=chat_debug_log_path,
-    )
-
-    print(f"llama-server ready at {server_options.base_url}")
-    print(f"log file: {server_options.log_path}")
-    print(f"character: {assets.character_name}")
-    if chat_debug_log_path is not None:
-        print(f"chat debug log: {chat_debug_log_path}")
-    if memory_repo is not None:
-        memory_count = memory_repo.count_memories()
-        print(f"memories: {memory_count} loaded")
-    time.sleep(1.0)
+    chat_lock = history_repo.acquire_chat_lock(assets.character_name, selected_chat_id)
+    session: ChatSession | None = None
     try:
-        session.run()
+        initial_messages = history_repo.load_chat(assets.character_name, selected_chat_id)
+
+        log_step(f"Configuring server: {args.host}:{args.port} with {args.model}")
+        server_options = ServerOptions(
+            llama_cpp_path=args.llama_cpp_path,
+            host=args.host,
+            port=args.port,
+            model=args.model,
+            ctx_size=args.ctx_size,
+            threads=args.threads,
+            threads_batch=args.threads_batch,
+            startup_timeout_seconds=args.startup_timeout,
+            log_path=args.log_file,
+        )
+
+        log_step(f"Starting llama-server (logging to {args.log_file})")
+        if verbose:
+            command = [
+                str(server_options.executable_path),
+                "-hf",
+                server_options.model,
+                "--host",
+                server_options.host,
+                "--port",
+                str(server_options.port),
+            ]
+            print(f"[*] Command: {' '.join(command[:5])} ...", file=sys.stderr)
+
+        server = LlamaServerProcess(server_options, generation_settings)
+        server.start()
+
+        client = HttpJsonClient(server_options.base_url, timeout_seconds=args.request_timeout)
+
+        chat_debug_log_path: Path | None = None
+        if verbose:
+            chat_debug_log_path = args.chat_debug_log_file
+            chat_debug_log_path.parent.mkdir(parents=True, exist_ok=True)
+            chat_debug_log_path.write_text("", encoding="utf-8")
+            log_step(f"Writing chat/memory debug trace to {chat_debug_log_path}")
+
+        session = ChatSession(
+            assets,
+            generation_settings,
+            client,
+            memory_repo=memory_repo,
+            memory_top_k=args.memory_top_k,
+            memory_max_tokens=args.memory_max_tokens,
+            debug_log_path=chat_debug_log_path,
+            history_repo=history_repo,
+            chat_id=selected_chat_id,
+            initial_messages=initial_messages,
+            chat_lock=chat_lock,
+        )
+
+        print(f"llama-server ready at {server_options.base_url}")
+        print(f"log file: {server_options.log_path}")
+        print(f"character: {assets.character_name}")
+        print(f"chat: {selected_chat_id}")
+        if chat_debug_log_path is not None:
+            print(f"chat debug log: {chat_debug_log_path}")
+        if memory_repo is not None:
+            memory_count = memory_repo.count_memories()
+            print(f"memories: {memory_count} loaded")
+        time.sleep(1.0)
+        try:
+            session.run()
+        finally:
+            server.stop()
+        return 0
     finally:
-        server.stop()
-    return 0
+        # If startup fails before ChatSession enters its own lifecycle, release lock here.
+        if session is None:
+            chat_lock.release()
 
 
 def entrypoint() -> int:

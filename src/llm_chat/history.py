@@ -1,0 +1,251 @@
+"""Chat history persistence and listing."""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import re
+import tempfile
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+
+from llm_chat.errors import ChatCliError
+
+
+@dataclass(frozen=True)
+class ChatSummary:
+    """Minimal metadata for chat selection UI."""
+
+    chat_id: str
+    message_count: int
+    updated_at: str
+
+
+@dataclass
+class ChatLockHandle:
+    """Represents an active process lock for one chat ID."""
+
+    chat_id: str
+    lock_path: Path
+    _file_handle: object
+    _released: bool = False
+
+    def release(self) -> None:
+        """Release lock and close file descriptor."""
+        if self._released:
+            return
+        try:
+            fcntl.flock(self._file_handle.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            # Best-effort unlock: descriptor may already be closed on abnormal paths.
+            pass
+        finally:
+            try:
+                self._file_handle.close()
+            finally:
+                self._released = True
+
+
+class ChatHistoryRepository:
+    """File-backed chat history repository scoped by character name."""
+
+    def __init__(self, base_dir: Path) -> None:
+        self._base_dir = base_dir
+
+    def resolve_character_dir(self, character_name: str) -> Path:
+        """Resolve persistent storage path for one character."""
+        slug = _slugify(character_name)
+        return self._base_dir / slug
+
+    def create_chat(self, character_name: str) -> str:
+        """Create a new empty chat and return its chat ID."""
+        chat_id = f"{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S-%f')}-{uuid.uuid4().hex[:8]}"
+        self.save_chat(character_name, chat_id, [])
+        return chat_id
+
+    def acquire_chat_lock(self, character_name: str, chat_id: str) -> ChatLockHandle:
+        """Acquire an exclusive non-blocking lock for one chat ID."""
+        if not _is_valid_chat_id(chat_id):
+            raise ChatCliError(
+                f"Invalid chat id: {chat_id}",
+                hints=[
+                    "Use only letters, digits, underscore, or hyphen",
+                    "Select an ID from /chats or --list-chats output",
+                ],
+            )
+
+        try:
+            lock_dir = self.resolve_character_dir(character_name) / ".locks"
+            lock_dir.mkdir(parents=True, exist_ok=True)
+            lock_path = lock_dir / f"{chat_id}.lock"
+            file_handle = lock_path.open("a+", encoding="utf-8")
+            try:
+                fcntl.flock(file_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as error:
+                file_handle.close()
+                raise ChatCliError(
+                    f"Chat '{chat_id}' is already open in another llm-chat process",
+                    hints=[
+                        "Pick another chat with /switch <chat-id>",
+                        "Create a fresh chat with /newchat or --chat-id new",
+                        "Close the other process if you want to reuse this chat id",
+                    ],
+                ) from error
+
+            # Keep operator-visible metadata in the lock file for debugging.
+            try:
+                file_handle.seek(0)
+                file_handle.truncate(0)
+                file_handle.write(f"pid={os.getpid()}\nacquired_at={_utc_now_iso()}\n")
+                file_handle.flush()
+            except OSError:
+                fcntl.flock(file_handle.fileno(), fcntl.LOCK_UN)
+                file_handle.close()
+                raise
+            return ChatLockHandle(chat_id=chat_id, lock_path=lock_path, _file_handle=file_handle)
+        except ChatCliError:
+            raise
+        except OSError as error:
+            raise ChatCliError(
+                f"Failed to acquire chat lock for '{chat_id}': {error}",
+                hints=[
+                    f"Check write permissions for {self._base_dir}",
+                    "Ensure no file system issues under generated/chats",
+                    "Try a different --chat-history-dir path",
+                ],
+            ) from error
+
+    def save_chat(self, character_name: str, chat_id: str, messages: list[dict[str, str]]) -> None:
+        """Persist chat transcript to disk."""
+        if not _is_valid_chat_id(chat_id):
+            raise ChatCliError(
+                f"Invalid chat id: {chat_id}",
+                hints=[
+                    "Use only letters, digits, underscore, or hyphen",
+                    "Select an ID from /chats or --list-chats output",
+                ],
+            )
+
+        payload = {
+            "chat_id": chat_id,
+            "character_name": character_name,
+            "updated_at": _utc_now_iso(),
+            "messages": messages,
+        }
+
+        try:
+            character_dir = self.resolve_character_dir(character_name)
+            character_dir.mkdir(parents=True, exist_ok=True)
+            path = self._chat_path(character_name, chat_id)
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=str(character_dir),
+                prefix=f".{chat_id}.",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp_file:
+                tmp_file.write(json.dumps(payload, indent=2))
+                tmp_path = Path(tmp_file.name)
+            tmp_path.replace(path)
+        except OSError as error:
+            raise ChatCliError(
+                f"Failed to save chat history: {error}",
+                hints=[
+                    f"Check write permissions for {self._base_dir}",
+                    "Ensure disk has free space",
+                    "Try using a different generated directory",
+                ],
+            ) from error
+
+    def load_chat(self, character_name: str, chat_id: str) -> list[dict[str, str]]:
+        """Load one chat transcript by ID."""
+        path = self._chat_path(character_name, chat_id)
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError as error:
+            raise ChatCliError(
+                f"Chat not found: {chat_id}",
+                hints=[
+                    "Use /chats or --list-chats to view available chats",
+                    "Start a new chat with /newchat",
+                ],
+            ) from error
+        except json.JSONDecodeError as error:
+            raise ChatCliError(
+                f"Chat history file is corrupted: {path}",
+                hints=[
+                    "Fix or remove the corrupted JSON file",
+                    "Use /newchat to start a fresh chat",
+                ],
+            ) from error
+
+        messages = payload.get("messages")
+        if not isinstance(messages, list):
+            raise ChatCliError(
+                f"Invalid chat history format in {path}",
+                hints=[
+                    "Expected JSON with a messages list",
+                    "Remove the file to recreate it automatically",
+                ],
+            )
+        return [message for message in messages if isinstance(message, dict)]
+
+    def list_chats(self, character_name: str) -> list[ChatSummary]:
+        """List saved chats for a character, newest first."""
+        character_dir = self.resolve_character_dir(character_name)
+        if not character_dir.exists():
+            return []
+
+        summaries: list[ChatSummary] = []
+        for path in character_dir.glob("*.json"):
+            try:
+                payload = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+
+            messages = payload.get("messages")
+            updated_at = str(payload.get("updated_at", ""))
+            if not isinstance(messages, list):
+                continue
+            summaries.append(
+                ChatSummary(
+                    chat_id=path.stem,
+                    message_count=len(messages),
+                    updated_at=updated_at,
+                )
+            )
+        return sorted(summaries, key=lambda item: item.updated_at, reverse=True)
+
+    def latest_chat_id(self, character_name: str) -> str | None:
+        """Return latest chat ID for a character, if any."""
+        summaries = self.list_chats(character_name)
+        if not summaries:
+            return None
+        return summaries[0].chat_id
+
+    def _chat_path(self, character_name: str, chat_id: str) -> Path:
+        return self.resolve_character_dir(character_name) / f"{chat_id}.json"
+
+
+def _slugify(value: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_-]+", "-", value.strip().lower())
+    return cleaned.strip("-") or "character"
+
+
+def _is_valid_chat_id(chat_id: str) -> bool:
+    return bool(re.fullmatch(r"[A-Za-z0-9_-]+", chat_id))
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds")
+
+
+
+
+
+
+
