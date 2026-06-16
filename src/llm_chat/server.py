@@ -9,7 +9,7 @@ import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -215,7 +215,7 @@ class SharedLlamaServerGuard:
         self._generation_settings = generation_settings
         self._lock_path = self._server_options.log_path.parent / "llama-server-session.lock"
 
-    def ensure_server_running(self) -> None:
+    def ensure_server_running(self) -> Literal["reused", "started"]:
         """Ensure a compatible server is available, starting one when needed."""
         with self._acquire_startup_lock():
             health_client = HttpJsonClient(self._server_options.base_url, timeout_seconds=5.0)
@@ -242,9 +242,10 @@ class SharedLlamaServerGuard:
                         ],
                         log_path=self._server_options.log_path,
                     )
-                return
+                return "reused"
 
             LlamaServerProcess(self._server_options, self._generation_settings).start()
+            return "started"
 
     @property
     def log_path(self) -> Path:

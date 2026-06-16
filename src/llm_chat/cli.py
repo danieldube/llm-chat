@@ -322,7 +322,7 @@ def run(argv: list[str] | None = None) -> int:
             print(f"[*] Command: {' '.join(command[:5])} ...", file=sys.stderr)
 
         server_guard = SharedLlamaServerGuard(server_options, generation_settings)
-        server_guard.ensure_server_running()
+        server_status = server_guard.ensure_server_running()
 
         base_client = HttpJsonClient(server_options.base_url, timeout_seconds=args.request_timeout)
         client = ManagedServerClient(base_client, server_guard)
@@ -352,6 +352,10 @@ def run(argv: list[str] | None = None) -> int:
         )
 
         print(f"llama-server ready at {server_options.base_url}")
+        if server_status == "reused":
+            print("server status: reused existing compatible llama-server")
+        else:
+            print("server status: started a new llama-server process")
         print(f"log file: {server_options.log_path}")
         print(f"character: {assets.character_name}")
         print(f"chat: {selected_chat_id}")

@@ -53,9 +53,10 @@ class SharedLlamaServerGuardTests(unittest.TestCase):
                 patch.object(guard, "_detect_running_model", return_value="repo/model:Q4"),
                 patch("llm_chat.server.LlamaServerProcess.start") as start_mock,
             ):
-                guard.ensure_server_running()
+                status = guard.ensure_server_running()
 
             start_mock.assert_not_called()
+            self.assertEqual(status, "reused")
 
     def test_fails_when_running_server_model_differs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -138,9 +139,10 @@ class SharedLlamaServerGuardTests(unittest.TestCase):
                 patch.object(guard, "_is_server_ready", return_value=False),
                 patch("llm_chat.server.LlamaServerProcess.start") as start_mock,
             ):
-                guard.ensure_server_running()
+                status = guard.ensure_server_running()
 
             start_mock.assert_called_once()
+            self.assertEqual(status, "started")
 
 
 class ManagedServerClientTests(unittest.TestCase):
