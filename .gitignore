@@ -25,5 +25,5 @@ dist/
 .vscode/
 
 # Runtime/generated outputs
-generated/*.log
+generated/*
 
