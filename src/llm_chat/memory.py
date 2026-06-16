@@ -11,6 +11,39 @@ from pathlib import Path
 
 from llm_chat.errors import ChatCliError
 
+STOPWORDS = {
+    "a",
+    "an",
+    "and",
+    "are",
+    "as",
+    "at",
+    "be",
+    "by",
+    "for",
+    "from",
+    "how",
+    "in",
+    "is",
+    "it",
+    "of",
+    "on",
+    "or",
+    "that",
+    "the",
+    "to",
+    "was",
+    "were",
+    "what",
+    "when",
+    "where",
+    "who",
+    "why",
+    "with",
+    "you",
+    "your",
+}
+
 
 @dataclass(frozen=True)
 class MemoryRecord:
@@ -216,7 +249,10 @@ class MemoryRepository:
         tokens = re.findall(r"[A-Za-z0-9_]+", query.lower())
         if not tokens:
             return ""
-        return " AND ".join(f'"{token}"' for token in tokens)
+        keywords = [token for token in tokens if token not in STOPWORDS]
+        selected = keywords or tokens
+        # OR matching avoids over-constraining natural-language questions.
+        return " OR ".join(f'"{token}"' for token in selected)
 
     def count_memories(self) -> int:
         """Return total count of memories."""

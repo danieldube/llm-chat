@@ -208,6 +208,11 @@ class MemoryRetrievalTests(unittest.TestCase):
         self.assertGreater(len(results), 0)
         self.assertIn("Berlin", results[0])
 
+    def test_natural_language_question_retrieves_relevant_memory(self) -> None:
+        self.repo.upsert_memories([MemoryRecord(id="born", content="Born in 1990")])
+        results = self.repo.retrieve_memories("When are you born?", top_k=5)
+        self.assertTrue(any(item == "Born in 1990" for item in results))
+
     def test_unrelated_query_returns_empty(self) -> None:
         results = self.repo.retrieve_memories("xyzabc123notreal", top_k=5)
         self.assertEqual(len(results), 0)
