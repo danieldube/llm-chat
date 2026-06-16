@@ -272,6 +272,9 @@ class MemoryPromptInjectionTests(unittest.TestCase):
 
         # Mock HTTP client
         class MockClient(HttpJsonClient):
+            def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any:
+                yield "Mock reply"
+
             def post_json(self, path: str, payload: dict[str, Any]) -> Any:
                 return {"choices": [{"message": {"content": "Mock reply"}}]}
 
@@ -305,6 +308,9 @@ class MemoryPromptInjectionTests(unittest.TestCase):
         )
 
         class MockClient(HttpJsonClient):
+            def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any:
+                yield "Mock reply"
+
             def post_json(self, path: str, payload: dict[str, Any]) -> Any:
                 return {"choices": [{"message": {"content": "Mock reply"}}]}
 
@@ -330,6 +336,9 @@ class MemoryPromptInjectionTests(unittest.TestCase):
         )
 
         class MockClient(HttpJsonClient):
+            def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any:
+                yield "Mock reply"
+
             def post_json(self, path: str, payload: dict[str, Any]) -> Any:
                 return {"choices": [{"message": {"content": "Mock reply"}}]}
 

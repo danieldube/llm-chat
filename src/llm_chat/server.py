@@ -51,6 +51,74 @@ class HttpJsonClient:
     def post_json(self, path: str, payload: dict[str, Any]) -> Any:
         return self._request_json("POST", path, payload)
 
+    def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any:
+        """Yield streamed text deltas from an SSE chat completion endpoint."""
+        data = json.dumps(payload).encode("utf-8")
+        request = Request(
+            url=f"{self._base_url}{path}",
+            headers={
+                "Accept": "text/event-stream, application/json",
+                "Content-Type": "application/json",
+            },
+            data=data,
+            method="POST",
+        )
+
+        try:
+            with urlopen(request, timeout=self._timeout_seconds) as response:
+                for raw_line in response:
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line or not line.startswith("data:"):
+                        continue
+                    data_line = line[5:].strip()
+                    if data_line == "[DONE]":
+                        return
+                    try:
+                        event = json.loads(data_line)
+                    except json.JSONDecodeError as error:
+                        raise ChatCliError(
+                            f"{path} stream returned invalid JSON event: {data_line}",
+                            hints=[
+                                "Check the llama-server log file for stream errors",
+                                "Verify llama-server supports OpenAI streaming responses",
+                                "Try non-stream mode to compare behavior",
+                            ],
+                        ) from error
+
+                    try:
+                        delta = event["choices"][0]["delta"].get("content")
+                    except (KeyError, IndexError, TypeError) as error:
+                        raise ChatCliError(
+                            f"Unexpected streamed response format from llama-server: {event}",
+                            hints=[
+                                "Response structure doesn't match OpenAI streaming format",
+                                "Check that llama-server is the correct version",
+                                "See logs: generated/llama-server.log",
+                            ],
+                        ) from error
+
+                    if isinstance(delta, str) and delta:
+                        yield delta
+        except HTTPError as error:
+            message = error.read().decode("utf-8", errors="replace")
+            raise ChatCliError(
+                f"POST {path} streaming request failed with HTTP {error.code}: {message}",
+                hints=[
+                    "Check the llama-server log file for details",
+                    "Verify llama-server supports streaming for this endpoint",
+                    "Try reducing generation settings if the model is overloaded",
+                ],
+            ) from error
+        except URLError as error:
+            raise ChatCliError(
+                f"Cannot reach llama-server at {self._base_url}",
+                hints=[
+                    "Check if the server is running (logs at generated/llama-server.log)",
+                    f"Verify port acceptance: lsof -i :{self._base_url.split(':')[-1]} or netstat",
+                    "llama-server may still be initializing - wait a moment",
+                ],
+            ) from error
+
     def _request_json(
         self,
         method: str,

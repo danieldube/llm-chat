@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import sys
+import threading
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -38,8 +40,11 @@ class ChatSession:
 
     def run(self) -> None:
         """Run interactive chat loop."""
+        needs_full_render = True
         while True:
-            self._render()
+            if needs_full_render:
+                self._render()
+                needs_full_render = False
             try:
                 user_input = input("You> ").strip()
             except EOFError:
@@ -55,6 +60,7 @@ class ChatSession:
                 return
             if user_input == "/reset":
                 self._messages.clear()
+                needs_full_render = True
                 continue
 
             self._messages.append({"role": "user", "content": user_input})
@@ -100,16 +106,59 @@ class ChatSession:
 
         payload = {
             "model": "local",
-            "stream": False,
+            "stream": True,
             "messages": [
                 {"role": "system", "content": system_message},
                 *self._messages,
             ],
             **self._generation_settings.to_request_options(),
         }
-        response = self._client.post_json("/v1/chat/completions", payload)
+        return self._stream_reply(payload)
+
+    def _stream_reply(self, payload: dict[str, object]) -> str:
+        """Stream the assistant response to terminal while collecting full text."""
+        speaker = self._assets.character_name
+        spinner = _ThinkingSpinner(f"{speaker}> thinking")
+        chunks: list[str] = []
+        started_output = False
+
+        if not spinner.enabled:
+            print(f"{speaker}> ", end="", flush=True)
+            started_output = True
+        else:
+            spinner.start()
+
         try:
-            return str(response["choices"][0]["message"]["content"]).strip()
+            for delta in self._client.post_json_stream("/v1/chat/completions", payload):
+                if not started_output:
+                    spinner.stop(clear_line=True)
+                    print(f"{speaker}> ", end="", flush=True)
+                    started_output = True
+                print(delta, end="", flush=True)
+                chunks.append(delta)
+        except ChatCliError:
+            if spinner.enabled:
+                spinner.stop(clear_line=True)
+            if started_output:
+                print()
+            raise
+
+        if spinner.enabled:
+            # Only clear when no streamed text was printed on the current line.
+            spinner.stop(clear_line=not started_output)
+
+        reply = "".join(chunks).strip()
+        if reply:
+            if started_output:
+                print()
+            return reply
+
+        # Fallback for servers that ignore stream mode and return full JSON body.
+        non_stream_payload = dict(payload)
+        non_stream_payload["stream"] = False
+        response = self._client.post_json("/v1/chat/completions", non_stream_payload)
+        try:
+            reply = str(response["choices"][0]["message"]["content"]).strip()
         except (KeyError, IndexError, TypeError) as error:
             raise ChatCliError(
                 f"Unexpected response format from llama-server: {response}",
@@ -120,6 +169,22 @@ class ChatSession:
                     "See logs: generated/llama-server.log",
                 ],
             ) from error
+
+        if reply:
+            if started_output:
+                print(reply)
+            else:
+                print(f"{speaker}> {reply}")
+            return reply
+
+        raise ChatCliError(
+            "llama-server returned an empty assistant response",
+            hints=[
+                "Try asking again with a shorter prompt",
+                "Check generation_params.json for overly restrictive values",
+                "See logs: generated/llama-server.log",
+            ],
+        )
 
     def _pack_memories(self, memories: list[str]) -> str:
         """Pack retrieved memories into a bounded context block, respecting token budget."""
@@ -183,6 +248,43 @@ def clear_terminal() -> None:
     """Clear terminal if both stdin and stdout are TTY."""
     if sys.stdin.isatty() and sys.stdout.isatty():
         print("\033[2J\033[H", end="")
+
+
+class _ThinkingSpinner:
+    """Minimal spinner animation shown while waiting for the first streamed token."""
+
+    def __init__(self, prefix: str, interval_seconds: float = 0.1) -> None:
+        self._prefix = prefix
+        self._interval_seconds = interval_seconds
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self.enabled = sys.stdout.isatty()
+
+    def start(self) -> None:
+        if not self.enabled:
+            return
+        self._stop_event.clear()
+        self._thread = threading.Thread(target=self._spin, daemon=True)
+        self._thread.start()
+
+    def stop(self, clear_line: bool = False) -> None:
+        if not self.enabled:
+            return
+        self._stop_event.set()
+        if self._thread is not None:
+            self._thread.join(timeout=1.0)
+            self._thread = None
+        if clear_line:
+            print("\r\033[2K", end="", flush=True)
+
+    def _spin(self) -> None:
+        frames = "|/-\\"
+        index = 0
+        while not self._stop_event.is_set():
+            frame = frames[index % len(frames)]
+            print(f"\r{self._prefix} {frame}", end="", flush=True)
+            index += 1
+            time.sleep(self._interval_seconds)
 
 
 
