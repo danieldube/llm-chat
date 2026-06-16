@@ -14,7 +14,7 @@ from llm_chat.chat import ChatSession
 from llm_chat.errors import ChatCliError
 from llm_chat.history import ChatHistoryRepository
 from llm_chat.memory import MemoryRepository, parse_memory_markdown
-from llm_chat.server import HttpJsonClient, LlamaServerProcess, ServerOptions
+from llm_chat.server import HttpJsonClient, ManagedServerClient, ServerOptions, SharedLlamaServerGuard
 
 # Default configuration
 DEFAULT_HOST = "127.0.0.1"
@@ -308,7 +308,7 @@ def run(argv: list[str] | None = None) -> int:
             log_path=args.log_file,
         )
 
-        log_step(f"Starting llama-server (logging to {args.log_file})")
+        log_step(f"Ensuring llama-server is available (logging to {args.log_file})")
         if verbose:
             command = [
                 str(server_options.executable_path),
@@ -321,10 +321,11 @@ def run(argv: list[str] | None = None) -> int:
             ]
             print(f"[*] Command: {' '.join(command[:5])} ...", file=sys.stderr)
 
-        server = LlamaServerProcess(server_options, generation_settings)
-        server.start()
+        server_guard = SharedLlamaServerGuard(server_options, generation_settings)
+        server_guard.ensure_server_running()
 
-        client = HttpJsonClient(server_options.base_url, timeout_seconds=args.request_timeout)
+        base_client = HttpJsonClient(server_options.base_url, timeout_seconds=args.request_timeout)
+        client = ManagedServerClient(base_client, server_guard)
 
         chat_debug_log_path: Path | None = None
         if verbose:
@@ -360,10 +361,7 @@ def run(argv: list[str] | None = None) -> int:
             memory_count = memory_repo.count_memories()
             print(f"memories: {memory_count} loaded")
         time.sleep(1.0)
-        try:
-            session.run()
-        finally:
-            server.stop()
+        session.run()
         return 0
     finally:
         # If startup fails before ChatSession enters its own lifecycle, release lock here.

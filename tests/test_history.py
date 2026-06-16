@@ -43,6 +43,23 @@ class ChatHistoryRepositoryTests(unittest.TestCase):
             latest = repo.latest_chat_id("Alice")
             self.assertEqual(latest, second)
 
+    def test_create_chat_uses_short_numeric_ids(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            repo = ChatHistoryRepository(Path(tmp_dir) / "chats")
+            first = repo.create_chat("Alice")
+            second = repo.create_chat("Alice")
+
+            self.assertEqual(first, "1")
+            self.assertEqual(second, "2")
+
+    def test_create_chat_ignores_legacy_non_numeric_ids_for_sequence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            repo = ChatHistoryRepository(Path(tmp_dir) / "chats")
+            repo.save_chat("Alice", "20260616-233356-861557-fa8546cc", [])
+            chat_id = repo.create_chat("Alice")
+
+            self.assertEqual(chat_id, "1")
+
     def test_invalid_chat_id_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             repo = ChatHistoryRepository(Path(tmp_dir) / "chats")

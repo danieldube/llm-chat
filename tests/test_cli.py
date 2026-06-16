@@ -7,6 +7,7 @@ import multiprocessing
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from llm_chat.cli import parse_args, run
 from llm_chat.errors import ChatCliError
@@ -60,7 +61,13 @@ class CliValidationTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            with self.assertRaises(ChatCliError):
+            with (
+                patch(
+                    "llm_chat.cli.SharedLlamaServerGuard.ensure_server_running",
+                    side_effect=ChatCliError("startup failed for test"),
+                ),
+                self.assertRaises(ChatCliError),
+            ):
                 run(
                     [
                         "--llama-cpp-path",

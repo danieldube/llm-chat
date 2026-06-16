@@ -7,12 +7,20 @@ import threading
 import time
 from datetime import datetime
 from pathlib import Path
+from typing import Any, Protocol
 
 from llm_chat.assets import GenerationSettings, RoleplayAssets
 from llm_chat.errors import ChatCliError
 from llm_chat.history import ChatHistoryRepository, ChatLockHandle
 from llm_chat.memory import MemoryRepository, estimate_tokens
-from llm_chat.server import HttpJsonClient
+
+
+class ChatClient(Protocol):
+    """Minimal HTTP interface required by ChatSession."""
+
+    def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any: ...
+
+    def post_json(self, path: str, payload: dict[str, Any]) -> Any: ...
 
 EXIT_COMMANDS = {"/exit", "/quit"}
 LIST_CHATS_COMMAND = "/chats"
@@ -27,7 +35,7 @@ class ChatSession:
         self,
         assets: RoleplayAssets,
         generation_settings: GenerationSettings,
-        client: HttpJsonClient,
+        client: ChatClient,
         memory_repo: MemoryRepository | None = None,
         memory_top_k: int = 5,
         memory_max_tokens: int = 800,

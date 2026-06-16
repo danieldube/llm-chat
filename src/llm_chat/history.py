@@ -7,9 +7,9 @@ import json
 import os
 import re
 import tempfile
-import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from typing import Any
 from pathlib import Path
 
 from llm_chat.errors import ChatCliError
@@ -61,10 +61,14 @@ class ChatHistoryRepository:
         return self._base_dir / slug
 
     def create_chat(self, character_name: str) -> str:
-        """Create a new empty chat and return its chat ID."""
-        chat_id = f"{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S-%f')}-{uuid.uuid4().hex[:8]}"
-        self.save_chat(character_name, chat_id, [])
-        return chat_id
+        """Create a new empty chat and return a short numeric chat ID."""
+        with self._acquire_chat_id_lock(character_name):
+            next_id = self._next_numeric_chat_id(character_name)
+            while self._chat_path(character_name, str(next_id)).exists():
+                next_id += 1
+            chat_id = str(next_id)
+            self.save_chat(character_name, chat_id, [])
+            return chat_id
 
     def acquire_chat_lock(self, character_name: str, chat_id: str) -> ChatLockHandle:
         """Acquire an exclusive non-blocking lock for one chat ID."""
@@ -229,6 +233,41 @@ class ChatHistoryRepository:
 
     def _chat_path(self, character_name: str, chat_id: str) -> Path:
         return self.resolve_character_dir(character_name) / f"{chat_id}.json"
+
+    def _next_numeric_chat_id(self, character_name: str) -> int:
+        character_dir = self.resolve_character_dir(character_name)
+        if not character_dir.exists():
+            return 1
+        highest = 0
+        for path in character_dir.glob("*.json"):
+            stem = path.stem
+            if stem.isdigit():
+                highest = max(highest, int(stem))
+        return highest + 1
+
+    def _acquire_chat_id_lock(self, character_name: str) -> Any:
+        lock_dir = self.resolve_character_dir(character_name) / ".locks"
+        lock_dir.mkdir(parents=True, exist_ok=True)
+        lock_path = lock_dir / "chat-id-sequence.lock"
+        lock_handle = lock_path.open("a+", encoding="utf-8")
+        fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
+        return _ChatIdAllocationLock(lock_handle)
+
+
+class _ChatIdAllocationLock:
+    """Context manager for serialized per-character chat ID allocation."""
+
+    def __init__(self, file_handle: Any) -> None:
+        self._file_handle = file_handle
+
+    def __enter__(self) -> _ChatIdAllocationLock:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        try:
+            fcntl.flock(self._file_handle.fileno(), fcntl.LOCK_UN)
+        finally:
+            self._file_handle.close()
 
 
 def _slugify(value: str) -> str:

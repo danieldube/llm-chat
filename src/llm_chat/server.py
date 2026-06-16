@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import fcntl
+import re
 import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -180,6 +182,226 @@ class HttpJsonClient:
                     "Try manually visiting http://.../health to check server status",
                 ],
             ) from error
+
+
+def is_llama_server_unreachable(error: ChatCliError) -> bool:
+    """Return True when an error indicates the server cannot be reached."""
+    return "Cannot reach llama-server" in error.message
+
+
+class SharedLlamaServerGuard:
+    """Coordinate shared llama-server startup/reuse across CLI processes."""
+
+    def __init__(
+        self,
+        server_options: ServerOptions,
+        generation_settings: GenerationSettings,
+    ) -> None:
+        self._server_options = server_options
+        self._generation_settings = generation_settings
+        self._lock_path = self._server_options.log_path.parent / "llama-server-session.lock"
+
+    def ensure_server_running(self) -> None:
+        """Ensure a compatible server is available, starting one when needed."""
+        with self._acquire_startup_lock():
+            health_client = HttpJsonClient(self._server_options.base_url, timeout_seconds=5.0)
+            if self._is_server_ready(health_client):
+                running_model = self._detect_running_model(health_client)
+                if running_model is None:
+                    raise ChatCliError(
+                        "A llama-server is already running, but its loaded model could not be determined",
+                        hints=[
+                            "Stop the existing server and retry so llm-chat can start one itself",
+                            "Or ensure the running server supports /props or /v1/models endpoints",
+                            f"Expected configured model: {self._server_options.model}",
+                        ],
+                        log_path=self._server_options.log_path,
+                    )
+
+                if not self._models_are_compatible(running_model, self._server_options.model):
+                    raise ChatCliError(
+                        "A llama-server is already running with a different model",
+                        hints=[
+                            f"Running model: {running_model}",
+                            f"Configured model: {self._server_options.model}",
+                            "Stop the existing server or change --model to match it",
+                        ],
+                        log_path=self._server_options.log_path,
+                    )
+                return
+
+            LlamaServerProcess(self._server_options, self._generation_settings).start()
+
+    @property
+    def log_path(self) -> Path:
+        """Path to shared llama-server log file used by this guard."""
+        return self._server_options.log_path
+
+    def _is_server_ready(self, client: HttpJsonClient) -> bool:
+        try:
+            health = client.get_json("/health")
+        except ChatCliError as error:
+            if is_llama_server_unreachable(error):
+                return False
+            raise
+        return isinstance(health, dict) and health.get("status") == "ok"
+
+    def _detect_running_model(self, client: HttpJsonClient) -> str | None:
+        # /props is the most direct llama-server source when available.
+        for path in ("/props", "/v1/models", "/health"):
+            try:
+                payload = client.get_json(path)
+            except ChatCliError:
+                continue
+            model = self._extract_model_from_payload(payload)
+            if model:
+                return model
+        return None
+
+    def _extract_model_from_payload(self, payload: Any) -> str | None:
+        if isinstance(payload, dict):
+            data = payload.get("data")
+            if isinstance(data, list) and data:
+                first = data[0]
+                if isinstance(first, dict) and isinstance(first.get("id"), str):
+                    return str(first["id"]).strip()
+
+            for key in (
+                "model",
+                "model_path",
+                "model_alias",
+                "hf_repo",
+                "hf_model",
+                "model_id",
+                "id",
+            ):
+                value = payload.get(key)
+                if isinstance(value, str) and value.strip():
+                    return value.strip()
+
+            for value in payload.values():
+                nested = self._extract_model_from_payload(value)
+                if nested:
+                    return nested
+
+        if isinstance(payload, list):
+            for item in payload:
+                nested = self._extract_model_from_payload(item)
+                if nested:
+                    return nested
+
+        return None
+
+    def _acquire_startup_lock(self) -> Any:
+        self._lock_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_handle = self._lock_path.open("a+", encoding="utf-8")
+        fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
+        return _ServerStartLock(lock_handle)
+
+    def _models_are_compatible(self, running_model: str, configured_model: str) -> bool:
+        running = running_model.strip()
+        configured = configured_model.strip()
+        if running == configured:
+            return True
+
+        configured_repo, configured_quant = self._parse_configured_hf_ref(configured)
+        running_repo, running_quant = self._parse_running_model_path(running)
+        if configured_repo is None or running_repo is None:
+            return False
+        if configured_repo != running_repo:
+            return False
+        if configured_quant is None or running_quant is None:
+            return True
+        return configured_quant == running_quant
+
+    def _parse_configured_hf_ref(self, model: str) -> tuple[str | None, str | None]:
+        if "/" not in model:
+            return None, None
+        repo, _, quant = model.partition(":")
+        repo = repo.strip().lower()
+        if not repo:
+            return None, None
+        quant_value = self._normalize_quant(quant) if quant else None
+        return repo, quant_value
+
+    def _parse_running_model_path(self, model: str) -> tuple[str | None, str | None]:
+        repo_match = re.search(r"models--([^/]+)--([^/]+)", model)
+        if repo_match is None:
+            return None, None
+        repo = f"{repo_match.group(1)}/{repo_match.group(2)}".lower()
+
+        quant_match = re.search(r"(Q\d+(?:_[A-Za-z0-9]+)*)", model.upper())
+        quant = self._normalize_quant(quant_match.group(1)) if quant_match else None
+        return repo, quant
+
+    def _normalize_quant(self, quant: str) -> str:
+        return quant.strip().upper()
+
+
+class _ServerStartLock:
+    """Context manager for serialized cross-process server startup checks."""
+
+    def __init__(self, file_handle: Any) -> None:
+        self._file_handle = file_handle
+
+    def __enter__(self) -> _ServerStartLock:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        try:
+            fcntl.flock(self._file_handle.fileno(), fcntl.LOCK_UN)
+        finally:
+            self._file_handle.close()
+
+
+class ManagedServerClient:
+    """HTTP client wrapper that can recover from server shutdowns."""
+
+    def __init__(self, client: HttpJsonClient, server_guard: SharedLlamaServerGuard) -> None:
+        self._client = client
+        self._server_guard = server_guard
+
+    def get_json(self, path: str) -> Any:
+        return self._with_retry(lambda: self._client.get_json(path))
+
+    def post_json(self, path: str, payload: dict[str, Any]) -> Any:
+        return self._with_retry(lambda: self._client.post_json(path, payload))
+
+    def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any:
+        self._server_guard.ensure_server_running()
+        yielded_any = False
+        try:
+            for delta in self._client.post_json_stream(path, payload):
+                yielded_any = True
+                yield delta
+            return
+        except ChatCliError as error:
+            if not is_llama_server_unreachable(error):
+                raise
+            self._server_guard.ensure_server_running()
+            if yielded_any:
+                raise ChatCliError(
+                    "Connection to llama-server was lost while streaming a response",
+                    hints=[
+                        "The server was restarted for the next request",
+                        "Please resend your last message to generate a complete reply",
+                        f"Check server logs for root cause: {self._server_guard.log_path}",
+                    ],
+                    log_path=self._server_guard.log_path,
+                ) from error
+
+        for delta in self._client.post_json_stream(path, payload):
+            yield delta
+
+    def _with_retry(self, operation: Callable[[], Any]) -> Any:
+        self._server_guard.ensure_server_running()
+        try:
+            return operation()
+        except ChatCliError as error:
+            if not is_llama_server_unreachable(error):
+                raise
+            self._server_guard.ensure_server_running()
+            return operation()
 
 
 class LlamaServerProcess:
