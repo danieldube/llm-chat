@@ -46,6 +46,12 @@ class HttpJsonClient:
     def __init__(self, base_url: str, timeout_seconds: float = 60.0) -> None:
         self._base_url = base_url.rstrip("/")
         self._timeout_seconds = timeout_seconds
+        self._last_stream_finish_reason: str | None = None
+
+    @property
+    def last_stream_finish_reason(self) -> str | None:
+        """Finish reason reported by the most recent streaming request, if any."""
+        return self._last_stream_finish_reason
 
     def get_json(self, path: str) -> Any:
         return self._request_json("GET", path)
@@ -55,6 +61,7 @@ class HttpJsonClient:
 
     def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any:
         """Yield streamed text deltas from an SSE chat completion endpoint."""
+        self._last_stream_finish_reason = None
         data = json.dumps(payload).encode("utf-8")
         request = Request(
             url=f"{self._base_url}{path}",
@@ -88,7 +95,7 @@ class HttpJsonClient:
                         ) from error
 
                     try:
-                        delta = event["choices"][0]["delta"].get("content")
+                        choice = event["choices"][0]
                     except (KeyError, IndexError, TypeError) as error:
                         raise ChatCliError(
                             f"Unexpected streamed response format from llama-server: {event}",
@@ -98,6 +105,13 @@ class HttpJsonClient:
                                 "See logs: generated/llama-server.log",
                             ],
                         ) from error
+
+                    finish_reason = choice.get("finish_reason") if isinstance(choice, dict) else None
+                    if isinstance(finish_reason, str) and finish_reason:
+                        self._last_stream_finish_reason = finish_reason
+
+                    delta_payload = choice.get("delta") if isinstance(choice, dict) else None
+                    delta = delta_payload.get("content") if isinstance(delta_payload, dict) else None
 
                     if isinstance(delta, str) and delta:
                         yield delta
@@ -360,6 +374,11 @@ class ManagedServerClient:
     def __init__(self, client: HttpJsonClient, server_guard: SharedLlamaServerGuard) -> None:
         self._client = client
         self._server_guard = server_guard
+
+    @property
+    def last_stream_finish_reason(self) -> str | None:
+        """Expose finish reason from the wrapped streaming client when available."""
+        return getattr(self._client, "last_stream_finish_reason", None)
 
     def get_json(self, path: str) -> Any:
         return self._with_retry(lambda: self._client.get_json(path))

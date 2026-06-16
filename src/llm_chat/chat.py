@@ -174,7 +174,58 @@ class ChatSession:
             "messages": payload_messages,
             **self._generation_settings.to_request_options(),
         }
-        return self._stream_reply(payload)
+        reply, finish_reason = self._stream_reply(payload)
+
+        continuation_count = 0
+        max_continuations = 2
+        while finish_reason == "length" and continuation_count < max_continuations:
+            continuation_count += 1
+            self._debug(
+                "Assistant response hit max_tokens; requesting continuation "
+                f"segment {continuation_count}/{max_continuations}"
+            )
+            continuation_prompt = (
+                "Continue from exactly where your previous response stopped. "
+                "Do not repeat prior text."
+            )
+            continuation_messages = [
+                *request_messages,
+                {"role": "assistant", "content": reply},
+                {"role": "user", "content": continuation_prompt},
+            ]
+            continuation_payload = {
+                "model": "local",
+                "stream": True,
+                "messages": [
+                    {"role": "system", "content": system_message},
+                    *continuation_messages,
+                ],
+                **self._generation_settings.to_request_options(),
+            }
+            continuation_reply, finish_reason = self._stream_reply(continuation_payload)
+            if not continuation_reply:
+                break
+            reply = self._append_reply_segment(reply, continuation_reply)
+
+        if finish_reason == "length":
+            self._debug(
+                "Assistant reply may still be truncated after continuation attempts; "
+                f"max_tokens={self._generation_settings.max_tokens}"
+            )
+
+        return reply
+
+    def _append_reply_segment(self, base: str, segment: str) -> str:
+        """Append a continuation segment while avoiding accidental word concatenation."""
+        if not base:
+            return segment
+        if not segment:
+            return base
+        if base.endswith((" ", "\n")):
+            return f"{base}{segment}"
+        if segment[0] in ".,!?;:)]}'\"":
+            return f"{base}{segment}"
+        return f"{base} {segment}"
 
     def _build_request_messages(self, system_message: str) -> list[dict[str, str]]:
         """Assemble bounded request history so latency does not grow unbounded over long chats."""
@@ -367,8 +418,8 @@ class ChatSession:
             message.get("content", "")
         ) + 4
 
-    def _stream_reply(self, payload: dict[str, object]) -> str:
-        """Stream the assistant response to terminal while collecting full text."""
+    def _stream_reply(self, payload: dict[str, object]) -> tuple[str, str | None]:
+        """Stream assistant text and return reply plus finish reason metadata."""
         speaker = self._assets.character_name
         spinner = _ThinkingSpinner(f"{speaker}> thinking")
         chunks: list[str] = []
@@ -400,17 +451,20 @@ class ChatSession:
             spinner.stop(clear_line=not started_output)
 
         reply = "".join(chunks).strip()
+        finish_reason = self._last_stream_finish_reason()
         if reply:
             if started_output:
                 print()
-            return reply
+            return reply, finish_reason
 
         # Fallback for servers that ignore stream mode and return full JSON body.
         non_stream_payload = dict(payload)
         non_stream_payload["stream"] = False
         response = self._client.post_json("/v1/chat/completions", non_stream_payload)
         try:
-            reply = str(response["choices"][0]["message"]["content"]).strip()
+            choice = response["choices"][0]
+            reply = str(choice["message"]["content"]).strip()
+            finish_reason = choice.get("finish_reason") if isinstance(choice, dict) else None
         except (KeyError, IndexError, TypeError) as error:
             raise ChatCliError(
                 f"Unexpected response format from llama-server: {response}",
@@ -427,7 +481,7 @@ class ChatSession:
                 print(reply)
             else:
                 print(f"{speaker}> {reply}")
-            return reply
+            return reply, finish_reason
 
         raise ChatCliError(
             "llama-server returned an empty assistant response",
@@ -437,6 +491,11 @@ class ChatSession:
                 "See logs: generated/llama-server.log",
             ],
         )
+
+    def _last_stream_finish_reason(self) -> str | None:
+        """Read finish reason metadata from clients that expose it."""
+        finish_reason = getattr(self._client, "last_stream_finish_reason", None)
+        return finish_reason if isinstance(finish_reason, str) else None
 
     def _pack_memories(self, memories: list[str]) -> str:
         """Pack retrieved memories into a bounded context block, respecting token budget."""

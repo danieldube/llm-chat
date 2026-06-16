@@ -225,6 +225,37 @@ class ChatStreamingTests(unittest.TestCase):
             self.assertIn("compression_ratio_est=", trace)
             self.assertIn("history_token_savings_est=", trace)
 
+    def test_request_reply_auto_continues_when_stream_hits_length_limit(self) -> None:
+        class MockClient(HttpJsonClient):
+            def __init__(self, base_url: str) -> None:
+                super().__init__(base_url)
+                self.calls = 0
+                self.payloads: list[dict[str, Any]] = []
+
+            def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any:
+                self.calls += 1
+                self.payloads.append(payload)
+                if self.calls == 1:
+                    self._last_stream_finish_reason = "length"
+                    yield "And while I must admit: my fascination with these stories is growing"
+                    return
+                self._last_stream_finish_reason = "stop"
+                yield " by leaps and bounds, remember - my job is not to get distracted."
+
+            def post_json(self, path: str, payload: dict[str, Any]) -> Any:
+                raise AssertionError("post_json fallback should not run in this test")
+
+        client = MockClient("http://localhost:8080")
+        session = ChatSession(self.assets, self.settings, client)
+        session._messages.append({"role": "user", "content": "Tell me more"})
+
+        with redirect_stdout(io.StringIO()):
+            reply = session._request_reply()
+
+        self.assertEqual(client.calls, 2)
+        self.assertIn("job is not to get distracted", reply)
+        self.assertTrue(any(msg["role"] == "user" for msg in client.payloads[1]["messages"]))
+
 
 class ChatSwitchingTests(unittest.TestCase):
     """Verify chat switching and persistence commands."""
