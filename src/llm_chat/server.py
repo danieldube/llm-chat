@@ -203,6 +203,14 @@ def is_llama_server_unreachable(error: ChatCliError) -> bool:
     return "Cannot reach llama-server" in error.message
 
 
+def is_llama_server_loading(error: ChatCliError) -> bool:
+    """Return True when /health reports a transient model-loading state."""
+    message = error.message.lower()
+    if "get /health failed with http 503" not in message:
+        return False
+    return "loading model" in message or "unavailable_error" in message
+
+
 class SharedLlamaServerGuard:
     """Coordinate shared llama-server startup/reuse across CLI processes."""
 
@@ -220,32 +228,52 @@ class SharedLlamaServerGuard:
         with self._acquire_startup_lock():
             health_client = HttpJsonClient(self._server_options.base_url, timeout_seconds=5.0)
             if self._is_server_ready(health_client):
-                running_model = self._detect_running_model(health_client)
-                if running_model is None:
-                    raise ChatCliError(
-                        "A llama-server is already running, but its loaded model could not be determined",
-                        hints=[
-                            "Stop the existing server and retry so llm-chat can start one itself",
-                            "Or ensure the running server supports /props or /v1/models endpoints",
-                            f"Expected configured model: {self._server_options.model}",
-                        ],
-                        log_path=self._server_options.log_path,
-                    )
-
-                if not self._models_are_compatible(running_model, self._server_options.model):
-                    raise ChatCliError(
-                        "A llama-server is already running with a different model",
-                        hints=[
-                            f"Running model: {running_model}",
-                            f"Configured model: {self._server_options.model}",
-                            "Stop the existing server or change --model to match it",
-                        ],
-                        log_path=self._server_options.log_path,
-                    )
+                self._validate_running_model(health_client)
                 return "reused"
+
+            if self._is_server_loading(health_client):
+                loading_state = self._wait_for_loading_server(health_client)
+                if loading_state == "ready":
+                    self._validate_running_model(health_client)
+                    return "reused"
+                if loading_state == "timeout":
+                    raise ChatCliError(
+                        "A llama-server is already starting up but did not become ready in time",
+                        hints=[
+                            "Wait a bit longer and retry the command",
+                            f"Increase --startup-timeout (current: {self._server_options.startup_timeout_seconds}s)",
+                            f"Check startup details in: {self._server_options.log_path}",
+                        ],
+                        log_path=self._server_options.log_path,
+                    )
 
             LlamaServerProcess(self._server_options, self._generation_settings).start()
             return "started"
+
+    def _validate_running_model(self, client: HttpJsonClient) -> None:
+        """Validate that an already-running server matches requested model."""
+        running_model = self._detect_running_model(client)
+        if running_model is None:
+            raise ChatCliError(
+                "A llama-server is already running, but its loaded model could not be determined",
+                hints=[
+                    "Stop the existing server and retry so llm-chat can start one itself",
+                    "Or ensure the running server supports /props or /v1/models endpoints",
+                    f"Expected configured model: {self._server_options.model}",
+                ],
+                log_path=self._server_options.log_path,
+            )
+
+        if not self._models_are_compatible(running_model, self._server_options.model):
+            raise ChatCliError(
+                "A llama-server is already running with a different model",
+                hints=[
+                    f"Running model: {running_model}",
+                    f"Configured model: {self._server_options.model}",
+                    "Stop the existing server or change --model to match it",
+                ],
+                log_path=self._server_options.log_path,
+            )
 
     @property
     def log_path(self) -> Path:
@@ -256,10 +284,29 @@ class SharedLlamaServerGuard:
         try:
             health = client.get_json("/health")
         except ChatCliError as error:
-            if is_llama_server_unreachable(error):
+            if is_llama_server_unreachable(error) or is_llama_server_loading(error):
                 return False
             raise
         return isinstance(health, dict) and health.get("status") == "ok"
+
+    def _is_server_loading(self, client: HttpJsonClient) -> bool:
+        """Return True when /health indicates an in-progress startup state."""
+        try:
+            client.get_json("/health")
+        except ChatCliError as error:
+            return is_llama_server_loading(error)
+        return False
+
+    def _wait_for_loading_server(self, client: HttpJsonClient) -> Literal["ready", "gone", "timeout"]:
+        """Wait for an already-starting server to become ready or disappear."""
+        deadline = time.monotonic() + self._server_options.startup_timeout_seconds
+        while time.monotonic() < deadline:
+            if self._is_server_ready(client):
+                return "ready"
+            if not self._is_server_loading(client):
+                return "gone"
+            time.sleep(1.0)
+        return "timeout"
 
     def _detect_running_model(self, client: HttpJsonClient) -> str | None:
         # /props is the most direct llama-server source when available.

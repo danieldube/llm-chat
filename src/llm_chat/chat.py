@@ -5,6 +5,7 @@ from __future__ import annotations
 import sys
 import threading
 import time
+import textwrap
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Protocol
@@ -47,6 +48,7 @@ class ChatSession:
         context_max_tokens: int | None = None,
         summary_max_tokens: int = 400,
         context_keep_recent_messages: int = 8,
+        verbose: bool = False,
     ) -> None:
         self._assets = assets
         self._generation_settings = generation_settings
@@ -62,6 +64,7 @@ class ChatSession:
         self._context_max_tokens = context_max_tokens
         self._summary_max_tokens = summary_max_tokens
         self._context_keep_recent_messages = context_keep_recent_messages
+        self._verbose = verbose
 
     def run(self) -> None:
         """Run interactive chat loop."""
@@ -152,6 +155,7 @@ class ChatSession:
             {"role": "system", "content": system_message},
             *request_messages,
         ]
+        self._print_request_context(payload_messages)
         request_context_tokens = self._messages_token_cost(payload_messages)
         raw_history_tokens = self._messages_token_cost(self._messages)
         sent_history_tokens = self._messages_token_cost(request_messages)
@@ -491,6 +495,22 @@ class ChatSession:
                 "See logs: generated/llama-server.log",
             ],
         )
+
+    def _print_request_context(self, payload_messages: list[dict[str, str]]) -> None:
+        """Emit full request context to debug log when available."""
+        lines = ["[*] Request context window sent to /v1/chat/completions:"]
+        for index, message in enumerate(payload_messages, start=1):
+            role = message.get("role", "unknown")
+            content = message.get("content", "")
+            lines.append(f"[{index}] role={role}")
+            if content:
+                lines.extend(textwrap.indent(content, "    ").splitlines())
+            else:
+                lines.append("    <empty>")
+        lines.append("[*] End request context window")
+
+        for line in lines:
+            self._debug(line)
 
     def _last_stream_finish_reason(self) -> str | None:
         """Read finish reason metadata from clients that expose it."""

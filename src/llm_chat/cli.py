@@ -349,6 +349,7 @@ def run(argv: list[str] | None = None) -> int:
             context_max_tokens=args.context_max_tokens,
             summary_max_tokens=args.summary_max_tokens,
             context_keep_recent_messages=args.context_keep_recent_messages,
+            verbose=verbose,
         )
 
         print(f"llama-server ready at {server_options.base_url}")

@@ -137,12 +137,33 @@ class SharedLlamaServerGuardTests(unittest.TestCase):
             with (
                 patch.object(guard, "_acquire_startup_lock", return_value=fake_lock),
                 patch.object(guard, "_is_server_ready", return_value=False),
+                patch.object(guard, "_is_server_loading", return_value=False),
                 patch("llm_chat.server.LlamaServerProcess.start") as start_mock,
             ):
                 status = guard.ensure_server_running()
 
             start_mock.assert_called_once()
             self.assertEqual(status, "started")
+
+    def test_reuses_server_when_health_endpoint_reports_loading_model(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            guard = SharedLlamaServerGuard(self._server_options(tmp_dir), self._generation_settings())
+            fake_lock = MagicMock()
+            fake_lock.__enter__ = MagicMock(return_value=fake_lock)
+            fake_lock.__exit__ = MagicMock(return_value=None)
+
+            with (
+                patch.object(guard, "_acquire_startup_lock", return_value=fake_lock),
+                patch.object(guard, "_is_server_ready", return_value=False),
+                patch.object(guard, "_is_server_loading", return_value=True),
+                patch.object(guard, "_wait_for_loading_server", return_value="ready"),
+                patch.object(guard, "_detect_running_model", return_value="repo/model:Q4"),
+                patch("llm_chat.server.LlamaServerProcess.start") as start_mock,
+            ):
+                status = guard.ensure_server_running()
+
+            start_mock.assert_not_called()
+            self.assertEqual(status, "reused")
 
 
 class ManagedServerClientTests(unittest.TestCase):

@@ -5,7 +5,7 @@ from __future__ import annotations
 import io
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -255,6 +255,62 @@ class ChatStreamingTests(unittest.TestCase):
         self.assertEqual(client.calls, 2)
         self.assertIn("job is not to get distracted", reply)
         self.assertTrue(any(msg["role"] == "user" for msg in client.payloads[1]["messages"]))
+
+    def test_verbose_mode_does_not_print_context_window_to_stderr(self) -> None:
+        class MockClient(HttpJsonClient):
+            def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any:
+                yield "Verbose"
+
+            def post_json(self, path: str, payload: dict[str, Any]) -> Any:
+                return {"choices": [{"message": {"content": "Verbose"}}]}
+
+        session = ChatSession(
+            self.assets,
+            self.settings,
+            MockClient("http://localhost:8080"),
+            verbose=True,
+        )
+        session._messages.append({"role": "user", "content": "Hello there"})
+
+        stdout_stream = io.StringIO()
+        stderr_stream = io.StringIO()
+        with redirect_stdout(stdout_stream), redirect_stderr(stderr_stream):
+            reply = session._request_reply()
+
+        self.assertEqual(reply, "Verbose")
+        stderr_output = stderr_stream.getvalue()
+        self.assertEqual(stderr_output, "")
+
+    def test_verbose_mode_writes_full_request_context_window_to_debug_log(self) -> None:
+        class MockClient(HttpJsonClient):
+            def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any:
+                yield "Logged"
+
+            def post_json(self, path: str, payload: dict[str, Any]) -> Any:
+                return {"choices": [{"message": {"content": "Logged"}}]}
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            debug_log = Path(tmp_dir) / "chat-debug.log"
+            session = ChatSession(
+                self.assets,
+                self.settings,
+                MockClient("http://localhost:8080"),
+                debug_log_path=debug_log,
+                verbose=True,
+            )
+            session._messages.append({"role": "user", "content": "Please log this context"})
+
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                reply = session._request_reply()
+
+            self.assertEqual(reply, "Logged")
+            trace = debug_log.read_text(encoding="utf-8")
+            self.assertIn("Request context window sent to /v1/chat/completions", trace)
+            self.assertIn("role=system", trace)
+            self.assertIn("You are helpful", trace)
+            self.assertIn("role=user", trace)
+            self.assertIn("Please log this context", trace)
+            self.assertIn("End request context window", trace)
 
 
 class ChatSwitchingTests(unittest.TestCase):
