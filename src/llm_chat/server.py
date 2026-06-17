@@ -40,6 +40,191 @@ class ServerOptions:
         return self.llama_cpp_path / "build" / "bin" / "llama-server"
 
 
+@dataclass(frozen=True)
+class SlotInfo:
+    """One llama-server slot plus current usage state."""
+
+    slot_id: int
+    in_use: bool
+
+
+@dataclass(frozen=True)
+class SlotInventory:
+    """Runtime slot inventory reported by llama-server."""
+
+    supported: bool
+    slots: list[SlotInfo]
+    reason: str | None = None
+
+    @property
+    def used_slot_ids(self) -> list[int]:
+        return sorted(slot.slot_id for slot in self.slots if slot.in_use)
+
+    @property
+    def free_slot_ids(self) -> list[int]:
+        return sorted(slot.slot_id for slot in self.slots if not slot.in_use)
+
+
+@dataclass
+class SlotReservationHandle:
+    """Represents a held local lock for one selected llama-server slot."""
+
+    slot_id: int
+    lock_path: Path
+    _file_handle: object
+    _released: bool = False
+
+    def release(self) -> None:
+        """Release reserved slot lock and close descriptor."""
+        if self._released:
+            return
+        try:
+            fcntl.flock(self._file_handle.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        finally:
+            try:
+                self._file_handle.close()
+            finally:
+                self._released = True
+
+
+def discover_server_slots(client: HttpJsonClient) -> SlotInventory:
+    """Probe llama-server for slot support and current slot usage."""
+    try:
+        payload = client.get_json("/slots")
+    except ChatCliError as error:
+        message = error.message.lower()
+        if "get /slots failed with http 404" in message:
+            return SlotInventory(
+                supported=False,
+                slots=[],
+                reason="/slots endpoint is unavailable on this llama-server build",
+            )
+        raise
+
+    slots = _parse_slot_inventory(payload)
+    if not slots:
+        return SlotInventory(
+            supported=False,
+            slots=[],
+            reason="/slots response format did not expose slot ids",
+        )
+    return SlotInventory(supported=True, slots=slots)
+
+
+def reserve_slot_for_session(slot_inventory: SlotInventory, lock_dir: Path) -> SlotReservationHandle | None:
+    """Reserve one free slot for this CLI process across its full session lifetime."""
+    if not slot_inventory.supported:
+        return None
+
+    if not slot_inventory.slots:
+        raise ChatCliError(
+            "llama-server reported slot support but no slots were available",
+            hints=[
+                "Restart llama-server with a slot-capable configuration",
+                "Check whether your llama.cpp build supports /slots",
+            ],
+        )
+
+    lock_dir.mkdir(parents=True, exist_ok=True)
+
+    for slot_id in slot_inventory.free_slot_ids:
+        lock_path = lock_dir / f"slot-{slot_id}.lock"
+        file_handle = lock_path.open("a+", encoding="utf-8")
+        try:
+            fcntl.flock(file_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            file_handle.close()
+            continue
+        return SlotReservationHandle(slot_id=slot_id, lock_path=lock_path, _file_handle=file_handle)
+
+    used = slot_inventory.used_slot_ids
+    used_text = ", ".join(str(slot_id) for slot_id in used) if used else "none"
+    raise ChatCliError(
+        "All llama-server slots are currently in use",
+        hints=[
+            f"Used slots reported by server: {used_text}",
+            "Wait for another chat session to finish and retry",
+            "Start llama-server with more slots if parallel chats are required",
+        ],
+    )
+
+
+def _parse_slot_inventory(payload: Any) -> list[SlotInfo]:
+    """Normalize common /slots payload shapes into slot descriptors."""
+    entries: list[tuple[int | None, Any]] = []
+
+    if isinstance(payload, list):
+        entries = [(index, item) for index, item in enumerate(payload)]
+    elif isinstance(payload, dict):
+        if isinstance(payload.get("slots"), list):
+            entries = [(index, item) for index, item in enumerate(payload["slots"])]
+        elif isinstance(payload.get("data"), list):
+            entries = [(index, item) for index, item in enumerate(payload["data"])]
+        else:
+            dict_entries: list[tuple[int | None, Any]] = []
+            for key, value in payload.items():
+                if not isinstance(value, dict):
+                    continue
+                try:
+                    key_index: int | None = int(str(key))
+                except ValueError:
+                    key_index = None
+                dict_entries.append((key_index, value))
+            entries = dict_entries
+
+    slots: list[SlotInfo] = []
+    for fallback_index, item in entries:
+        if not isinstance(item, dict):
+            continue
+        slot_id = _extract_slot_id(item, fallback_index)
+        if slot_id is None:
+            continue
+        slots.append(SlotInfo(slot_id=slot_id, in_use=_slot_in_use(item)))
+
+    deduped: dict[int, SlotInfo] = {}
+    for slot in slots:
+        existing = deduped.get(slot.slot_id)
+        if existing is None:
+            deduped[slot.slot_id] = slot
+            continue
+        deduped[slot.slot_id] = SlotInfo(slot_id=slot.slot_id, in_use=existing.in_use or slot.in_use)
+    return sorted(deduped.values(), key=lambda item: item.slot_id)
+
+
+def _extract_slot_id(payload: dict[str, Any], fallback: int | None) -> int | None:
+    for key in ("id_slot", "slot_id", "id", "slot"):
+        value = payload.get(key)
+        if isinstance(value, int):
+            return value
+        if isinstance(value, str) and value.isdigit():
+            return int(value)
+    return fallback
+
+
+def _slot_in_use(payload: dict[str, Any]) -> bool:
+    for key in ("in_use", "is_busy", "busy", "is_processing", "active", "is_active"):
+        value = payload.get(key)
+        if isinstance(value, bool):
+            return value
+
+    for key in ("state", "status"):
+        state = payload.get(key)
+        if isinstance(state, str):
+            lowered = state.strip().lower()
+            if lowered in {"free", "idle", "available", "empty", "ready"}:
+                return False
+            return True
+
+    for key in ("n_past", "prompt_tokens", "tokens", "n_tokens"):
+        value = payload.get(key)
+        if isinstance(value, int) and value > 0:
+            return True
+
+    return False
+
+
 class HttpJsonClient:
     """HTTP client for OpenAI-compatible JSON endpoints."""
 

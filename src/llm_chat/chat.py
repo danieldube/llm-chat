@@ -50,6 +50,7 @@ class ChatSession:
         context_max_tokens: int | None = None,
         summary_max_tokens: int = 400,
         context_keep_recent_messages: int = 8,
+        slot_id: int | None = None,
         verbose: bool = False,
     ) -> None:
         self._assets = assets
@@ -66,6 +67,7 @@ class ChatSession:
         self._context_max_tokens = context_max_tokens
         self._summary_max_tokens = summary_max_tokens
         self._context_keep_recent_messages = context_keep_recent_messages
+        self._slot_id = slot_id
         self._verbose = verbose
         self._step_timing = StepTimingLogger(self._debug, enabled=self._verbose)
 
@@ -201,6 +203,8 @@ class ChatSession:
             "messages": payload_messages,
             **self._generation_settings.to_request_options(),
         }
+        if self._slot_id is not None:
+            payload["id_slot"] = self._slot_id
         return request_messages, payload
 
     def _debug_request_envelope(
@@ -274,6 +278,7 @@ class ChatSession:
             "model": "local",
             "stream": True,
             "messages": [{"role": "system", "content": system_message}, *continuation_messages],
+            **({"id_slot": self._slot_id} if self._slot_id is not None else {}),
             **self._generation_settings.to_request_options(),
         }
 

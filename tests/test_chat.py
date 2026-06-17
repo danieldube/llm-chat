@@ -186,6 +186,32 @@ class ChatStreamingTests(unittest.TestCase):
             sent_messages[-1]["content"], "Final question with details " + ("detail " * 20)
         )
 
+    def test_request_reply_includes_slot_id_in_payload_when_configured(self) -> None:
+        class MockClient(HttpJsonClient):
+            last_payload: dict[str, Any] | None = None
+
+            def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any:
+                MockClient.last_payload = payload
+                yield "Slot"
+
+            def post_json(self, path: str, payload: dict[str, Any]) -> Any:
+                return {"choices": [{"message": {"content": "Slot"}}]}
+
+        session = ChatSession(
+            self.assets,
+            self.settings,
+            MockClient("http://localhost:8080"),
+            slot_id=3,
+        )
+        session._messages.append({"role": "user", "content": "Hello"})
+
+        with redirect_stdout(io.StringIO()):
+            reply = session._request_reply()
+
+        self.assertEqual(reply, "Slot")
+        self.assertIsNotNone(MockClient.last_payload)
+        self.assertEqual(MockClient.last_payload.get("id_slot"), 3)
+
     def test_context_compression_writes_detailed_debug_log(self) -> None:
         class MockClient(HttpJsonClient):
             def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any:

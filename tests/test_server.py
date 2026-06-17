@@ -9,7 +9,13 @@ from unittest.mock import MagicMock, patch
 
 from llm_chat.assets import GenerationSettings
 from llm_chat.errors import ChatCliError
-from llm_chat.server import ManagedServerClient, ServerOptions, SharedLlamaServerGuard
+from llm_chat.server import (
+    ManagedServerClient,
+    ServerOptions,
+    SharedLlamaServerGuard,
+    discover_server_slots,
+    reserve_slot_for_session,
+)
 
 
 class SharedLlamaServerGuardTests(unittest.TestCase):
@@ -250,6 +256,63 @@ class ManagedServerClientTests(unittest.TestCase):
 
         self.assertIn("lost while streaming", ctx.exception.message)
         self.assertEqual(guard.ensure_calls, 2)
+
+
+class SlotInventoryTests(unittest.TestCase):
+    """Verify llama-server slot probing and reservation behavior."""
+
+    class _SlotsClient:
+        def __init__(self, payload: object) -> None:
+            self._payload = payload
+
+        def get_json(self, path: str) -> object:
+            if path != "/slots":
+                raise AssertionError(f"unexpected path {path}")
+            return self._payload
+
+    class _NoSlotsClient:
+        def get_json(self, path: str) -> object:
+            raise ChatCliError("GET /slots failed with HTTP 404: not found")
+
+    def test_discover_server_slots_parses_used_and_free_slots(self) -> None:
+        inventory = discover_server_slots(
+            self._SlotsClient(
+                {
+                    "slots": [
+                        {"id_slot": 0, "state": "processing"},
+                        {"id_slot": 1, "state": "idle"},
+                    ]
+                }
+            )
+        )
+
+        self.assertTrue(inventory.supported)
+        self.assertEqual(inventory.used_slot_ids, [0])
+        self.assertEqual(inventory.free_slot_ids, [1])
+
+    def test_discover_server_slots_handles_unsupported_endpoint(self) -> None:
+        inventory = discover_server_slots(self._NoSlotsClient())
+
+        self.assertFalse(inventory.supported)
+        self.assertIn("/slots endpoint", inventory.reason or "")
+
+    def test_reserve_slot_for_session_fails_when_no_free_slot(self) -> None:
+        inventory = discover_server_slots(
+            self._SlotsClient(
+                {
+                    "slots": [
+                        {"id_slot": 0, "state": "processing"},
+                        {"id_slot": 1, "state": "busy"},
+                    ]
+                }
+            )
+        )
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            with self.assertRaises(ChatCliError) as ctx:
+                reserve_slot_for_session(inventory, Path(tmp_dir) / "slot-locks")
+
+        self.assertIn("All llama-server slots are currently in use", ctx.exception.message)
 
 
 if __name__ == "__main__":

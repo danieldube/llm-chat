@@ -14,7 +14,15 @@ from llm_chat.chat import ChatSession
 from llm_chat.errors import ChatCliError
 from llm_chat.history import ChatHistoryRepository
 from llm_chat.memory import MemoryRepository, parse_memory_markdown
-from llm_chat.server import HttpJsonClient, ManagedServerClient, ServerOptions, SharedLlamaServerGuard
+from llm_chat.server import (
+    HttpJsonClient,
+    ManagedServerClient,
+    ServerOptions,
+    SharedLlamaServerGuard,
+    SlotReservationHandle,
+    discover_server_slots,
+    reserve_slot_for_session,
+)
 from llm_chat.timing import StepTimingLogger
 
 # Default configuration
@@ -309,6 +317,7 @@ def run(argv: list[str] | None = None) -> int:
 
     chat_lock = history_repo.acquire_chat_lock(assets.character_name, selected_chat_id)
     session: ChatSession | None = None
+    slot_reservation: SlotReservationHandle | None = None
     try:
         with step_timing.step("startup.load_chat_history"):
             initial_messages = history_repo.load_chat(assets.character_name, selected_chat_id)
@@ -348,6 +357,32 @@ def run(argv: list[str] | None = None) -> int:
             base_client = HttpJsonClient(server_options.base_url, timeout_seconds=args.request_timeout)
             client = ManagedServerClient(base_client, server_guard)
 
+        selected_slot_id: int | None = None
+        with step_timing.step("startup.select_slot"):
+            slot_inventory = discover_server_slots(base_client)
+            used_ids = slot_inventory.used_slot_ids
+            free_ids = slot_inventory.free_slot_ids
+            log_step(
+                "Slot inventory: "
+                f"slot_support={'supported' if slot_inventory.supported else 'unsupported'}, "
+                f"used_slots={len(used_ids)}, free_slots={len(free_ids)}, "
+                f"used_ids={used_ids}, free_ids={free_ids}"
+            )
+            if not slot_inventory.supported:
+                reason = slot_inventory.reason or "unknown reason"
+                log_step(f"llama-server slot pinning unavailable: {reason}")
+            else:
+                slot_reservation = reserve_slot_for_session(
+                    slot_inventory,
+                    args.chat_history_dir / "_slot-locks",
+                )
+                selected_slot_id = slot_reservation.slot_id
+                log_step(
+                    "Reserved llama-server slot "
+                    f"{selected_slot_id} (used={slot_inventory.used_slot_ids}, "
+                    f"free_before_reservation={slot_inventory.free_slot_ids})"
+                )
+
         if verbose and chat_debug_log_path is not None:
             log_step(f"Writing chat/memory debug trace to {chat_debug_log_path}")
 
@@ -366,6 +401,7 @@ def run(argv: list[str] | None = None) -> int:
             context_max_tokens=args.context_max_tokens,
             summary_max_tokens=args.summary_max_tokens,
             context_keep_recent_messages=args.context_keep_recent_messages,
+            slot_id=selected_slot_id,
             verbose=verbose,
         )
 
@@ -379,6 +415,8 @@ def run(argv: list[str] | None = None) -> int:
         print(f"chat: {selected_chat_id}")
         if chat_debug_log_path is not None:
             print(f"chat debug log: {chat_debug_log_path}")
+        if selected_slot_id is not None:
+            print(f"slot: {selected_slot_id}")
         if memory_repo is not None:
             memory_count = memory_repo.count_memories()
             print(f"memories: {memory_count} loaded")
@@ -386,6 +424,8 @@ def run(argv: list[str] | None = None) -> int:
         session.run()
         return 0
     finally:
+        if slot_reservation is not None:
+            slot_reservation.release()
         # If startup fails before ChatSession enters its own lifecycle, release lock here.
         if session is None:
             chat_lock.release()
