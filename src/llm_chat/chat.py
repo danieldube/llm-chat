@@ -6,6 +6,7 @@ import sys
 import threading
 import time
 import textwrap
+import string
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Protocol
@@ -225,11 +226,46 @@ class ChatSession:
             return segment
         if not segment:
             return base
+        merged = self._merge_overlap(base, segment)
+        if merged is not None:
+            return merged
         if base.endswith((" ", "\n")):
+            return f"{base}{segment}"
+        if segment[0].isspace():
             return f"{base}{segment}"
         if segment[0] in ".,!?;:)]}'\"":
             return f"{base}{segment}"
         return f"{base} {segment}"
+
+    def _merge_overlap(self, base: str, segment: str) -> str | None:
+        """Merge continuation text when the model repeats prior output before continuing."""
+        segment_lstrip = segment.lstrip()
+        if segment_lstrip == base:
+            return base
+        if segment_lstrip.startswith(base):
+            return self._append_reply_segment(base, segment_lstrip[len(base) :])
+        if base.endswith(segment):
+            return base
+
+        max_overlap = min(len(base), len(segment_lstrip))
+        min_overlap = 24
+        for overlap in range(max_overlap, min_overlap - 1, -1):
+            if base[-overlap:] != segment_lstrip[:overlap]:
+                continue
+            if not self._is_safe_overlap(base, segment_lstrip, overlap):
+                continue
+            return f"{base}{segment_lstrip[overlap:]}"
+        return None
+
+    def _is_safe_overlap(self, base: str, segment: str, overlap: int) -> bool:
+        """Return True when overlap boundaries align with token-like separators."""
+        left = len(base) - overlap
+        right = overlap
+        separators = set(string.whitespace + string.punctuation)
+
+        left_ok = left == 0 or base[left - 1] in separators
+        right_ok = right == len(segment) or segment[right] in separators
+        return left_ok or right_ok
 
     def _build_request_messages(self, system_message: str) -> list[dict[str, str]]:
         """Assemble bounded request history so latency does not grow unbounded over long chats."""

@@ -256,6 +256,40 @@ class ChatStreamingTests(unittest.TestCase):
         self.assertIn("job is not to get distracted", reply)
         self.assertTrue(any(msg["role"] == "user" for msg in client.payloads[1]["messages"]))
 
+    def test_request_reply_continuation_deduplicates_repeated_prefix(self) -> None:
+        first_segment = "A long answer begins with useful context and details"
+
+        class MockClient(HttpJsonClient):
+            def __init__(self, base_url: str) -> None:
+                super().__init__(base_url)
+                self.calls = 0
+
+            def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any:
+                self.calls += 1
+                if self.calls == 1:
+                    self._last_stream_finish_reason = "length"
+                    yield first_segment
+                    return
+                self._last_stream_finish_reason = "stop"
+                yield f"{first_segment} before ending with the final point."
+
+            def post_json(self, path: str, payload: dict[str, Any]) -> Any:
+                raise AssertionError("post_json fallback should not run in this test")
+
+        client = MockClient("http://localhost:8080")
+        session = ChatSession(self.assets, self.settings, client)
+        session._messages.append({"role": "user", "content": "Tell me everything"})
+
+        with redirect_stdout(io.StringIO()):
+            reply = session._request_reply()
+
+        self.assertEqual(client.calls, 2)
+        self.assertEqual(
+            reply,
+            "A long answer begins with useful context and details "
+            "before ending with the final point.",
+        )
+
     def test_verbose_mode_does_not_print_context_window_to_stderr(self) -> None:
         class MockClient(HttpJsonClient):
             def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any:
