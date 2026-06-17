@@ -145,10 +145,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--enable-memory",
+        action="store_true",
+        help=(
+            "Enable long-term memory retrieval from memories.md "
+            "(default: disabled)"
+        ),
+    )
+    parser.add_argument(
         "--memories",
         type=Path,
         default=DEFAULT_MEMORIES_PATH,
-        help=f"Path to the character memories file (default: {DEFAULT_MEMORIES_PATH}, optional)",
+        help=(
+            "Path to the character memories file used when --enable-memory is set "
+            f"(default: {DEFAULT_MEMORIES_PATH})"
+        ),
     )
     parser.add_argument(
         "--memory-db-path",
@@ -266,9 +277,9 @@ def run(argv: list[str] | None = None) -> int:
         log_step(f"Loading generation settings from {args.generation_params}")
         generation_settings = GenerationSettings.from_json_file(args.generation_params)
 
-    # Load memories (optional)
+    # Load memories only when explicitly enabled.
     memory_repo: MemoryRepository | None = None
-    if args.memories.exists():
+    if args.enable_memory and args.memories.exists():
         with step_timing.step("startup.load_memories"):
             log_step(f"Loading memories from {args.memories}")
             try:
@@ -292,8 +303,10 @@ def run(argv: list[str] | None = None) -> int:
                         "Try checking the file for special character encoding issues",
                     ],
                 ) from error
-    elif verbose:
+    elif args.enable_memory and verbose:
         log_step(f"No memories file found at {args.memories} (optional)")
+    elif verbose:
+        log_step("Memory feature disabled (use --enable-memory to turn it on)")
 
     history_repo = ChatHistoryRepository(args.chat_history_dir)
     selected_chat_id = args.chat_id

@@ -478,6 +478,7 @@ class MemoryCliOptionsTests(unittest.TestCase):
         from llm_chat.cli import parse_args
 
         args = parse_args([])
+        self.assertFalse(args.enable_memory)
         self.assertEqual(args.memories, Path("roleplay/memories.md"))
         self.assertEqual(args.memory_db_path, Path("generated/memories.db"))
         self.assertEqual(args.chat_debug_log_file, Path("generated/chat-debug.log"))
@@ -486,6 +487,12 @@ class MemoryCliOptionsTests(unittest.TestCase):
         self.assertEqual(args.context_max_tokens, 3000)
         self.assertEqual(args.summary_max_tokens, 400)
         self.assertEqual(args.context_keep_recent_messages, 8)
+
+    def test_enable_memory_argument(self) -> None:
+        from llm_chat.cli import parse_args
+
+        args = parse_args(["--enable-memory"])
+        self.assertTrue(args.enable_memory)
 
     def test_context_options_arguments(self) -> None:
         from llm_chat.cli import parse_args

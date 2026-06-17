@@ -37,6 +37,122 @@ class CliValidationTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             parse_args(["--port", "0"])
 
+    def test_run_does_not_load_memories_when_feature_is_disabled(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            system_prompt = root / "system_prompt.txt"
+            profile = root / "character_profile.txt"
+            generation = root / "generation_params.json"
+            memories = root / "memories.md"
+            history_dir = root / "chats"
+
+            system_prompt.write_text("You are helpful", encoding="utf-8")
+            profile.write_text("Name: Alice\nRole: Assistant", encoding="utf-8")
+            memories.write_text("- Alice loves tea", encoding="utf-8")
+            generation.write_text(
+                json.dumps(
+                    {
+                        "temperature": 0.8,
+                        "top_p": 0.9,
+                        "min_p": 0.05,
+                        "repeat_penalty": 1.1,
+                        "presence_penalty": 0.0,
+                        "frequency_penalty": 0.0,
+                        "max_tokens": 128,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            with (
+                patch(
+                    "llm_chat.cli.SharedLlamaServerGuard.ensure_server_running",
+                    side_effect=ChatCliError("startup failed for test"),
+                ),
+                patch("llm_chat.cli.parse_memory_markdown") as parse_memories,
+                self.assertRaises(ChatCliError),
+            ):
+                run(
+                    [
+                        "--llama-cpp-path",
+                        str(root / "missing-llama-cpp"),
+                        "--system-prompt",
+                        str(system_prompt),
+                        "--character-profile",
+                        str(profile),
+                        "--generation-params",
+                        str(generation),
+                        "--memories",
+                        str(memories),
+                        "--chat-history-dir",
+                        str(history_dir),
+                        "--chat-id",
+                        "new",
+                    ]
+                )
+
+            parse_memories.assert_not_called()
+
+    def test_run_loads_memories_when_feature_is_enabled(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            system_prompt = root / "system_prompt.txt"
+            profile = root / "character_profile.txt"
+            generation = root / "generation_params.json"
+            memories = root / "memories.md"
+            history_dir = root / "chats"
+            memory_db = root / "memories.db"
+
+            system_prompt.write_text("You are helpful", encoding="utf-8")
+            profile.write_text("Name: Alice\nRole: Assistant", encoding="utf-8")
+            memories.write_text("- Alice loves tea", encoding="utf-8")
+            generation.write_text(
+                json.dumps(
+                    {
+                        "temperature": 0.8,
+                        "top_p": 0.9,
+                        "min_p": 0.05,
+                        "repeat_penalty": 1.1,
+                        "presence_penalty": 0.0,
+                        "frequency_penalty": 0.0,
+                        "max_tokens": 128,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            with (
+                patch(
+                    "llm_chat.cli.SharedLlamaServerGuard.ensure_server_running",
+                    side_effect=ChatCliError("startup failed for test"),
+                ),
+                patch("llm_chat.cli.parse_memory_markdown", return_value=[]) as parse_memories,
+                self.assertRaises(ChatCliError),
+            ):
+                run(
+                    [
+                        "--llama-cpp-path",
+                        str(root / "missing-llama-cpp"),
+                        "--system-prompt",
+                        str(system_prompt),
+                        "--character-profile",
+                        str(profile),
+                        "--generation-params",
+                        str(generation),
+                        "--enable-memory",
+                        "--memories",
+                        str(memories),
+                        "--memory-db-path",
+                        str(memory_db),
+                        "--chat-history-dir",
+                        str(history_dir),
+                        "--chat-id",
+                        "new",
+                    ]
+                )
+
+            parse_memories.assert_called_once()
+
     def test_startup_failure_releases_chat_lock(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             root = Path(tmp_dir)

@@ -7,7 +7,7 @@ A Python CLI for local roleplay chat sessions powered by `llama.cpp` and OpenAI-
 - Structured roleplay prompt and character profile loading
 - Automatic `llama-server` startup and readiness checks
 - Console chat loop with reset and quit commands
-- **Character long-term memory**: Store facts in `roleplay/memories.md`, retrieved contextually per turn
+- **Character long-term memory (opt-in)**: Store facts in `roleplay/memories.md`, retrieved contextually per turn when enabled
 - Clear error messages with actionable hints
 - Verbose debug mode for troubleshooting
 - Project configured with modern `src/` layout and quality tooling defaults
@@ -55,22 +55,25 @@ She has two younger siblings.
 - Works as a therapist
 ```
 
-Memories are auto-loaded, indexed in `generated/memories.db`, and injected contextually into chat turns:
+Memories are loaded only when enabled, indexed in `generated/memories.db`, and injected contextually into chat turns:
 
 ```bash
+llm-chat --enable-memory
+
 You> Where are you from?
 Character: A coastal town originally, actually...
 ```
 
 **Configuration**:
 ```bash
+llm-chat --enable-memory                         # Turn memory on (default: off)
 llm-chat --memories /custom/path.md              # File location
 llm-chat --memory-top-k 10                       # Retrieve more facts (default: 5)
 llm-chat --memory-max-tokens 1200                # Token budget (default: 800)
 llm-chat --memory-db-path /tmp/memories.db       # Database location
 ```
 
-Memory is optional; if `roleplay/memories.md` is missing, chat works normally.
+Memory is optional and disabled by default. If enabled and `roleplay/memories.md` is missing, chat still works normally.
 
 ### Verbose Mode
 
@@ -132,9 +135,9 @@ cat generated/llama-server.log | tail -30  # View errors
 
 ### Troubleshooting Memory Database
 ```bash
-# Reset database (re-parses roleplay/memories.md)
+# Reset database (re-parses roleplay/memories.md when memory is enabled)
 rm generated/memories.db
-llm-chat
+llm-chat --enable-memory
 ```
 
 ## Development
