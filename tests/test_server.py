@@ -237,6 +237,9 @@ class ManagedServerClientTests(unittest.TestCase):
 
         self.assertEqual(deltas, ["ok"])
         self.assertEqual(guard.ensure_calls, 2)
+        self.assertEqual(client.last_stream_retry_count, 1)
+        self.assertIsNotNone(client.last_stream_health_check_seconds)
+        self.assertGreaterEqual(client.last_stream_health_check_seconds or 0.0, 0.0)
 
     def test_post_json_stream_raises_clear_error_when_disconnect_happens_mid_stream(self) -> None:
         guard = self._FakeGuard()

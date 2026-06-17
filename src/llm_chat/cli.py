@@ -15,6 +15,7 @@ from llm_chat.errors import ChatCliError
 from llm_chat.history import ChatHistoryRepository
 from llm_chat.memory import MemoryRepository, parse_memory_markdown
 from llm_chat.server import HttpJsonClient, ManagedServerClient, ServerOptions, SharedLlamaServerGuard
+from llm_chat.timing import StepTimingLogger
 
 # Default configuration
 DEFAULT_HOST = "127.0.0.1"
@@ -230,43 +231,59 @@ def run(argv: list[str] | None = None) -> int:
     """Run the CLI application."""
     args = parse_args(argv)
     verbose = args.verbose
+    chat_debug_log_path: Path | None = args.chat_debug_log_file if verbose else None
+
+    if chat_debug_log_path is not None:
+        chat_debug_log_path.parent.mkdir(parents=True, exist_ok=True)
+        chat_debug_log_path.write_text("", encoding="utf-8")
+
+    def debug_log(message: str) -> None:
+        if chat_debug_log_path is None:
+            return
+        with chat_debug_log_path.open("a", encoding="utf-8") as handle:
+            handle.write(f"{message}\n")
+
+    step_timing = StepTimingLogger(debug_log, enabled=verbose)
 
     # Verbose startup logging
     def log_step(message: str) -> None:
         if verbose:
-            print(f"[*] {message}", file=sys.stderr)
+            debug_log(f"[*] {message}")
 
-    log_step(f"Loading system prompt from {args.system_prompt}")
-    assets = load_roleplay_assets(args.system_prompt, args.character_profile)
+    with step_timing.step("startup.load_roleplay_assets"):
+        log_step(f"Loading system prompt from {args.system_prompt}")
+        assets = load_roleplay_assets(args.system_prompt, args.character_profile)
 
-    log_step(f"Loading generation settings from {args.generation_params}")
-    generation_settings = GenerationSettings.from_json_file(args.generation_params)
+    with step_timing.step("startup.load_generation_settings"):
+        log_step(f"Loading generation settings from {args.generation_params}")
+        generation_settings = GenerationSettings.from_json_file(args.generation_params)
 
     # Load memories (optional)
     memory_repo: MemoryRepository | None = None
     if args.memories.exists():
-        log_step(f"Loading memories from {args.memories}")
-        try:
-            memories_content = args.memories.read_text(encoding="utf-8")
-            memory_records = parse_memory_markdown(memories_content)
-            memory_repo = MemoryRepository(args.memory_db_path, verbose=verbose)
-            memory_repo.initialize()
-            added_count = memory_repo.insert_new_memories(memory_records)
-            log_step(
-                "Memory database ready: "
-                f"{added_count} new memories added ({len(memory_records)} total in file)"
-            )
-        except ChatCliError:
-            raise
-        except Exception as error:
-            raise ChatCliError(
-                f"Failed to load memories from {args.memories}: {error}",
-                hints=[
-                    f"Check that {args.memories} is readable",
-                    "Ensure the file is valid UTF-8 encoded text",
-                    "Try checking the file for special character encoding issues",
-                ],
-            ) from error
+        with step_timing.step("startup.load_memories"):
+            log_step(f"Loading memories from {args.memories}")
+            try:
+                memories_content = args.memories.read_text(encoding="utf-8")
+                memory_records = parse_memory_markdown(memories_content)
+                memory_repo = MemoryRepository(args.memory_db_path, verbose=verbose)
+                memory_repo.initialize()
+                added_count = memory_repo.insert_new_memories(memory_records)
+                log_step(
+                    "Memory database ready: "
+                    f"{added_count} new memories added ({len(memory_records)} total in file)"
+                )
+            except ChatCliError:
+                raise
+            except Exception as error:
+                raise ChatCliError(
+                    f"Failed to load memories from {args.memories}: {error}",
+                    hints=[
+                        f"Check that {args.memories} is readable",
+                        "Ensure the file is valid UTF-8 encoded text",
+                        "Try checking the file for special character encoding issues",
+                    ],
+                ) from error
     elif verbose:
         log_step(f"No memories file found at {args.memories} (optional)")
 
@@ -293,45 +310,45 @@ def run(argv: list[str] | None = None) -> int:
     chat_lock = history_repo.acquire_chat_lock(assets.character_name, selected_chat_id)
     session: ChatSession | None = None
     try:
-        initial_messages = history_repo.load_chat(assets.character_name, selected_chat_id)
+        with step_timing.step("startup.load_chat_history"):
+            initial_messages = history_repo.load_chat(assets.character_name, selected_chat_id)
 
-        log_step(f"Configuring server: {args.host}:{args.port} with {args.model}")
-        server_options = ServerOptions(
-            llama_cpp_path=args.llama_cpp_path,
-            host=args.host,
-            port=args.port,
-            model=args.model,
-            ctx_size=args.ctx_size,
-            threads=args.threads,
-            threads_batch=args.threads_batch,
-            startup_timeout_seconds=args.startup_timeout,
-            log_path=args.log_file,
-        )
+        with step_timing.step("startup.configure_server"):
+            log_step(f"Configuring server: {args.host}:{args.port} with {args.model}")
+            server_options = ServerOptions(
+                llama_cpp_path=args.llama_cpp_path,
+                host=args.host,
+                port=args.port,
+                model=args.model,
+                ctx_size=args.ctx_size,
+                threads=args.threads,
+                threads_batch=args.threads_batch,
+                startup_timeout_seconds=args.startup_timeout,
+                log_path=args.log_file,
+            )
 
-        log_step(f"Ensuring llama-server is available (logging to {args.log_file})")
-        if verbose:
-            command = [
-                str(server_options.executable_path),
-                "-hf",
-                server_options.model,
-                "--host",
-                server_options.host,
-                "--port",
-                str(server_options.port),
-            ]
-            print(f"[*] Command: {' '.join(command[:5])} ...", file=sys.stderr)
+        with step_timing.step("startup.ensure_server_running"):
+            log_step(f"Ensuring llama-server is available (logging to {args.log_file})")
+            if verbose:
+                command = [
+                    str(server_options.executable_path),
+                    "-hf",
+                    server_options.model,
+                    "--host",
+                    server_options.host,
+                    "--port",
+                    str(server_options.port),
+                ]
+                debug_log(f"[*] Command: {' '.join(command[:5])} ...")
 
-        server_guard = SharedLlamaServerGuard(server_options, generation_settings)
-        server_status = server_guard.ensure_server_running()
+            server_guard = SharedLlamaServerGuard(server_options, generation_settings)
+            server_status = server_guard.ensure_server_running()
 
-        base_client = HttpJsonClient(server_options.base_url, timeout_seconds=args.request_timeout)
-        client = ManagedServerClient(base_client, server_guard)
+        with step_timing.step("startup.create_clients"):
+            base_client = HttpJsonClient(server_options.base_url, timeout_seconds=args.request_timeout)
+            client = ManagedServerClient(base_client, server_guard)
 
-        chat_debug_log_path: Path | None = None
-        if verbose:
-            chat_debug_log_path = args.chat_debug_log_file
-            chat_debug_log_path.parent.mkdir(parents=True, exist_ok=True)
-            chat_debug_log_path.write_text("", encoding="utf-8")
+        if verbose and chat_debug_log_path is not None:
             log_step(f"Writing chat/memory debug trace to {chat_debug_log_path}")
 
         session = ChatSession(

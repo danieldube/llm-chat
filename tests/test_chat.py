@@ -14,6 +14,7 @@ from llm_chat.assets import GenerationSettings, RoleplayAssets
 import llm_chat.chat as chat_module
 from llm_chat.chat import ChatSession
 from llm_chat.history import ChatHistoryRepository
+from llm_chat.memory import estimate_tokens
 from llm_chat.server import HttpJsonClient
 
 
@@ -346,6 +347,45 @@ class ChatStreamingTests(unittest.TestCase):
             self.assertIn("Please log this context", trace)
             self.assertIn("End request context window", trace)
 
+    def test_verbose_mode_writes_step_timing_logs_to_debug_log_only(self) -> None:
+        class MockClient(HttpJsonClient):
+            def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any:
+                yield "Timed"
+
+            def post_json(self, path: str, payload: dict[str, Any]) -> Any:
+                return {"choices": [{"message": {"content": "Timed"}}]}
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            debug_log = Path(tmp_dir) / "chat-debug.log"
+            session = ChatSession(
+                self.assets,
+                self.settings,
+                MockClient("http://localhost:8080"),
+                debug_log_path=debug_log,
+                verbose=True,
+            )
+            session._messages.append({"role": "user", "content": "Measure this reply"})
+
+            stdout_stream = io.StringIO()
+            stderr_stream = io.StringIO()
+            with redirect_stdout(stdout_stream), redirect_stderr(stderr_stream):
+                reply = session._request_reply()
+
+            self.assertEqual(reply, "Timed")
+            self.assertEqual(stderr_stream.getvalue(), "")
+            trace = debug_log.read_text(encoding="utf-8")
+            self.assertIn("starting with step request_reply.total", trace)
+            self.assertIn("  step request_reply.total took ", trace)
+            self.assertIn("starting with step request_reply.memory_context", trace)
+            self.assertIn("starting with step request_reply.context_assembly", trace)
+            self.assertIn("starting with step request_reply.primary_generation", trace)
+            self.assertIn("Generation timing:", trace)
+            self.assertIn("health_check_ms=", trace)
+            self.assertIn("time_to_first_token_s=", trace)
+            self.assertIn("stream_decode_s=", trace)
+            self.assertIn("tokens_streamed_est=", trace)
+            self.assertIn("tokens_per_second_est=", trace)
+
 
 class ChatSwitchingTests(unittest.TestCase):
     """Verify chat switching and persistence commands."""
@@ -424,6 +464,142 @@ class ChatSwitchingTests(unittest.TestCase):
         rendered = stream.getvalue()
         self.assertIn("Chat: chat-1", rendered)
         self.assertIn("old", rendered)
+
+
+class ChatSessionHelperTests(unittest.TestCase):
+    """Verify extracted helper methods used by request assembly and continuation."""
+
+    def setUp(self) -> None:
+        self.assets = RoleplayAssets(
+            system_prompt="You are helpful",
+            character_profile="Name: Alice\nRole: Assistant",
+        )
+        self.settings = GenerationSettings(
+            temperature=0.8,
+            top_p=0.9,
+            min_p=0.05,
+            repeat_penalty=1.1,
+            presence_penalty=0.1,
+            frequency_penalty=0.2,
+            max_tokens=200,
+        )
+
+        class MockClient(HttpJsonClient):
+            def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any:
+                return iter(())
+
+            def post_json(self, path: str, payload: dict[str, Any]) -> Any:
+                return {"choices": [{"message": {"content": "reply"}}]}
+
+        self.session = ChatSession(self.assets, self.settings, MockClient("http://localhost:8080"))
+
+    def test_latest_user_message_returns_most_recent_user_turn(self) -> None:
+        self.session._messages = [
+            {"role": "user", "content": "old question"},
+            {"role": "assistant", "content": "old answer"},
+            {"role": "user", "content": "new question"},
+        ]
+
+        self.assertEqual(self.session._latest_user_message(), "new question")
+
+    def test_build_continuation_payload_keeps_context_and_appends_continue_prompt(self) -> None:
+        request_messages = [{"role": "user", "content": "Tell me more"}]
+
+        payload = self.session._build_continuation_payload(
+            system_message="System context",
+            request_messages=request_messages,
+            reply_so_far="First segment",
+        )
+
+        self.assertEqual(payload["model"], "local")
+        self.assertTrue(payload["stream"])
+        messages = payload["messages"]
+        self.assertEqual(messages[0], {"role": "system", "content": "System context"})
+        self.assertEqual(messages[1], {"role": "user", "content": "Tell me more"})
+        self.assertEqual(messages[2], {"role": "assistant", "content": "First segment"})
+        self.assertEqual(
+            messages[3],
+            {
+                "role": "user",
+                "content": "Continue from exactly where your previous response stopped. Do not repeat prior text.",
+            },
+        )
+
+    def test_handle_non_positive_history_budget_returns_latest_message(self) -> None:
+        self.session._messages = [
+            {"role": "user", "content": "first"},
+            {"role": "assistant", "content": "second"},
+        ]
+        self.session._context_max_tokens = 10
+
+        result = self.session._handle_non_positive_history_budget(
+            budget_for_history=0,
+            system_tokens=12,
+        )
+
+        self.assertEqual(result, [{"role": "assistant", "content": "second"}])
+
+    def test_handle_non_positive_history_budget_returns_none_when_budget_positive(self) -> None:
+        self.assertIsNone(
+            self.session._handle_non_positive_history_budget(
+                budget_for_history=10,
+                system_tokens=2,
+            )
+        )
+
+    def test_full_history_request_messages_returns_copy(self) -> None:
+        self.session._messages = [
+            {"role": "user", "content": "one"},
+            {"role": "assistant", "content": "two"},
+        ]
+
+        result = self.session._full_history_request_messages()
+        result.append({"role": "user", "content": "three"})
+
+        self.assertEqual(len(self.session._messages), 2)
+        self.assertEqual(len(result), 3)
+
+    def test_context_budget_details_returns_expected_values(self) -> None:
+        self.session._context_max_tokens = 120
+        self.session._messages = [
+            {"role": "user", "content": "hello"},
+            {"role": "assistant", "content": "world"},
+        ]
+        system_message = "System prompt"
+
+        (
+            total_history_messages,
+            total_history_tokens,
+            system_tokens,
+            budget_for_history,
+        ) = self.session._context_budget_details(system_message)
+
+        self.assertEqual(total_history_messages, 2)
+        self.assertEqual(total_history_tokens, self.session._messages_token_cost(self.session._messages))
+        self.assertEqual(system_tokens, estimate_tokens(system_message))
+        self.assertEqual(budget_for_history, 120 - estimate_tokens(system_message))
+
+    def test_summarize_older_messages_for_context_returns_none_when_summary_empty(self) -> None:
+        class MockClient(HttpJsonClient):
+            def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any:
+                return iter(())
+
+            def post_json(self, path: str, payload: dict[str, Any]) -> Any:
+                return {"choices": [{"message": {"content": "reply"}}]}
+
+        session = ChatSession(
+            self.assets,
+            self.settings,
+            MockClient("http://localhost:8080"),
+            summary_max_tokens=0,
+        )
+
+        result = session._summarize_older_messages_for_context(
+            older_messages=[{"role": "user", "content": "long content that cannot fit"}],
+            remaining_budget=20,
+        )
+
+        self.assertIsNone(result)
 
 
 if __name__ == "__main__":

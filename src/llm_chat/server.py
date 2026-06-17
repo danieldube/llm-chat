@@ -422,11 +422,23 @@ class ManagedServerClient:
     def __init__(self, client: HttpJsonClient, server_guard: SharedLlamaServerGuard) -> None:
         self._client = client
         self._server_guard = server_guard
+        self._last_stream_health_check_seconds: float | None = None
+        self._last_stream_retry_count = 0
 
     @property
     def last_stream_finish_reason(self) -> str | None:
         """Expose finish reason from the wrapped streaming client when available."""
         return getattr(self._client, "last_stream_finish_reason", None)
+
+    @property
+    def last_stream_health_check_seconds(self) -> float | None:
+        """Total time spent ensuring server availability for the last stream call."""
+        return self._last_stream_health_check_seconds
+
+    @property
+    def last_stream_retry_count(self) -> int:
+        """Number of pre-stream reconnect retries used by the last stream call."""
+        return self._last_stream_retry_count
 
     def get_json(self, path: str) -> Any:
         return self._with_retry(lambda: self._client.get_json(path))
@@ -435,7 +447,11 @@ class ManagedServerClient:
         return self._with_retry(lambda: self._client.post_json(path, payload))
 
     def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any:
+        self._last_stream_retry_count = 0
+        self._last_stream_health_check_seconds = 0.0
+        health_started_at = time.perf_counter()
         self._server_guard.ensure_server_running()
+        self._last_stream_health_check_seconds += time.perf_counter() - health_started_at
         yielded_any = False
         try:
             for delta in self._client.post_json_stream(path, payload):
@@ -445,7 +461,10 @@ class ManagedServerClient:
         except ChatCliError as error:
             if not is_llama_server_unreachable(error):
                 raise
+            self._last_stream_retry_count += 1
+            retry_started_at = time.perf_counter()
             self._server_guard.ensure_server_running()
+            self._last_stream_health_check_seconds += time.perf_counter() - retry_started_at
             if yielded_any:
                 raise ChatCliError(
                     "Connection to llama-server was lost while streaming a response",

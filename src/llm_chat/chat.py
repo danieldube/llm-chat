@@ -15,6 +15,7 @@ from llm_chat.assets import GenerationSettings, RoleplayAssets
 from llm_chat.errors import ChatCliError
 from llm_chat.history import ChatHistoryRepository, ChatLockHandle
 from llm_chat.memory import MemoryRepository, estimate_tokens
+from llm_chat.timing import StepTimingLogger
 
 
 class ChatClient(Protocol):
@@ -66,6 +67,7 @@ class ChatSession:
         self._summary_max_tokens = summary_max_tokens
         self._context_keep_recent_messages = context_keep_recent_messages
         self._verbose = verbose
+        self._step_timing = StepTimingLogger(self._debug, enabled=self._verbose)
 
     def run(self) -> None:
         """Run interactive chat loop."""
@@ -118,51 +120,99 @@ class ChatSession:
 
     def _request_reply(self) -> str:
         """Request reply from model with optional memory context."""
-        # Build system message with optional memory context
-        system_message = self._assets.combined_system_message
-        if self._memory_repo is not None and self._messages:
-            # Try to retrieve relevant memories based on last user message
-            latest_user_msg = next(
-                (msg["content"] for msg in reversed(self._messages) if msg["role"] == "user"),
-                "",
-            )
-            if latest_user_msg:
-                self._debug(
-                    f"Memory retrieval query={latest_user_msg!r}, top_k={self._memory_top_k}"
-                )
-                memories = self._memory_repo.retrieve_memories(latest_user_msg, self._memory_top_k)
-                self._debug(f"Retrieved {len(memories)} candidate memories")
-                for index, memory in enumerate(memories, start=1):
-                    self._debug(f"Candidate[{index}]: {memory}")
-                if memories:
-                    memory_context, inserted, dropped = self._pack_memories_with_details(memories)
-                    self._debug(
-                        "Memory packing result: "
-                        f"inserted={len(inserted)}, dropped={len(dropped)}, "
-                        f"token_budget={self._memory_max_tokens}"
-                    )
-                    for index, memory in enumerate(inserted, start=1):
-                        self._debug(f"Inserted[{index}]: {memory}")
-                    for index, memory in enumerate(dropped, start=1):
-                        self._debug(f"Dropped[{index}]: {memory}")
-                    system_message = f"{system_message}\n\n{memory_context}"
-                else:
-                    self._debug("No memories matched query")
-        elif self._memory_repo is None:
-            self._debug("Memory retrieval skipped: memory repository not configured")
+        with self._step_timing.step("request_reply.total"):
+            with self._step_timing.step("request_reply.memory_context"):
+                system_message = self._build_system_message_with_memory()
 
+            with self._step_timing.step("request_reply.context_assembly"):
+                request_messages, payload = self._build_generation_payload(system_message)
+
+            with self._step_timing.step("request_reply.primary_generation"):
+                reply, finish_reason = self._stream_reply(payload)
+
+            reply, finish_reason = self._continue_reply_if_needed(
+                system_message=system_message,
+                request_messages=request_messages,
+                reply=reply,
+                finish_reason=finish_reason,
+            )
+
+            if finish_reason == "length":
+                self._debug(
+                    "Assistant reply may still be truncated after continuation attempts; "
+                    f"max_tokens={self._generation_settings.max_tokens}"
+                )
+
+            return reply
+
+    def _build_system_message_with_memory(self) -> str:
+        """Build system prompt augmented with relevant memory snippets."""
+        system_message = self._assets.combined_system_message
+        if self._memory_repo is None:
+            self._debug("Memory retrieval skipped: memory repository not configured")
+            return system_message
+        if not self._messages:
+            return system_message
+
+        latest_user_msg = self._latest_user_message()
+        if not latest_user_msg:
+            return system_message
+
+        self._debug(f"Memory retrieval query={latest_user_msg!r}, top_k={self._memory_top_k}")
+        memories = self._memory_repo.retrieve_memories(latest_user_msg, self._memory_top_k)
+        self._debug(f"Retrieved {len(memories)} candidate memories")
+        for index, memory in enumerate(memories, start=1):
+            self._debug(f"Candidate[{index}]: {memory}")
+
+        if not memories:
+            self._debug("No memories matched query")
+            return system_message
+
+        memory_context, inserted, dropped = self._pack_memories_with_details(memories)
+        self._debug(
+            "Memory packing result: "
+            f"inserted={len(inserted)}, dropped={len(dropped)}, "
+            f"token_budget={self._memory_max_tokens}"
+        )
+        for index, memory in enumerate(inserted, start=1):
+            self._debug(f"Inserted[{index}]: {memory}")
+        for index, memory in enumerate(dropped, start=1):
+            self._debug(f"Dropped[{index}]: {memory}")
+        return f"{system_message}\n\n{memory_context}" if memory_context else system_message
+
+    def _latest_user_message(self) -> str:
+        """Return content of the latest user-authored message."""
+        return next(
+            (msg["content"] for msg in reversed(self._messages) if msg["role"] == "user"),
+            "",
+        )
+
+    def _build_generation_payload(
+        self, system_message: str
+    ) -> tuple[list[dict[str, str]], dict[str, object]]:
+        """Assemble request messages and generation payload."""
         request_messages = self._build_request_messages(system_message)
-        payload_messages = [
-            {"role": "system", "content": system_message},
-            *request_messages,
-        ]
+        payload_messages = [{"role": "system", "content": system_message}, *request_messages]
         self._print_request_context(payload_messages)
+        self._debug_request_envelope(payload_messages, request_messages)
+        payload: dict[str, object] = {
+            "model": "local",
+            "stream": True,
+            "messages": payload_messages,
+            **self._generation_settings.to_request_options(),
+        }
+        return request_messages, payload
+
+    def _debug_request_envelope(
+        self,
+        payload_messages: list[dict[str, str]],
+        request_messages: list[dict[str, str]],
+    ) -> None:
+        """Write request token/cost diagnostics to debug log."""
         request_context_tokens = self._messages_token_cost(payload_messages)
         raw_history_tokens = self._messages_token_cost(self._messages)
         sent_history_tokens = self._messages_token_cost(request_messages)
-        compression_ratio = (
-            (raw_history_tokens / sent_history_tokens) if sent_history_tokens > 0 else 1.0
-        )
+        compression_ratio = (raw_history_tokens / sent_history_tokens) if sent_history_tokens > 0 else 1.0
         history_token_savings = max(0, raw_history_tokens - sent_history_tokens)
         self._debug(
             "Request envelope: "
@@ -173,14 +223,16 @@ class ChatSession:
             f"generation_max_tokens={self._generation_settings.max_tokens}, "
             f"estimated_total_tokens={request_context_tokens + self._generation_settings.max_tokens}"
         )
-        payload = {
-            "model": "local",
-            "stream": True,
-            "messages": payload_messages,
-            **self._generation_settings.to_request_options(),
-        }
-        reply, finish_reason = self._stream_reply(payload)
 
+    def _continue_reply_if_needed(
+        self,
+        *,
+        system_message: str,
+        request_messages: list[dict[str, str]],
+        reply: str,
+        finish_reason: str | None,
+    ) -> tuple[str, str | None]:
+        """Request continuation segments when generation ended due to token limit."""
         continuation_count = 0
         max_continuations = 2
         while finish_reason == "length" and continuation_count < max_continuations:
@@ -189,36 +241,41 @@ class ChatSession:
                 "Assistant response hit max_tokens; requesting continuation "
                 f"segment {continuation_count}/{max_continuations}"
             )
-            continuation_prompt = (
-                "Continue from exactly where your previous response stopped. "
-                "Do not repeat prior text."
+            continuation_payload = self._build_continuation_payload(
+                system_message=system_message,
+                request_messages=request_messages,
+                reply_so_far=reply,
             )
-            continuation_messages = [
-                *request_messages,
-                {"role": "assistant", "content": reply},
-                {"role": "user", "content": continuation_prompt},
-            ]
-            continuation_payload = {
-                "model": "local",
-                "stream": True,
-                "messages": [
-                    {"role": "system", "content": system_message},
-                    *continuation_messages,
-                ],
-                **self._generation_settings.to_request_options(),
-            }
-            continuation_reply, finish_reason = self._stream_reply(continuation_payload)
+            with self._step_timing.step(f"request_reply.continuation_generation.{continuation_count}"):
+                continuation_reply, finish_reason = self._stream_reply(continuation_payload)
             if not continuation_reply:
                 break
             reply = self._append_reply_segment(reply, continuation_reply)
+        return reply, finish_reason
 
-        if finish_reason == "length":
-            self._debug(
-                "Assistant reply may still be truncated after continuation attempts; "
-                f"max_tokens={self._generation_settings.max_tokens}"
-            )
-
-        return reply
+    def _build_continuation_payload(
+        self,
+        *,
+        system_message: str,
+        request_messages: list[dict[str, str]],
+        reply_so_far: str,
+    ) -> dict[str, object]:
+        """Build follow-up generation payload that asks the model to continue."""
+        continuation_prompt = (
+            "Continue from exactly where your previous response stopped. "
+            "Do not repeat prior text."
+        )
+        continuation_messages = [
+            *request_messages,
+            {"role": "assistant", "content": reply_so_far},
+            {"role": "user", "content": continuation_prompt},
+        ]
+        return {
+            "model": "local",
+            "stream": True,
+            "messages": [{"role": "system", "content": system_message}, *continuation_messages],
+            **self._generation_settings.to_request_options(),
+        }
 
     def _append_reply_segment(self, base: str, segment: str) -> str:
         """Append a continuation segment while avoiding accidental word concatenation."""
@@ -270,13 +327,60 @@ class ChatSession:
     def _build_request_messages(self, system_message: str) -> list[dict[str, str]]:
         """Assemble bounded request history so latency does not grow unbounded over long chats."""
         if self._context_max_tokens is None:
-            self._debug("Context assembly: disabled (context_max_tokens=None), sending full history")
-            return list(self._messages)
+            return self._full_history_request_messages()
 
+        total_history_messages, total_history_tokens, system_tokens, budget_for_history = (
+            self._context_budget_details(system_message)
+        )
+        self._debug_context_assembly(
+            total_history_messages=total_history_messages,
+            total_history_tokens=total_history_tokens,
+            system_tokens=system_tokens,
+            budget_for_history=budget_for_history,
+        )
+        budget_limited_messages = self._handle_non_positive_history_budget(
+            budget_for_history=budget_for_history,
+            system_tokens=system_tokens,
+        )
+        if budget_limited_messages is not None:
+            return budget_limited_messages
+
+        selected_recent, remaining_budget, cut_index = self._select_recent_messages_with_debug(
+            budget_for_history
+        )
+        if cut_index == 0:
+            self._debug("Context assembly: no summarization needed; full history fits in budget")
+            return selected_recent
+
+        return self._build_request_messages_with_summary(
+            selected_recent=selected_recent,
+            remaining_budget=remaining_budget,
+            cut_index=cut_index,
+            budget_for_history=budget_for_history,
+        )
+
+    def _full_history_request_messages(self) -> list[dict[str, str]]:
+        """Return full history when context window limiting is disabled."""
+        self._debug("Context assembly: disabled (context_max_tokens=None), sending full history")
+        return list(self._messages)
+
+    def _context_budget_details(self, system_message: str) -> tuple[int, int, int, int]:
+        """Compute context budget and baseline token counters for debug logging."""
         total_history_messages = len(self._messages)
         total_history_tokens = self._messages_token_cost(self._messages)
         system_tokens = estimate_tokens(system_message)
-        budget_for_history = self._context_max_tokens - estimate_tokens(system_message)
+        budget_for_history = self._context_max_tokens - system_tokens
+        return total_history_messages, total_history_tokens, system_tokens, budget_for_history
+
+    def _debug_context_assembly(
+        self,
+        *,
+        total_history_messages: int,
+        total_history_tokens: int,
+        system_tokens: int,
+        budget_for_history: int,
+    ) -> None:
+        """Write context sizing inputs before selecting messages for the request window."""
         self._debug(
             "Context assembly: "
             f"max_tokens={self._context_max_tokens}, system_tokens={system_tokens}, "
@@ -284,14 +388,11 @@ class ChatSession:
             f"history_tokens_est={total_history_tokens}, keep_recent={self._context_keep_recent_messages}, "
             f"summary_max_tokens={self._summary_max_tokens}"
         )
-        if budget_for_history <= 0:
-            self._debug(
-                "Context budget too small after system prompt; "
-                f"system_tokens={system_tokens}, max_tokens={self._context_max_tokens}; "
-                "sending latest message only"
-            )
-            return self._messages[-1:] if self._messages else []
 
+    def _select_recent_messages_with_debug(
+        self, budget_for_history: int
+    ) -> tuple[list[dict[str, str]], int, int]:
+        """Select recent messages and log resulting token/budget counters."""
         selected_recent, remaining_budget, cut_index = self._select_recent_messages(budget_for_history)
         selected_recent_tokens = self._messages_token_cost(selected_recent)
         self._debug(
@@ -299,11 +400,55 @@ class ChatSession:
             f"selected_messages={len(selected_recent)}, selected_tokens_est={selected_recent_tokens}, "
             f"cut_index={cut_index}, remaining_budget={remaining_budget}"
         )
-        if cut_index == 0:
-            self._debug("Context assembly: no summarization needed; full history fits in budget")
+        return selected_recent, remaining_budget, cut_index
+
+    def _build_request_messages_with_summary(
+        self,
+        *,
+        selected_recent: list[dict[str, str]],
+        remaining_budget: int,
+        cut_index: int,
+        budget_for_history: int,
+    ) -> list[dict[str, str]]:
+        """Inject summary of older turns when context requires compression."""
+        summary_result = self._summarize_older_messages_for_context(
+            older_messages=self._messages[:cut_index],
+            remaining_budget=remaining_budget,
+        )
+        if summary_result is None:
             return selected_recent
 
-        older_messages = self._messages[:cut_index]
+        older_messages_count, summary_message, summary_tokens, omitted_count = summary_result
+
+        dropped_recent_count, remaining_budget = self._trim_recent_messages_for_summary(
+            selected_recent=selected_recent,
+            summary_tokens=summary_tokens,
+            remaining_budget=remaining_budget,
+        )
+
+        if summary_tokens > remaining_budget:
+            self._debug(
+                "Skipping summary injection because it does not fit remaining context budget "
+                f"(required={summary_tokens}, available={remaining_budget}, "
+                f"recent_messages_kept={len(selected_recent)})"
+            )
+            return selected_recent
+
+        self._debug(
+            "Context compression applied: "
+            f"older_messages={older_messages_count}, recent_messages={len(selected_recent)}, "
+            f"dropped_recent={dropped_recent_count}, omitted_from_summary={omitted_count}, "
+            f"summary_tokens={summary_tokens}, budget={budget_for_history}"
+        )
+        return [summary_message, *selected_recent]
+
+    def _summarize_older_messages_for_context(
+        self,
+        *,
+        older_messages: list[dict[str, str]],
+        remaining_budget: int,
+    ) -> tuple[int, dict[str, str], int, int] | None:
+        """Summarize trimmed history and log sizing details for context injection."""
         older_tokens = self._messages_token_cost(older_messages)
         summary_text, summarized_count, omitted_count, summary_lines = self._summarize_messages_with_details(
             older_messages
@@ -313,20 +458,70 @@ class ChatSession:
                 "Summary generation produced no text; "
                 f"older_messages={len(older_messages)}, older_tokens_est={older_tokens}"
             )
-            return selected_recent
+            return None
 
-        summary_message = {
+        summary_message = self._build_summary_message(summary_text)
+        summary_tokens = self._message_token_cost(summary_message)
+        self._debug_summary_draft(
+            older_messages_count=len(older_messages),
+            summarized_count=summarized_count,
+            omitted_count=omitted_count,
+            summary_lines=summary_lines,
+            older_tokens=older_tokens,
+            summary_tokens=summary_tokens,
+            remaining_budget=remaining_budget,
+        )
+
+        return len(older_messages), summary_message, summary_tokens, omitted_count
+
+    def _handle_non_positive_history_budget(
+        self, *, budget_for_history: int, system_tokens: int
+    ) -> list[dict[str, str]] | None:
+        """Return immediate fallback messages when no context budget is available."""
+        if budget_for_history > 0:
+            return None
+        self._debug(
+            "Context budget too small after system prompt; "
+            f"system_tokens={system_tokens}, max_tokens={self._context_max_tokens}; "
+            "sending latest message only"
+        )
+        return self._messages[-1:] if self._messages else []
+
+    def _build_summary_message(self, summary_text: str) -> dict[str, str]:
+        """Create the synthetic system summary message injected into request context."""
+        return {
             "role": "system",
             "content": f"Conversation summary (earlier turns):\n{summary_text}",
         }
-        summary_tokens = self._message_token_cost(summary_message)
+
+    def _debug_summary_draft(
+        self,
+        *,
+        older_messages_count: int,
+        summarized_count: int,
+        omitted_count: int,
+        summary_lines: int,
+        older_tokens: int,
+        summary_tokens: int,
+        remaining_budget: int,
+    ) -> None:
+        """Log summary sizing metrics before fitting it into the remaining budget."""
         self._debug(
             "Summary draft: "
-            f"source_messages={len(older_messages)}, summarized_messages={summarized_count}, "
+            f"source_messages={older_messages_count}, summarized_messages={summarized_count}, "
             f"omitted_messages={omitted_count}, summary_lines={summary_lines}, "
             f"source_tokens_est={older_tokens}, summary_tokens_est={summary_tokens}, "
             f"available_budget={remaining_budget}"
         )
+
+    def _trim_recent_messages_for_summary(
+        self,
+        *,
+        selected_recent: list[dict[str, str]],
+        summary_tokens: int,
+        remaining_budget: int,
+    ) -> tuple[int, int]:
+        """Drop oldest recent messages until summary fits or only one recent message remains."""
         dropped_recent_count = 0
         while summary_tokens > remaining_budget and len(selected_recent) > 1:
             dropped_recent = selected_recent.pop(0)
@@ -339,22 +534,7 @@ class ChatSession:
                 f"preview={self._debug_preview(dropped_recent.get('content', ''))!r}, "
                 f"remaining={remaining_budget})"
             )
-
-        if summary_tokens > remaining_budget:
-            self._debug(
-                "Skipping summary injection because it does not fit remaining context budget "
-                f"(required={summary_tokens}, available={remaining_budget}, "
-                f"recent_messages_kept={len(selected_recent)})"
-            )
-            return selected_recent
-
-        self._debug(
-            "Context compression applied: "
-            f"older_messages={len(older_messages)}, recent_messages={len(selected_recent)}, "
-            f"dropped_recent={dropped_recent_count}, omitted_from_summary={omitted_count}, "
-            f"summary_tokens={summary_tokens}, budget={budget_for_history}"
-        )
-        return [summary_message, *selected_recent]
+        return dropped_recent_count, remaining_budget
 
     def _select_recent_messages(
         self, budget_for_history: int
@@ -463,22 +643,20 @@ class ChatSession:
         speaker = self._assets.character_name
         spinner = _ThinkingSpinner(f"{speaker}> thinking")
         chunks: list[str] = []
-        started_output = False
-
-        if not spinner.enabled:
-            print(f"{speaker}> ", end="", flush=True)
-            started_output = True
-        else:
-            spinner.start()
+        chunk_count = 0
+        started_output = self._start_output(spinner, speaker)
+        stream_started_at = time.perf_counter()
+        first_chunk_at: float | None = None
+        used_fallback = False
+        fallback_seconds: float | None = None
 
         try:
-            for delta in self._client.post_json_stream("/v1/chat/completions", payload):
-                if not started_output:
-                    spinner.stop(clear_line=True)
-                    print(f"{speaker}> ", end="", flush=True)
-                    started_output = True
-                print(delta, end="", flush=True)
-                chunks.append(delta)
+            chunks, chunk_count, started_output, first_chunk_at = self._collect_stream_chunks(
+                payload=payload,
+                speaker=speaker,
+                spinner=spinner,
+                started_output=started_output,
+            )
         except ChatCliError:
             if spinner.enabled:
                 spinner.stop(clear_line=True)
@@ -495,12 +673,88 @@ class ChatSession:
         if reply:
             if started_output:
                 print()
+            self._log_generation_timing(
+                reply=reply,
+                stream_started_at=stream_started_at,
+                first_chunk_at=first_chunk_at,
+                stream_finished_at=time.perf_counter(),
+                chunk_count=chunk_count,
+                used_fallback=used_fallback,
+                fallback_seconds=fallback_seconds,
+            )
             return reply, finish_reason
 
         # Fallback for servers that ignore stream mode and return full JSON body.
+        used_fallback = True
+        reply, finish_reason, fallback_seconds = self._fallback_non_stream_reply(payload)
+
+        if reply:
+            if started_output:
+                print(reply)
+            else:
+                print(f"{speaker}> {reply}")
+            self._log_generation_timing(
+                reply=reply,
+                stream_started_at=stream_started_at,
+                first_chunk_at=first_chunk_at,
+                stream_finished_at=time.perf_counter(),
+                chunk_count=chunk_count,
+                used_fallback=used_fallback,
+                fallback_seconds=fallback_seconds,
+            )
+            return reply, finish_reason
+
+        raise ChatCliError(
+            "llama-server returned an empty assistant response",
+            hints=[
+                "Try asking again with a shorter prompt",
+                "Check generation_params.json for overly restrictive values",
+                "See logs: generated/llama-server.log",
+            ],
+        )
+
+    def _start_output(self, spinner: "_ThinkingSpinner", speaker: str) -> bool:
+        """Start spinner or print speaker prefix when no spinner is available."""
+        if not spinner.enabled:
+            print(f"{speaker}> ", end="", flush=True)
+            return True
+        spinner.start()
+        return False
+
+    def _collect_stream_chunks(
+        self,
+        *,
+        payload: dict[str, object],
+        speaker: str,
+        spinner: "_ThinkingSpinner",
+        started_output: bool,
+    ) -> tuple[list[str], int, bool, float | None]:
+        """Consume streaming deltas and track first-token timing metadata."""
+        chunks: list[str] = []
+        chunk_count = 0
+        first_chunk_at: float | None = None
+        for delta in self._client.post_json_stream("/v1/chat/completions", payload):
+            now = time.perf_counter()
+            if first_chunk_at is None:
+                first_chunk_at = now
+            if not started_output:
+                spinner.stop(clear_line=True)
+                print(f"{speaker}> ", end="", flush=True)
+                started_output = True
+            print(delta, end="", flush=True)
+            chunks.append(delta)
+            chunk_count += 1
+        return chunks, chunk_count, started_output, first_chunk_at
+
+    def _fallback_non_stream_reply(
+        self, payload: dict[str, object]
+    ) -> tuple[str, str | None, float | None]:
+        """Request a non-stream reply and parse OpenAI-compatible response body."""
         non_stream_payload = dict(payload)
         non_stream_payload["stream"] = False
+        fallback_started_at = time.perf_counter()
         response = self._client.post_json("/v1/chat/completions", non_stream_payload)
+        fallback_seconds = time.perf_counter() - fallback_started_at
         try:
             choice = response["choices"][0]
             reply = str(choice["message"]["content"]).strip()
@@ -515,21 +769,62 @@ class ChatSession:
                     "See logs: generated/llama-server.log",
                 ],
             ) from error
+        return reply, finish_reason, fallback_seconds
 
-        if reply:
-            if started_output:
-                print(reply)
-            else:
-                print(f"{speaker}> {reply}")
-            return reply, finish_reason
+    def _log_generation_timing(
+        self,
+        *,
+        reply: str,
+        stream_started_at: float,
+        first_chunk_at: float | None,
+        stream_finished_at: float,
+        chunk_count: int,
+        used_fallback: bool,
+        fallback_seconds: float | None,
+    ) -> None:
+        """Emit detailed generation timing metrics for verbose debugging."""
+        if not self._verbose:
+            return
 
-        raise ChatCliError(
-            "llama-server returned an empty assistant response",
-            hints=[
-                "Try asking again with a shorter prompt",
-                "Check generation_params.json for overly restrictive values",
-                "See logs: generated/llama-server.log",
-            ],
+        health_check_seconds = getattr(self._client, "last_stream_health_check_seconds", None)
+        retry_count = getattr(self._client, "last_stream_retry_count", 0)
+        total_seconds = max(0.0, stream_finished_at - stream_started_at)
+        first_token_seconds = (
+            max(0.0, first_chunk_at - stream_started_at) if first_chunk_at is not None else None
+        )
+        decode_seconds = (
+            max(0.0, stream_finished_at - first_chunk_at) if first_chunk_at is not None else None
+        )
+        # Estimate token throughput from the final assembled reply to smooth chunk granularity noise.
+        reply_tokens_est = estimate_tokens(reply) if reply else 0
+        tokens_per_second_est = (
+            (reply_tokens_est / decode_seconds)
+            if decode_seconds is not None and decode_seconds > 0 and reply_tokens_est > 0
+            else None
+        )
+
+        health_check_ms = (
+            f"{health_check_seconds * 1000:.2f}"
+            if isinstance(health_check_seconds, (float, int))
+            else "n/a"
+        )
+        first_token_value = f"{first_token_seconds:.2f}" if first_token_seconds is not None else "n/a"
+        decode_value = f"{decode_seconds:.2f}" if decode_seconds is not None else "n/a"
+        rate_value = f"{tokens_per_second_est:.2f}" if tokens_per_second_est is not None else "n/a"
+        fallback_value = f"{fallback_seconds:.2f}" if fallback_seconds is not None else "n/a"
+
+        self._debug(
+            "Generation timing: "
+            f"health_check_ms={health_check_ms}, "
+            f"time_to_first_token_s={first_token_value}, "
+            f"stream_decode_s={decode_value}, "
+            f"total_stream_s={total_seconds:.2f}, "
+            f"tokens_streamed_est={reply_tokens_est}, "
+            f"tokens_per_second_est={rate_value}, "
+            f"chunks_streamed={chunk_count}, "
+            f"retry_count={retry_count}, "
+            f"used_fallback={used_fallback}, "
+            f"fallback_request_s={fallback_value}"
         )
 
     def _print_request_context(self, payload_messages: list[dict[str, str]]) -> None:
