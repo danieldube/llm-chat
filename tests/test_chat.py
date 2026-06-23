@@ -246,7 +246,6 @@ class ChatStreamingTests(unittest.TestCase):
             trace = debug_log.read_text(encoding="utf-8")
             self.assertIn("Context assembly:", trace)
             self.assertIn("Recent-window selection:", trace)
-            self.assertIn("Summary draft:", trace)
             self.assertIn("Context compression applied:", trace)
             self.assertIn("Request envelope:", trace)
             self.assertIn("compression_ratio_est=", trace)
@@ -342,7 +341,7 @@ class ChatStreamingTests(unittest.TestCase):
         stderr_output = stderr_stream.getvalue()
         self.assertEqual(stderr_output, "")
 
-    def test_verbose_mode_writes_full_request_context_window_to_debug_log(self) -> None:
+    def test_verbose_mode_writes_full_request_context_window_to_dedicated_file(self) -> None:
         class MockClient(HttpJsonClient):
             def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any:
                 yield "Logged"
@@ -365,13 +364,14 @@ class ChatStreamingTests(unittest.TestCase):
                 reply = session._request_reply()
 
             self.assertEqual(reply, "Logged")
-            trace = debug_log.read_text(encoding="utf-8")
-            self.assertIn("Request context window sent to /v1/chat/completions", trace)
-            self.assertIn("role=system", trace)
+            context_window = Path(tmp_dir) / "context-window-0001.md"
+            self.assertTrue(context_window.exists())
+            trace = context_window.read_text(encoding="utf-8")
+            self.assertIn("# Context Window 0001", trace)
+            self.assertIn("## [1] role=system", trace)
             self.assertIn("You are helpful", trace)
-            self.assertIn("role=user", trace)
+            self.assertIn("## [2] role=user", trace)
             self.assertIn("Please log this context", trace)
-            self.assertIn("End request context window", trace)
 
     def test_verbose_mode_writes_step_timing_logs_to_debug_log_only(self) -> None:
         class MockClient(HttpJsonClient):
@@ -411,6 +411,54 @@ class ChatStreamingTests(unittest.TestCase):
             self.assertIn("stream_decode_s=", trace)
             self.assertIn("tokens_streamed_est=", trace)
             self.assertIn("tokens_per_second_est=", trace)
+
+    def test_verbose_mode_writes_context_reduction_file_with_input_and_result(self) -> None:
+        class MockClient(HttpJsonClient):
+            def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any:
+                yield "Compressed"
+
+            def post_json(self, path: str, payload: dict[str, Any]) -> Any:
+                return {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": "# Conversation Summary\n- Updated summary\n\n# Open Threads\n- Pending plan\n\n# Stable Facts\n- Tea preference"
+                            }
+                        }
+                    ]
+                }
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            debug_log = Path(tmp_dir) / "chat-debug.log"
+            session = ChatSession(
+                self.assets,
+                self.settings,
+                MockClient("http://localhost:8080"),
+                debug_log_path=debug_log,
+                verbose=True,
+                context_max_tokens=140,
+                summary_max_tokens=60,
+                context_keep_recent_messages=1,
+            )
+            session._messages = [
+                {"role": "user", "content": "Turn one " + ("detail " * 40)},
+                {"role": "assistant", "content": "Reply one " + ("detail " * 40)},
+                {"role": "user", "content": "Final question with detail " + ("detail " * 20)},
+            ]
+
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                reply = session._request_reply()
+
+            self.assertEqual(reply, "Compressed")
+            reduction_file = Path(tmp_dir) / "context-reduction-0001.md"
+            self.assertTrue(reduction_file.exists())
+            trace = reduction_file.read_text(encoding="utf-8")
+            self.assertIn("# Context Reduction 0001", trace)
+            self.assertIn("## Input Context", trace)
+            self.assertIn("Existing summary:", trace)
+            self.assertIn("New conversation turns:", trace)
+            self.assertIn("## LLM Result", trace)
+            self.assertIn("# Conversation Summary", trace)
 
 
 class ChatSwitchingTests(unittest.TestCase):
@@ -605,27 +653,41 @@ class ChatSessionHelperTests(unittest.TestCase):
         self.assertEqual(system_tokens, estimate_tokens(system_message))
         self.assertEqual(budget_for_history, 120 - estimate_tokens(system_message))
 
-    def test_summarize_older_messages_for_context_returns_none_when_summary_empty(self) -> None:
+    def test_build_request_messages_with_reducer_injects_summary_message(self) -> None:
         class MockClient(HttpJsonClient):
             def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any:
                 return iter(())
 
             def post_json(self, path: str, payload: dict[str, Any]) -> Any:
-                return {"choices": [{"message": {"content": "reply"}}]}
+                return {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": "# Conversation Summary\n- Updated\n\n# Open Threads\n- Thread\n\n# Stable Facts\n- Fact"
+                            }
+                        }
+                    ]
+                }
 
         session = ChatSession(
             self.assets,
             self.settings,
             MockClient("http://localhost:8080"),
-            summary_max_tokens=0,
+            context_max_tokens=140,
+            summary_max_tokens=60,
+            context_keep_recent_messages=1,
         )
+        session._messages = [
+            {"role": "user", "content": "Turn one " + ("detail " * 40)},
+            {"role": "assistant", "content": "Reply one " + ("detail " * 40)},
+            {"role": "user", "content": "Final question"},
+        ]
 
-        result = session._summarize_older_messages_for_context(
-            older_messages=[{"role": "user", "content": "long content that cannot fit"}],
-            remaining_budget=20,
-        )
+        messages = session._build_request_messages(session._assets.combined_system_message)
 
-        self.assertIsNone(result)
+        self.assertGreaterEqual(len(messages), 2)
+        self.assertEqual(messages[0]["role"], "system")
+        self.assertIn("Conversation summary (earlier turns):", messages[0]["content"])
 
 
 if __name__ == "__main__":

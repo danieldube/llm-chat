@@ -1,0 +1,87 @@
+"""Tests for context reduction utilities."""
+
+from __future__ import annotations
+
+import unittest
+
+from llm_chat.context import ContextReducer
+
+
+class ContextReducerTests(unittest.TestCase):
+    """Verify prompt assembly and history reduction behavior."""
+
+    def test_reduce_uses_template_prompt_with_existing_summary_and_turns(self) -> None:
+        captured_prompt: str | None = None
+
+        def summarize(prompt: str) -> str:
+            nonlocal captured_prompt
+            captured_prompt = prompt
+            return "# Conversation Summary\n- Updated\n\n# Open Threads\n- Thread\n\n# Stable Facts\n- Fact"
+
+        reducer = ContextReducer(turns_to_keep=2)
+        old_summary = "# Conversation Summary\n- Existing"
+        history = [
+            {"role": "user", "content": "I prefer tea over coffee."},
+            {"role": "assistant", "content": "Noted. You prefer tea."},
+            {"role": "user", "content": "What did we decide yesterday?"},
+        ]
+
+        new_summary, new_history = reducer.reduce(
+            system_prompt="System",
+            character_profile="Name: Alice",
+            conversation_summary=old_summary,
+            chat_history=history,
+            llm_context=summarize,
+        )
+
+        self.assertIsNotNone(captured_prompt)
+        self.assertIn("Existing summary:", captured_prompt)
+        self.assertIn(old_summary, captured_prompt)
+        self.assertIn("New conversation turns:", captured_prompt)
+        self.assertIn("- User: I prefer tea over coffee.", captured_prompt)
+        self.assertEqual(new_summary.splitlines()[0], "# Conversation Summary")
+        self.assertEqual(len(new_history), 2)
+
+    def test_reduce_returns_original_history_when_context_fits(self) -> None:
+        reducer = ContextReducer(turns_to_keep=2)
+        summary = ""
+        history = [
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": "Hello"},
+        ]
+
+        new_summary, new_history = reducer.reduce(
+            system_prompt="System",
+            character_profile="Name: Alice",
+            conversation_summary=summary,
+            chat_history=history,
+            llm_context=1000,
+        )
+
+        self.assertEqual(new_summary, summary)
+        self.assertEqual(new_history, history)
+
+    def test_reduce_falls_back_to_local_summary_when_no_summarizer(self) -> None:
+        reducer = ContextReducer(turns_to_keep=1)
+        history = [
+            {"role": "user", "content": "We promised to meet at dawn near the old bridge."},
+            {"role": "assistant", "content": "I will be there."},
+        ]
+
+        new_summary, new_history = reducer.reduce(
+            system_prompt="System",
+            character_profile="Name: Alice",
+            conversation_summary="",
+            chat_history=history,
+            llm_context=10,
+        )
+
+        self.assertIn("# Conversation Summary", new_summary)
+        self.assertIn("# Open Threads", new_summary)
+        self.assertIn("# Stable Facts", new_summary)
+        self.assertEqual(new_history, [{"role": "assistant", "content": "I will be there."}])
+
+
+if __name__ == "__main__":
+    unittest.main()
+

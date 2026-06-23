@@ -5,13 +5,13 @@ from __future__ import annotations
 import sys
 import threading
 import time
-import textwrap
 import string
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Protocol
 
 from llm_chat.assets import GenerationSettings, RoleplayAssets
+from llm_chat.context import ContextReducer
 from llm_chat.errors import ChatCliError
 from llm_chat.history import ChatHistoryRepository, ChatLockHandle
 from llm_chat.memory import MemoryRepository, estimate_tokens
@@ -67,9 +67,13 @@ class ChatSession:
         self._context_max_tokens = context_max_tokens
         self._summary_max_tokens = summary_max_tokens
         self._context_keep_recent_messages = context_keep_recent_messages
+        self._context_reducer = ContextReducer(turns_to_keep=context_keep_recent_messages)
+        self._conversation_summary = ""
         self._slot_id = slot_id
         self._verbose = verbose
         self._step_timing = StepTimingLogger(self._debug, enabled=self._verbose)
+        self._context_window_index = 0
+        self._context_reduction_index = 0
 
     def run(self) -> None:
         """Run interactive chat loop."""
@@ -95,6 +99,7 @@ class ChatSession:
                     return
                 if user_input == "/reset":
                     self._messages.clear()
+                    self._conversation_summary = ""
                     self._persist_history()
                     needs_full_render = True
                     continue
@@ -350,16 +355,15 @@ class ChatSession:
         if budget_limited_messages is not None:
             return budget_limited_messages
 
-        selected_recent, remaining_budget, cut_index = self._select_recent_messages_with_debug(
+        selected_recent, _remaining_budget, cut_index = self._select_recent_messages_with_debug(
             budget_for_history
         )
         if cut_index == 0:
             self._debug("Context assembly: no summarization needed; full history fits in budget")
             return selected_recent
 
-        return self._build_request_messages_with_summary(
-            selected_recent=selected_recent,
-            remaining_budget=remaining_budget,
+        return self._build_request_messages_with_reducer(
+            system_message=system_message,
             cut_index=cut_index,
             budget_for_history=budget_for_history,
         )
@@ -407,77 +411,56 @@ class ChatSession:
         )
         return selected_recent, remaining_budget, cut_index
 
-    def _build_request_messages_with_summary(
+    def _build_request_messages_with_reducer(
         self,
         *,
-        selected_recent: list[dict[str, str]],
-        remaining_budget: int,
+        system_message: str,
         cut_index: int,
         budget_for_history: int,
     ) -> list[dict[str, str]]:
-        """Inject summary of older turns when context requires compression."""
-        summary_result = self._summarize_older_messages_for_context(
-            older_messages=self._messages[:cut_index],
-            remaining_budget=remaining_budget,
+        """Use ContextReducer to build rolling summary and reduced request history."""
+        older_messages_count = cut_index
+        old_summary = self._conversation_summary
+        new_summary, reduced_history = self._context_reducer.reduce(
+            system_prompt=system_message,
+            character_profile=self._assets.character_profile,
+            conversation_summary=old_summary,
+            chat_history=self._messages,
+            llm_context=self._summarize_context_with_llm,
         )
-        if summary_result is None:
-            return selected_recent
+        self._conversation_summary = new_summary
 
-        older_messages_count, summary_message, summary_tokens, omitted_count = summary_result
+        request_messages = list(reduced_history)
+        summary_included = bool(new_summary.strip())
+        if summary_included:
+            request_messages = [self._build_summary_message(new_summary), *request_messages]
 
-        dropped_recent_count, remaining_budget = self._trim_recent_messages_for_summary(
-            selected_recent=selected_recent,
-            summary_tokens=summary_tokens,
-            remaining_budget=remaining_budget,
-        )
-
-        if summary_tokens > remaining_budget:
+        dropped_history_count = 0
+        while self._messages_token_cost(request_messages) > budget_for_history and len(request_messages) > 1:
+            drop_index = 1 if summary_included else 0
+            dropped = request_messages.pop(drop_index)
+            dropped_history_count += 1
             self._debug(
-                "Skipping summary injection because it does not fit remaining context budget "
-                f"(required={summary_tokens}, available={remaining_budget}, "
-                f"recent_messages_kept={len(selected_recent)})"
+                "Dropped oldest reduced history message to fit context budget "
+                f"(role={dropped.get('role')}, preview={self._debug_preview(dropped.get('content', ''))!r})"
             )
-            return selected_recent
+
+        if summary_included and self._messages_token_cost(request_messages) > budget_for_history:
+            self._debug(
+                "Conversation summary omitted because it does not fit remaining context budget "
+                f"(budget={budget_for_history})"
+            )
+            request_messages = request_messages[1:]
+            summary_included = False
 
         self._debug(
             "Context compression applied: "
-            f"older_messages={older_messages_count}, recent_messages={len(selected_recent)}, "
-            f"dropped_recent={dropped_recent_count}, omitted_from_summary={omitted_count}, "
-            f"summary_tokens={summary_tokens}, budget={budget_for_history}"
+            f"older_messages={older_messages_count}, reduced_history_messages={len(reduced_history)}, "
+            f"dropped_reduced_history={dropped_history_count}, "
+            f"summary_updated={new_summary != old_summary}, summary_included={summary_included}, "
+            f"budget={budget_for_history}, final_tokens_est={self._messages_token_cost(request_messages)}"
         )
-        return [summary_message, *selected_recent]
-
-    def _summarize_older_messages_for_context(
-        self,
-        *,
-        older_messages: list[dict[str, str]],
-        remaining_budget: int,
-    ) -> tuple[int, dict[str, str], int, int] | None:
-        """Summarize trimmed history and log sizing details for context injection."""
-        older_tokens = self._messages_token_cost(older_messages)
-        summary_text, summarized_count, omitted_count, summary_lines = self._summarize_messages_with_details(
-            older_messages
-        )
-        if not summary_text:
-            self._debug(
-                "Summary generation produced no text; "
-                f"older_messages={len(older_messages)}, older_tokens_est={older_tokens}"
-            )
-            return None
-
-        summary_message = self._build_summary_message(summary_text)
-        summary_tokens = self._message_token_cost(summary_message)
-        self._debug_summary_draft(
-            older_messages_count=len(older_messages),
-            summarized_count=summarized_count,
-            omitted_count=omitted_count,
-            summary_lines=summary_lines,
-            older_tokens=older_tokens,
-            summary_tokens=summary_tokens,
-            remaining_budget=remaining_budget,
-        )
-
-        return len(older_messages), summary_message, summary_tokens, omitted_count
+        return request_messages
 
     def _handle_non_positive_history_budget(
         self, *, budget_for_history: int, system_tokens: int
@@ -499,47 +482,91 @@ class ChatSession:
             "content": f"Conversation summary (earlier turns):\n{summary_text}",
         }
 
-    def _debug_summary_draft(
-        self,
-        *,
-        older_messages_count: int,
-        summarized_count: int,
-        omitted_count: int,
-        summary_lines: int,
-        older_tokens: int,
-        summary_tokens: int,
-        remaining_budget: int,
-    ) -> None:
-        """Log summary sizing metrics before fitting it into the remaining budget."""
-        self._debug(
-            "Summary draft: "
-            f"source_messages={older_messages_count}, summarized_messages={summarized_count}, "
-            f"omitted_messages={omitted_count}, summary_lines={summary_lines}, "
-            f"source_tokens_est={older_tokens}, summary_tokens_est={summary_tokens}, "
-            f"available_budget={remaining_budget}"
-        )
+    def _summarize_context_with_llm(self, prompt: str) -> str:
+        """Ask the model to update rolling conversation summary from reduced turns."""
+        summary_budget = max(1, self._summary_max_tokens)
+        payload: dict[str, object] = {
+            "model": "local",
+            "stream": False,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": "You are a precise summarizer for roleplay chat transcripts.",
+                },
+                {"role": "user", "content": prompt},
+            ],
+            **self._generation_settings.to_request_options(),
+            "max_tokens": summary_budget,
+            "temperature": 0.2,
+        }
+        if self._slot_id is not None:
+            payload["id_slot"] = self._slot_id
 
-    def _trim_recent_messages_for_summary(
+        try:
+            response = self._client.post_json("/v1/chat/completions", payload)
+            choice = response["choices"][0]
+            content = str(choice["message"]["content"]).strip()
+            self._write_context_reduction_debug(prompt=prompt, llm_result=content)
+            if content:
+                return content
+        except Exception as error:
+            self._write_context_reduction_debug(
+                prompt=prompt,
+                llm_result="",
+                error_message=str(error),
+            )
+            self._debug(f"Context summary request failed; using fallback summary ({error})")
+            return ""
+
+        self._debug("Context summary request returned empty content; using fallback summary")
+        return ""
+
+    def _write_context_reduction_debug(
         self,
         *,
-        selected_recent: list[dict[str, str]],
-        summary_tokens: int,
-        remaining_budget: int,
-    ) -> tuple[int, int]:
-        """Drop oldest recent messages until summary fits or only one recent message remains."""
-        dropped_recent_count = 0
-        while summary_tokens > remaining_budget and len(selected_recent) > 1:
-            dropped_recent = selected_recent.pop(0)
-            dropped_tokens = self._message_token_cost(dropped_recent)
-            remaining_budget += dropped_tokens
-            dropped_recent_count += 1
-            self._debug(
-                "Dropped oldest recent message to fit summary into context budget "
-                f"(role={dropped_recent.get('role')}, tokens={dropped_tokens}, "
-                f"preview={self._debug_preview(dropped_recent.get('content', ''))!r}, "
-                f"remaining={remaining_budget})"
+        prompt: str,
+        llm_result: str,
+        error_message: str | None = None,
+    ) -> None:
+        """Write reducer input/output markdown for verbose troubleshooting."""
+        if not self._verbose or self._debug_log_path is None:
+            return
+
+        self._context_reduction_index += 1
+        reduction_path = (
+            self._debug_log_path.parent
+            / f"context-reduction-{self._context_reduction_index:04d}.md"
+        )
+        reduction_path.parent.mkdir(parents=True, exist_ok=True)
+
+        lines = [
+            f"# Context Reduction {self._context_reduction_index:04d}",
+            "",
+            "## Input Context",
+            "",
+            "```",
+            *prompt.splitlines(),
+            "```",
+            "",
+            "## LLM Result",
+            "",
+            "```",
+            *(llm_result.splitlines() if llm_result else ["<empty>"]),
+            "```",
+        ]
+        if error_message:
+            lines.extend(
+                [
+                    "",
+                    "## Error",
+                    "",
+                    "```",
+                    error_message,
+                    "```",
+                ]
             )
-        return dropped_recent_count, remaining_budget
+
+        reduction_path.write_text("\n".join(lines), encoding="utf-8")
 
     def _select_recent_messages(
         self, budget_for_history: int
@@ -566,72 +593,12 @@ class ChatSession:
 
         return selected, max(0, budget_for_history - used_tokens), cut_index
 
-    def _summarize_messages(self, messages: list[dict[str, str]]) -> str:
-        """Build a compact rolling summary from older turns using a token cap."""
-        summary_text, _summarized_count, _omitted_count, _summary_lines = (
-            self._summarize_messages_with_details(messages)
-        )
-        return summary_text
-
-    def _summarize_messages_with_details(
-        self, messages: list[dict[str, str]]
-    ) -> tuple[str, int, int, int]:
-        """Build summary text and return detail counters for debug logging."""
-        if not messages:
-            return "", 0, 0, 0
-
-        lines: list[str] = []
-        used_tokens = 0
-        summarized_count = 0
-        omitted_count = 0
-        per_line_budget = max(8, self._summary_max_tokens // 8)
-        for message in messages:
-            speaker = "You" if message.get("role") == "user" else self._assets.character_name
-            content = self._truncate_text_by_tokens(message.get("content", ""), per_line_budget)
-            if not content:
-                omitted_count += 1
-                continue
-            line = f"- {speaker}: {content}"
-            line_tokens = estimate_tokens(line)
-            if used_tokens + line_tokens > self._summary_max_tokens:
-                omitted_count += 1
-                break
-            lines.append(line)
-            used_tokens += line_tokens
-            summarized_count += 1
-
-        omitted_count += max(0, len(messages) - summarized_count - omitted_count)
-
-        return "\n".join(lines), summarized_count, omitted_count, len(lines)
-
     def _debug_preview(self, text: str, max_chars: int = 80) -> str:
         """Return a compact one-line preview for debug traces."""
         one_line = " ".join(text.split())
         if len(one_line) <= max_chars:
             return one_line
         return f"{one_line[:max_chars]}..."
-
-    def _truncate_text_by_tokens(self, text: str, token_budget: int) -> str:
-        """Trim text to roughly fit token budget while preserving readability."""
-        if token_budget <= 0:
-            return ""
-        if estimate_tokens(text) <= token_budget:
-            return text.strip()
-
-        words = text.split()
-        if not words:
-            return ""
-
-        kept_words: list[str] = []
-        for word in words:
-            candidate = " ".join([*kept_words, word])
-            if estimate_tokens(candidate) > token_budget:
-                break
-            kept_words.append(word)
-
-        if not kept_words:
-            return words[0][: max(1, token_budget * 4)]
-        return f"{' '.join(kept_words)} ..."
 
     def _messages_token_cost(self, messages: list[dict[str, str]]) -> int:
         """Estimate request token cost for a list of role/content messages."""
@@ -833,20 +800,36 @@ class ChatSession:
         )
 
     def _print_request_context(self, payload_messages: list[dict[str, str]]) -> None:
-        """Emit full request context to debug log when available."""
-        lines = ["[*] Request context window sent to /v1/chat/completions:"]
+        """Write full request context to a dedicated markdown file when debug logging is enabled."""
+        if self._debug_log_path is None:
+            return
+
+        self._context_window_index += 1
+        context_path = (
+            self._debug_log_path.parent / f"context-window-{self._context_window_index:04d}.md"
+        )
+        context_path.parent.mkdir(parents=True, exist_ok=True)
+
+        lines = [
+            f"# Context Window {self._context_window_index:04d}",
+            "",
+            "Endpoint: `/v1/chat/completions`",
+            "",
+        ]
         for index, message in enumerate(payload_messages, start=1):
             role = message.get("role", "unknown")
             content = message.get("content", "")
-            lines.append(f"[{index}] role={role}")
+            lines.append(f"## [{index}] role={role}")
+            lines.append("")
             if content:
-                lines.extend(textwrap.indent(content, "    ").splitlines())
+                lines.append("```")
+                lines.extend(content.splitlines())
+                lines.append("```")
             else:
-                lines.append("    <empty>")
-        lines.append("[*] End request context window")
+                lines.append("`<empty>`")
+            lines.append("")
 
-        for line in lines:
-            self._debug(line)
+        context_path.write_text("\n".join(lines), encoding="utf-8")
 
     def _last_stream_finish_reason(self) -> str | None:
         """Read finish reason metadata from clients that expose it."""
@@ -941,6 +924,7 @@ class ChatSession:
         self._chat_id = next_chat_id
         self._chat_lock = next_lock
         self._messages = []
+        self._conversation_summary = ""
         if previous_lock is not None:
             previous_lock.release()
         print(f"Switched to new chat: {self._chat_id}")
@@ -970,6 +954,7 @@ class ChatSession:
         self._chat_id = chat_id
         self._chat_lock = next_lock
         self._messages = messages
+        self._conversation_summary = ""
         if previous_lock is not None:
             previous_lock.release()
         print(f"Switched to chat: {chat_id}")
