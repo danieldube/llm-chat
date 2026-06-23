@@ -10,7 +10,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import IO, Any, Literal
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -72,7 +72,7 @@ class SlotReservationHandle:
 
     slot_id: int
     lock_path: Path
-    _file_handle: object
+    _file_handle: IO[str]
     _released: bool = False
 
     def release(self) -> None:

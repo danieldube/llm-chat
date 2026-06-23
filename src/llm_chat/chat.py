@@ -441,6 +441,7 @@ class ChatSession:
 
     def _context_budget_details(self, system_message: str) -> tuple[int, int, int, int]:
         """Compute context budget and baseline token counters for debug logging."""
+        assert self._context_max_tokens is not None
         total_history_messages = len(self._messages)
         total_history_tokens = self._request_messages_token_cost(system_message, self._messages)
         system_tokens = self._request_messages_token_cost(system_message, [])

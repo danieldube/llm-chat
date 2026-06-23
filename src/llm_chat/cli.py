@@ -390,6 +390,7 @@ def run(argv: list[str] | None = None) -> int:
                     slot_inventory,
                     args.chat_history_dir / "_slot-locks",
                 )
+                assert slot_reservation is not None
                 selected_slot_id = slot_reservation.slot_id
                 log_step(
                     "Reserved llama-server slot "

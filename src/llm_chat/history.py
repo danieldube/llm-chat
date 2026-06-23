@@ -10,7 +10,7 @@ import tempfile
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 from llm_chat.errors import ChatCliError
 
@@ -38,7 +38,7 @@ class ChatLockHandle:
 
     chat_id: str
     lock_path: Path
-    _file_handle: object
+    _file_handle: IO[str]
     _released: bool = False
 
     def release(self) -> None:
