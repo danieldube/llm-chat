@@ -4,12 +4,13 @@ from __future__ import annotations
 
 from typing import Any
 
-from llm_chat.memory import estimate_tokens
+from llm_chat.token_counter import TokenCounter
 
 DEFAULT_REDUCTION_PROMPT = """Summarize the conversation history for future context.
 
 Keep only information that may matter later:
 - user preferences
+- characters emotional state at the end of the history
 - character relationship changes
 - decisions
 - facts introduced
@@ -36,6 +37,9 @@ Return an updated summary in this format:
 # Open Threads
 - ...
 
+# Characters Emotional State
+- ...
+
 # Stable Facts
 - ...
 """
@@ -49,6 +53,7 @@ class ContextReducer:
         turns_to_keep: int,
         reduction_prompt: str = DEFAULT_REDUCTION_PROMPT,
         summary_source_window_messages: int | None = None,
+        token_counter: TokenCounter | None = None,
     ) -> None:
         if turns_to_keep < 0:
             raise ValueError(f"turns_to_keep must be >= 0, got {turns_to_keep}")
@@ -60,6 +65,7 @@ class ContextReducer:
         self._turns_to_keep = turns_to_keep
         self._reduction_prompt = reduction_prompt
         self._summary_source_window_messages = summary_source_window_messages
+        self._token_counter = token_counter
 
     def reduce(
         self,
@@ -75,13 +81,13 @@ class ContextReducer:
             return conversation_summary, history
 
         if isinstance(llm_context, int) and llm_context > 0:
-            token_cost = self._estimate_context_tokens(
+            token_cost = self._context_tokens(
                 system_prompt=system_prompt,
                 character_profile=character_profile,
                 conversation_summary=conversation_summary,
                 chat_history=history,
             )
-            if token_cost <= llm_context:
+            if token_cost is not None and token_cost <= llm_context:
                 return conversation_summary, history
 
         older_turns, recent_turns = self._split_history(history)
@@ -109,23 +115,35 @@ class ContextReducer:
             return older_turns
         return older_turns[-self._summary_source_window_messages :]
 
-    def _estimate_context_tokens(
+    def _context_tokens(
         self,
         *,
         system_prompt: str,
         character_profile: str,
         conversation_summary: str,
         chat_history: list[dict[str, str]],
-    ) -> int:
-        base = estimate_tokens(system_prompt) + estimate_tokens(character_profile)
-        summary_tokens = estimate_tokens(conversation_summary)
-        message_tokens = sum(
-            estimate_tokens(message.get("role", ""))
-            + estimate_tokens(message.get("content", ""))
-            + 4
-            for message in chat_history
+    ) -> int | None:
+        if self._token_counter is None:
+            return None
+
+        messages = [
+            {
+                "role": "system",
+                "content": ("Character profile:\n" f"{character_profile.strip() or '(none)'}"),
+            },
+            {
+                "role": "system",
+                "content": (
+                    "Conversation summary (earlier turns):\n"
+                    f"{conversation_summary.strip() or '(none)'}"
+                ),
+            },
+            *chat_history,
+        ]
+        return self._token_counter.count_message_tokens(
+            [{"role": "system", "content": system_prompt}, *messages],
+            add_generation_prompt=False,
         )
-        return base + summary_tokens + message_tokens
 
     def _assemble_reduction_prompt(self, old_summary: str, old_turns: list[dict[str, str]]) -> str:
         rendered_turns = self._render_turns(old_turns)
@@ -184,16 +202,24 @@ class ContextReducer:
     def _truncate_text(self, text: str, token_budget: int) -> str:
         if not text:
             return ""
-        if estimate_tokens(text) <= token_budget:
+        if self._token_counter is None:
+            words = text.split()
+            if len(words) <= token_budget:
+                return text
+            if words:
+                return f"{' '.join(words[:token_budget])} ..."
+            return text
+
+        if self._token_counter.count_text_tokens(text) <= token_budget:
             return text
 
         words = text.split()
         kept_words: list[str] = []
         for word in words:
             candidate = " ".join([*kept_words, word])
-            if estimate_tokens(candidate) > token_budget:
+            if self._token_counter.count_text_tokens(candidate) > token_budget:
                 break
             kept_words.append(word)
         if kept_words:
             return f"{' '.join(kept_words)} ..."
-        return text[: max(1, token_budget * 4)]
+        return words[0] if words else text

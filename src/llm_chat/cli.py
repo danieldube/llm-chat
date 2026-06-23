@@ -46,7 +46,6 @@ DEFAULT_LOG_PATH = Path("generated/llama-server.log")
 DEFAULT_MEMORY_TOP_K = 5
 DEFAULT_MEMORY_MAX_TOKENS = 800
 DEFAULT_CONTEXT_MAX_TOKENS = 3000
-DEFAULT_SUMMARY_MAX_TOKENS = 400
 DEFAULT_CONTEXT_KEEP_RECENT_MESSAGES = 8
 
 
@@ -187,21 +186,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument(
-        "--summary-max-tokens",
-        type=positive_int,
-        default=DEFAULT_SUMMARY_MAX_TOKENS,
-        help=(
-            "Approximate token budget for summarizing older turns when trimming context "
-            f"(default: {DEFAULT_SUMMARY_MAX_TOKENS})"
-        ),
-    )
-    parser.add_argument(
         "--context-keep-recent-messages",
         type=positive_int,
         default=DEFAULT_CONTEXT_KEEP_RECENT_MESSAGES,
         help=(
             "Minimum number of most recent messages to always keep in request context "
             f"(default: {DEFAULT_CONTEXT_KEEP_RECENT_MESSAGES})"
+        ),
+    )
+    parser.add_argument(
+        "--summary-source-window-messages",
+        type=positive_int,
+        default=None,
+        help=(
+            "Optional number of newest messages to use as the summary source window "
+            "(default: disabled)"
         ),
     )
     parser.add_argument(
@@ -330,7 +329,9 @@ def run(argv: list[str] | None = None) -> int:
     slot_reservation: SlotReservationHandle | None = None
     try:
         with step_timing.step("startup.load_chat_history"):
-            initial_messages = history_repo.load_chat(assets.character_name, selected_chat_id)
+            chat_state = history_repo.load_chat_state(assets.character_name, selected_chat_id)
+            initial_messages = chat_state.messages
+            initial_summary = chat_state.conversation_summary
 
         with step_timing.step("startup.configure_server"):
             log_step(f"Configuring server: {args.host}:{args.port} with {args.model}")
@@ -410,10 +411,11 @@ def run(argv: list[str] | None = None) -> int:
             history_repo=history_repo,
             chat_id=selected_chat_id,
             initial_messages=initial_messages,
+            initial_summary=initial_summary,
             chat_lock=chat_lock,
             context_max_tokens=args.context_max_tokens,
-            summary_max_tokens=args.summary_max_tokens,
             context_keep_recent_messages=args.context_keep_recent_messages,
+            summary_source_window_messages=args.summary_source_window_messages,
             slot_id=selected_slot_id,
             verbose=verbose,
             token_counter=token_counter,

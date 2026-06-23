@@ -18,6 +18,24 @@ from llm_chat.history import ChatHistoryRepository
 from llm_chat.server import HttpJsonClient
 
 
+class _DeterministicTokenCounter:
+    """Simple local token counter for unit tests that don't exercise token endpoints."""
+
+    def count_text_tokens(self, text: str) -> int:
+        return max(1, len(text) // 4)
+
+    def count_message_tokens(
+        self, messages: list[dict[str, str]], *, add_generation_prompt: bool
+    ) -> int:
+        prompt_tokens = 2 if add_generation_prompt else 0
+        return prompt_tokens + sum(
+            self.count_text_tokens(message.get("role", ""))
+            + self.count_text_tokens(message.get("content", ""))
+            + 1
+            for message in messages
+        )
+
+
 class ChatStreamingTests(unittest.TestCase):
     """Verify streaming terminal behavior for assistant responses."""
 
@@ -35,6 +53,7 @@ class ChatStreamingTests(unittest.TestCase):
             frequency_penalty=0.2,
             max_tokens=200,
         )
+        self.token_counter = _DeterministicTokenCounter()
 
     def test_request_reply_streams_chunks_to_stdout(self) -> None:
         class MockClient(HttpJsonClient):
@@ -47,7 +66,12 @@ class ChatStreamingTests(unittest.TestCase):
                     "post_json fallback should not be used when stream emits chunks"
                 )
 
-        session = ChatSession(self.assets, self.settings, MockClient("http://localhost:8080"))
+        session = ChatSession(
+            self.assets,
+            self.settings,
+            MockClient("http://localhost:8080"),
+            token_counter=self.token_counter,
+        )
         session._messages.append({"role": "user", "content": "Hi"})
 
         stream = io.StringIO()
@@ -65,7 +89,12 @@ class ChatStreamingTests(unittest.TestCase):
             def post_json(self, path: str, payload: dict[str, Any]) -> Any:
                 return {"choices": [{"message": {"content": "Fallback reply"}}]}
 
-        session = ChatSession(self.assets, self.settings, MockClient("http://localhost:8080"))
+        session = ChatSession(
+            self.assets,
+            self.settings,
+            MockClient("http://localhost:8080"),
+            token_counter=self.token_counter,
+        )
         session._messages.append({"role": "user", "content": "Hi"})
 
         stream = io.StringIO()
@@ -83,7 +112,12 @@ class ChatStreamingTests(unittest.TestCase):
             def post_json(self, path: str, payload: dict[str, Any]) -> Any:
                 return {"choices": [{"message": {"content": "Hello"}}]}
 
-        session = ChatSession(self.assets, self.settings, MockClient("http://localhost:8080"))
+        session = ChatSession(
+            self.assets,
+            self.settings,
+            MockClient("http://localhost:8080"),
+            token_counter=self.token_counter,
+        )
 
         render_calls = 0
         original_render = session._render
@@ -128,7 +162,12 @@ class ChatStreamingTests(unittest.TestCase):
             def stop(self, clear_line: bool = False) -> None:
                 self.stop_calls.append(clear_line)
 
-        session = ChatSession(self.assets, self.settings, MockClient("http://localhost:8080"))
+        session = ChatSession(
+            self.assets,
+            self.settings,
+            MockClient("http://localhost:8080"),
+            token_counter=self.token_counter,
+        )
         session._messages.append({"role": "user", "content": "Hi"})
 
         stream = io.StringIO()
@@ -159,8 +198,8 @@ class ChatStreamingTests(unittest.TestCase):
             self.settings,
             MockClient("http://localhost:8080"),
             context_max_tokens=140,
-            summary_max_tokens=30,
             context_keep_recent_messages=1,
+            token_counter=self.token_counter,
         )
         session._messages = [
             {"role": "user", "content": "Turn one " + ("detail " * 40)},
@@ -204,6 +243,7 @@ class ChatStreamingTests(unittest.TestCase):
             self.settings,
             MockClient("http://localhost:8080"),
             slot_id=3,
+            token_counter=self.token_counter,
         )
         session._messages.append({"role": "user", "content": "Hello"})
 
@@ -230,8 +270,8 @@ class ChatStreamingTests(unittest.TestCase):
                 MockClient("http://localhost:8080"),
                 debug_log_path=debug_log,
                 context_max_tokens=140,
-                summary_max_tokens=30,
                 context_keep_recent_messages=1,
+                token_counter=self.token_counter,
             )
             session._messages = [
                 {"role": "user", "content": "Turn one " + ("detail " * 40)},
@@ -250,8 +290,8 @@ class ChatStreamingTests(unittest.TestCase):
             self.assertIn("Recent-window selection:", trace)
             self.assertIn("Context compression applied:", trace)
             self.assertIn("Request envelope:", trace)
-            self.assertIn("compression_ratio_est=", trace)
-            self.assertIn("history_token_savings_est=", trace)
+            self.assertIn("compression_ratio=", trace)
+            self.assertIn("history_token_savings=", trace)
 
     def test_request_reply_auto_continues_when_stream_hits_length_limit(self) -> None:
         class MockClient(HttpJsonClient):
@@ -274,7 +314,7 @@ class ChatStreamingTests(unittest.TestCase):
                 raise AssertionError("post_json fallback should not run in this test")
 
         client = MockClient("http://localhost:8080")
-        session = ChatSession(self.assets, self.settings, client)
+        session = ChatSession(self.assets, self.settings, client, token_counter=self.token_counter)
         session._messages.append({"role": "user", "content": "Tell me more"})
 
         with redirect_stdout(io.StringIO()):
@@ -305,7 +345,7 @@ class ChatStreamingTests(unittest.TestCase):
                 raise AssertionError("post_json fallback should not run in this test")
 
         client = MockClient("http://localhost:8080")
-        session = ChatSession(self.assets, self.settings, client)
+        session = ChatSession(self.assets, self.settings, client, token_counter=self.token_counter)
         session._messages.append({"role": "user", "content": "Tell me everything"})
 
         with redirect_stdout(io.StringIO()):
@@ -331,6 +371,7 @@ class ChatStreamingTests(unittest.TestCase):
             self.settings,
             MockClient("http://localhost:8080"),
             verbose=True,
+            token_counter=self.token_counter,
         )
         session._messages.append({"role": "user", "content": "Hello there"})
 
@@ -359,6 +400,7 @@ class ChatStreamingTests(unittest.TestCase):
                 MockClient("http://localhost:8080"),
                 debug_log_path=debug_log,
                 verbose=True,
+                token_counter=self.token_counter,
             )
             session._messages.append({"role": "user", "content": "Please log this context"})
 
@@ -391,6 +433,7 @@ class ChatStreamingTests(unittest.TestCase):
                 MockClient("http://localhost:8080"),
                 debug_log_path=debug_log,
                 verbose=True,
+                token_counter=self.token_counter,
             )
             session._messages.append({"role": "user", "content": "Measure this reply"})
 
@@ -430,6 +473,7 @@ class ChatStreamingTests(unittest.TestCase):
                 MockClient("http://localhost:8080"),
                 debug_log_path=debug_log,
                 verbose=True,
+                token_counter=self.token_counter,
             )
             session._messages.append({"role": "user", "content": "Please count this context"})
 
@@ -477,8 +521,8 @@ class ChatStreamingTests(unittest.TestCase):
                 debug_log_path=debug_log,
                 verbose=True,
                 context_max_tokens=140,
-                summary_max_tokens=60,
                 context_keep_recent_messages=1,
+                token_counter=self.token_counter,
             )
             session._messages = [
                 {"role": "user", "content": "Turn one " + ("detail " * 40)},
@@ -518,6 +562,7 @@ class ChatSwitchingTests(unittest.TestCase):
             frequency_penalty=0.2,
             max_tokens=200,
         )
+        self.token_counter = _DeterministicTokenCounter()
 
     def test_newchat_and_switch_commands_change_active_history(self) -> None:
         class MockClient(HttpJsonClient):
@@ -537,6 +582,7 @@ class ChatSwitchingTests(unittest.TestCase):
                 history_repo=history_repo,
                 chat_id=first_chat_id,
                 initial_messages=[],
+                token_counter=self.token_counter,
             )
 
             with (
@@ -569,6 +615,7 @@ class ChatSwitchingTests(unittest.TestCase):
                 {"role": "user", "content": "old"},
                 {"role": "assistant", "content": "reply"},
             ],
+            token_counter=self.token_counter,
         )
 
         stream = io.StringIO()
@@ -581,6 +628,74 @@ class ChatSwitchingTests(unittest.TestCase):
         rendered = stream.getvalue()
         self.assertIn("Chat: chat-1", rendered)
         self.assertIn("old", rendered)
+
+    def test_switch_chat_loads_persisted_summary(self) -> None:
+        class MockClient(HttpJsonClient):
+            def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any:
+                return iter(())
+
+            def post_json(self, path: str, payload: dict[str, Any]) -> Any:
+                return {"choices": [{"message": {"content": "reply"}}]}
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            history_repo = ChatHistoryRepository(Path(tmp_dir) / "chats")
+            first_chat_id = history_repo.create_chat("Alice")
+            second_chat_id = history_repo.create_chat("Alice")
+            second_summary = "# Conversation Summary\n- Important prior events"
+            history_repo.save_chat(
+                "Alice",
+                second_chat_id,
+                [{"role": "user", "content": "Earlier context"}],
+                second_summary,
+            )
+
+            session = ChatSession(
+                self.assets,
+                self.settings,
+                MockClient("http://localhost:8080"),
+                history_repo=history_repo,
+                chat_id=first_chat_id,
+                initial_messages=[],
+                token_counter=self.token_counter,
+            )
+
+            with redirect_stdout(io.StringIO()):
+                session._switch_chat(second_chat_id)
+
+            self.assertEqual(session._conversation_summary, second_summary)
+
+    def test_restart_reuses_persisted_summary(self) -> None:
+        class MockClient(HttpJsonClient):
+            def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any:
+                return iter(())
+
+            def post_json(self, path: str, payload: dict[str, Any]) -> Any:
+                return {"choices": [{"message": {"content": "reply"}}]}
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            history_repo = ChatHistoryRepository(Path(tmp_dir) / "chats")
+            chat_id = history_repo.create_chat("Alice")
+            persisted_summary = "# Conversation Summary\n- Persisted state"
+            history_repo.save_chat(
+                "Alice",
+                chat_id,
+                [{"role": "user", "content": "Hello"}],
+                persisted_summary,
+            )
+            loaded_state = history_repo.load_chat_state("Alice", chat_id)
+
+            restarted_session = ChatSession(
+                self.assets,
+                self.settings,
+                MockClient("http://localhost:8080"),
+                history_repo=history_repo,
+                chat_id=chat_id,
+                initial_messages=loaded_state.messages,
+                initial_summary=loaded_state.conversation_summary,
+                token_counter=self.token_counter,
+            )
+
+            self.assertEqual(restarted_session._conversation_summary, persisted_summary)
 
 
 class ChatSessionHelperTests(unittest.TestCase):
@@ -600,6 +715,7 @@ class ChatSessionHelperTests(unittest.TestCase):
             frequency_penalty=0.2,
             max_tokens=200,
         )
+        self.token_counter = _DeterministicTokenCounter()
 
         class MockClient(HttpJsonClient):
             def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any:
@@ -608,7 +724,12 @@ class ChatSessionHelperTests(unittest.TestCase):
             def post_json(self, path: str, payload: dict[str, Any]) -> Any:
                 return {"choices": [{"message": {"content": "reply"}}]}
 
-        self.session = ChatSession(self.assets, self.settings, MockClient("http://localhost:8080"))
+        self.session = ChatSession(
+            self.assets,
+            self.settings,
+            MockClient("http://localhost:8080"),
+            token_counter=self.token_counter,
+        )
 
     def test_latest_user_message_returns_most_recent_user_turn(self) -> None:
         self.session._messages = [
@@ -752,9 +873,9 @@ class ChatSessionHelperTests(unittest.TestCase):
             self.assets,
             self.settings,
             MockClient("http://localhost:8080"),
-            context_max_tokens=140,
-            summary_max_tokens=60,
+            context_max_tokens=500,
             context_keep_recent_messages=1,
+            token_counter=self.token_counter,
         )
         session._messages = [
             {"role": "user", "content": "Turn one " + ("detail " * 40)},
@@ -762,7 +883,13 @@ class ChatSessionHelperTests(unittest.TestCase):
             {"role": "user", "content": "Final question"},
         ]
 
-        messages = session._build_request_messages(session._assets.combined_system_message)
+        forced_recent = [session._messages[-1]]
+        with patch.object(
+            session,
+            "_select_recent_messages_with_debug",
+            return_value=(forced_recent, 100, 1),
+        ):
+            messages = session._build_request_messages(session._assets.combined_system_message)
 
         self.assertGreaterEqual(len(messages), 2)
         self.assertEqual(messages[0]["role"], "system")
@@ -785,8 +912,8 @@ class ChatSessionHelperTests(unittest.TestCase):
             self.settings,
             MockClient("http://localhost:8080"),
             context_max_tokens=45,
-            summary_max_tokens=80,
             context_keep_recent_messages=1,
+            token_counter=self.token_counter,
         )
         session._messages = [
             {"role": "user", "content": "Turn one " + ("detail " * 30)},
@@ -840,9 +967,9 @@ class ChatSessionHelperTests(unittest.TestCase):
             self.assets,
             self.settings,
             MockClient("http://localhost:8080"),
-            context_max_tokens=500,
-            summary_max_tokens=60,
+            context_max_tokens=140,
             context_keep_recent_messages=1,
+            token_counter=self.token_counter,
         )
         session._messages = [
             {"role": "user", "content": "Turn one " + ("detail " * 30)},
@@ -850,7 +977,15 @@ class ChatSessionHelperTests(unittest.TestCase):
             {"role": "user", "content": "Final question"},
         ]
 
-        with patch.object(chat_module, "_ThinkingSpinner", FakeSpinner):
+        forced_recent = [session._messages[-1]]
+        with (
+            patch.object(chat_module, "_ThinkingSpinner", FakeSpinner),
+            patch.object(
+                session,
+                "_select_recent_messages_with_debug",
+                return_value=(forced_recent, 100, 1),
+            ),
+        ):
             messages = session._build_request_messages(session._assets.combined_system_message)
 
         self.assertGreaterEqual(len(messages), 2)

@@ -14,9 +14,9 @@ from llm_chat.assets import GenerationSettings, RoleplayAssets
 from llm_chat.context import ContextReducer
 from llm_chat.errors import ChatCliError
 from llm_chat.history import ChatHistoryRepository, ChatLockHandle
-from llm_chat.memory import MemoryRepository, estimate_tokens
+from llm_chat.memory import MemoryRepository
 from llm_chat.timing import StepTimingLogger
-from llm_chat.token_counter import EstimatedTokenCounter, TokenCounter
+from llm_chat.token_counter import LlamaCppTokenCounter, TokenCounter
 
 
 class ChatClient(Protocol):
@@ -48,9 +48,9 @@ class ChatSession:
         history_repo: ChatHistoryRepository | None = None,
         chat_id: str | None = None,
         initial_messages: list[dict[str, str]] | None = None,
+        initial_summary: str = "",
         chat_lock: ChatLockHandle | None = None,
         context_max_tokens: int | None = None,
-        summary_max_tokens: int = 400,
         context_keep_recent_messages: int = 8,
         summary_source_window_messages: int | None = None,
         slot_id: int | None = None,
@@ -69,17 +69,17 @@ class ChatSession:
         self._chat_lock = chat_lock
         self._messages: list[dict[str, str]] = list(initial_messages or [])
         self._context_max_tokens = context_max_tokens
-        self._summary_max_tokens = summary_max_tokens
         self._context_keep_recent_messages = context_keep_recent_messages
         self._summary_source_window_messages = summary_source_window_messages
+        self._token_counter = token_counter or LlamaCppTokenCounter(self._client)
         self._context_reducer = ContextReducer(
             turns_to_keep=context_keep_recent_messages,
             summary_source_window_messages=summary_source_window_messages,
+            token_counter=self._token_counter,
         )
-        self._conversation_summary = ""
+        self._conversation_summary = initial_summary.strip()
         self._slot_id = slot_id
         self._verbose = verbose
-        self._token_counter = token_counter or EstimatedTokenCounter()
         self._step_timing = StepTimingLogger(self._debug, enabled=self._verbose)
         self._context_window_index = 0
         self._context_reduction_index = 0
@@ -239,11 +239,11 @@ class ChatSession:
         history_token_savings = max(0, raw_history_tokens - sent_history_tokens)
         self._debug(
             "Request envelope: "
-            f"message_count={len(payload_messages)}, context_tokens_est={request_context_tokens}, "
-            f"raw_history_tokens_est={raw_history_tokens}, "
-            f"sent_history_tokens_est={sent_history_tokens}, "
-            f"history_token_savings_est={history_token_savings}, "
-            f"compression_ratio_est={compression_ratio:.2f}, "
+            f"message_count={len(payload_messages)}, context_tokens={request_context_tokens}, "
+            f"raw_history_tokens={raw_history_tokens}, "
+            f"sent_history_tokens={sent_history_tokens}, "
+            f"history_token_savings={history_token_savings}, "
+            f"compression_ratio={compression_ratio:.2f}, "
             f"generation_max_tokens={self._generation_settings.max_tokens}, "
             "estimated_total_tokens="
             f"{request_context_tokens + self._generation_settings.max_tokens}"
@@ -497,9 +497,8 @@ class ChatSession:
             "Context assembly: "
             f"max_tokens={self._context_max_tokens}, system_tokens={system_tokens}, "
             f"history_budget={budget_for_history}, history_messages={total_history_messages}, "
-            f"history_tokens_est={total_history_tokens}, "
+            f"history_tokens={total_history_tokens}, "
             f"keep_recent={self._context_keep_recent_messages}, "
-            f"summary_max_tokens={self._summary_max_tokens}, "
             f"summary_source_window_messages={self._summary_source_window_messages}"
         )
 
@@ -551,7 +550,8 @@ class ChatSession:
                         "Retry with the same input; the summary generation may "
                         "have produced empty output"
                     ),
-                    "If this repeats, increase --summary-max-tokens",
+                    "If this repeats, increase --context-max-tokens "
+                    "to allow a larger required state",
                     "If --verbose is enabled, inspect generated/context-reduction-*.md for details",
                 ],
             )
@@ -630,7 +630,6 @@ class ChatSession:
 
     def _summarize_context_with_llm(self, prompt: str) -> str:
         """Ask the model to update rolling conversation summary from reduced turns."""
-        summary_budget = max(1, self._summary_max_tokens)
         payload: dict[str, object] = {
             "model": "local",
             "stream": False,
@@ -642,7 +641,6 @@ class ChatSession:
                 {"role": "user", "content": prompt},
             ],
             **self._generation_settings.to_request_options(),
-            "max_tokens": summary_budget,
             "temperature": 0.2,
         }
         if self._slot_id is not None:
@@ -750,7 +748,10 @@ class ChatSession:
         """Calculate request token cost for a list of role/content messages."""
         if not messages:
             return 0
-        return self._token_counter.count_messages(messages)
+        return self._token_counter.count_message_tokens(
+            messages,
+            add_generation_prompt=False,
+        )
 
     def _message_token_cost(self, message: dict[str, str]) -> int:
         """Calculate request token cost for a single chat message."""
@@ -922,8 +923,8 @@ class ChatSession:
         decode_seconds = (
             max(0.0, stream_finished_at - first_chunk_at) if first_chunk_at is not None else None
         )
-        # Estimate throughput from final assembled reply to smooth chunk granularity noise.
-        reply_tokens_est = estimate_tokens(reply) if reply else 0
+        # Count tokens from final assembled reply to smooth chunk granularity noise.
+        reply_tokens_est = self._token_counter.count_text_tokens(reply) if reply else 0
         tokens_per_second_est = (
             (reply_tokens_est / decode_seconds)
             if decode_seconds is not None and decode_seconds > 0 and reply_tokens_est > 0
@@ -1006,12 +1007,12 @@ class ChatSession:
         available_tokens = self._memory_max_tokens
 
         packed_lines = ["Relevant memories:"]
-        current_tokens = estimate_tokens("Relevant memories:")
+        current_tokens = self._token_counter.count_text_tokens("Relevant memories:")
         inserted: list[str] = []
         dropped: list[str] = []
 
         for index, memory in enumerate(memories):
-            memory_tokens = estimate_tokens(memory)
+            memory_tokens = self._token_counter.count_text_tokens(memory)
             if current_tokens + memory_tokens > available_tokens:
                 dropped.extend(memories[index:])
                 break
@@ -1103,7 +1104,7 @@ class ChatSession:
 
         next_lock = self._history_repo.acquire_chat_lock(self._assets.character_name, chat_id)
         try:
-            messages = self._history_repo.load_chat(self._assets.character_name, chat_id)
+            state = self._history_repo.load_chat_state(self._assets.character_name, chat_id)
         except Exception:
             next_lock.release()
             raise
@@ -1111,8 +1112,8 @@ class ChatSession:
         previous_lock = self._chat_lock
         self._chat_id = chat_id
         self._chat_lock = next_lock
-        self._messages = messages
-        self._conversation_summary = ""
+        self._messages = state.messages
+        self._conversation_summary = state.conversation_summary
         if previous_lock is not None:
             previous_lock.release()
         print(f"Switched to chat: {chat_id}")
@@ -1121,7 +1122,12 @@ class ChatSession:
         """Persist current chat transcript if persistence is configured."""
         if self._history_repo is None or self._chat_id is None:
             return
-        self._history_repo.save_chat(self._assets.character_name, self._chat_id, self._messages)
+        self._history_repo.save_chat(
+            self._assets.character_name,
+            self._chat_id,
+            self._messages,
+            self._conversation_summary,
+        )
 
     def _release_chat_lock(self) -> None:
         """Release the currently held chat lock if present."""

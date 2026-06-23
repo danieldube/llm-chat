@@ -31,6 +31,7 @@ The program must not silently:
 
 - Fail-fast behavior replaces silent degradation.
 - Startup performs a preflight budget check before the first turn.
+- Rolling summaries are preserved as generated; they are not truncated to satisfy a separate summary token cap.
 - Users get explicit remediation steps (`--context-max-tokens`, `--context-keep-recent-messages`, roleplay asset size).
 - Verbose logs and debug artifacts (`generated/context-reduction-*.md`, `generated/context-window-*.md`, `generated/count-tokens-*.md`) remain the primary diagnostics path.
 

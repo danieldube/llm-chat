@@ -11,8 +11,26 @@ from typing import Any
 from llm_chat.assets import GenerationSettings, RoleplayAssets
 from llm_chat.chat import ChatSession
 from llm_chat.errors import ChatCliError
-from llm_chat.memory import MemoryRecord, MemoryRepository, estimate_tokens, parse_memory_markdown
+from llm_chat.memory import MemoryRecord, MemoryRepository, parse_memory_markdown
 from llm_chat.server import HttpJsonClient
+
+
+class _DeterministicTokenCounter:
+    """Simple local token counter for ChatSession unit tests."""
+
+    def count_text_tokens(self, text: str) -> int:
+        return max(1, len(text) // 4)
+
+    def count_message_tokens(
+        self, messages: list[dict[str, str]], *, add_generation_prompt: bool
+    ) -> int:
+        prompt_tokens = 2 if add_generation_prompt else 0
+        return prompt_tokens + sum(
+            self.count_text_tokens(message.get("role", ""))
+            + self.count_text_tokens(message.get("content", ""))
+            + 1
+            for message in messages
+        )
 
 
 class MemoriesFileLoadingTests(unittest.TestCase):
@@ -258,23 +276,6 @@ class MemoryRetrievalTests(unittest.TestCase):
         self.assertEqual(count, 4)
 
 
-class TokenBudgetingTests(unittest.TestCase):
-    """Test token budgeting."""
-
-    def test_estimate_tokens_basic(self) -> None:
-        tokens = estimate_tokens("hello")
-        self.assertGreater(tokens, 0)
-
-    def test_estimate_tokens_scales_with_length(self) -> None:
-        tokens_short = estimate_tokens("hello")
-        tokens_long = estimate_tokens("hello" * 100)
-        self.assertGreater(tokens_long, tokens_short)
-
-    def test_estimate_tokens_at_least_one(self) -> None:
-        tokens = estimate_tokens("")
-        self.assertEqual(tokens, 1)
-
-
 class MemoryPromptInjectionTests(unittest.TestCase):
     """Test memory prompt injection."""
 
@@ -303,7 +304,13 @@ class MemoryPromptInjectionTests(unittest.TestCase):
                 return {"choices": [{"message": {"content": "Mock reply"}}]}
 
         client = MockClient("http://localhost:8080")
-        session = ChatSession(assets, settings, client, memory_max_tokens=100)
+        session = ChatSession(
+            assets,
+            settings,
+            client,
+            memory_max_tokens=100,
+            token_counter=_DeterministicTokenCounter(),
+        )
 
         memories = [
             "Alice has a cat named Whiskers",
@@ -313,8 +320,8 @@ class MemoryPromptInjectionTests(unittest.TestCase):
         packed = session._pack_memories(memories)
 
         self.assertIn("Relevant memories:", packed)
-        # Should not exceed budget significantly
-        self.assertLess(estimate_tokens(packed), 200)
+        packed_tokens = session._token_counter.count_text_tokens(packed)
+        self.assertLessEqual(packed_tokens, 100)
 
     def test_pack_memories_empty_returns_empty(self) -> None:
         assets = RoleplayAssets(
@@ -339,7 +346,13 @@ class MemoryPromptInjectionTests(unittest.TestCase):
                 return {"choices": [{"message": {"content": "Mock reply"}}]}
 
         client = MockClient("http://localhost:8080")
-        session = ChatSession(assets, settings, client, memory_max_tokens=50)
+        session = ChatSession(
+            assets,
+            settings,
+            client,
+            memory_max_tokens=50,
+            token_counter=_DeterministicTokenCounter(),
+        )
 
         packed = session._pack_memories([])
         self.assertEqual(packed, "")
@@ -384,6 +397,7 @@ class MemoryPromptInjectionTests(unittest.TestCase):
                 memory_top_k=5,
                 memory_max_tokens=12,
                 debug_log_path=debug_log,
+                token_counter=_DeterministicTokenCounter(),
             )
             session._messages.append({"role": "user", "content": "tell me about memory"})
             _ = session._request_reply()
@@ -485,7 +499,6 @@ class MemoryCliOptionsTests(unittest.TestCase):
         self.assertEqual(args.chat_history_dir, Path("generated/chats"))
         self.assertEqual(args.chat_id, "latest")
         self.assertEqual(args.context_max_tokens, 3000)
-        self.assertEqual(args.summary_max_tokens, 400)
         self.assertEqual(args.context_keep_recent_messages, 8)
         self.assertIsNone(args.summary_source_window_messages)
 
@@ -502,8 +515,6 @@ class MemoryCliOptionsTests(unittest.TestCase):
             [
                 "--context-max-tokens",
                 "2048",
-                "--summary-max-tokens",
-                "256",
                 "--context-keep-recent-messages",
                 "6",
                 "--summary-source-window-messages",
@@ -511,7 +522,6 @@ class MemoryCliOptionsTests(unittest.TestCase):
             ]
         )
         self.assertEqual(args.context_max_tokens, 2048)
-        self.assertEqual(args.summary_max_tokens, 256)
         self.assertEqual(args.context_keep_recent_messages, 6)
         self.assertEqual(args.summary_source_window_messages, 12)
 

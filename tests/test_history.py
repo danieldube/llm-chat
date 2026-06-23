@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import multiprocessing
 import tempfile
 import unittest
@@ -31,10 +32,39 @@ class ChatHistoryRepositoryTests(unittest.TestCase):
             repo = ChatHistoryRepository(Path(tmp_dir) / "chats")
             chat_id = repo.create_chat("Alice")
             messages = [{"role": "user", "content": "Hello"}]
-            repo.save_chat("Alice", chat_id, messages)
+            summary = "# Conversation Summary\n- User greeted assistant"
+            repo.save_chat("Alice", chat_id, messages, summary)
 
             loaded = repo.load_chat("Alice", chat_id)
             self.assertEqual(loaded, messages)
+            loaded_state = repo.load_chat_state("Alice", chat_id)
+            self.assertEqual(loaded_state.conversation_summary, summary)
+
+    def test_load_chat_state_defaults_missing_summary_to_empty(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            base_dir = Path(tmp_dir) / "chats"
+            repo = ChatHistoryRepository(base_dir)
+            character_dir = repo.resolve_character_dir("Alice")
+            character_dir.mkdir(parents=True, exist_ok=True)
+            chat_id = "1"
+            path = character_dir / f"{chat_id}.json"
+            path.write_text(
+                json.dumps(
+                    {
+                        "chat_id": chat_id,
+                        "character_name": "Alice",
+                        "updated_at": "2026-01-01T00:00:00+00:00",
+                        "messages": [{"role": "user", "content": "Hi"}],
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+
+            loaded_state = repo.load_chat_state("Alice", chat_id)
+
+            self.assertEqual(loaded_state.messages, [{"role": "user", "content": "Hi"}])
+            self.assertEqual(loaded_state.conversation_summary, "")
 
     def test_latest_chat_id_prefers_newest(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:

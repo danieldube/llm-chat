@@ -54,11 +54,6 @@ class MemoryRecord:
     source_line: int | None = None
 
 
-def estimate_tokens(text: str) -> int:
-    """Rough token estimation: ~4 chars per token (conservative)."""
-    return max(1, len(text) // 4)
-
-
 def parse_memory_markdown(content: str) -> list[MemoryRecord]:
     """Parse roleplay/memories.md into atomic memory records.
 

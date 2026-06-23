@@ -24,6 +24,14 @@ class ChatSummary:
     updated_at: str
 
 
+@dataclass(frozen=True)
+class ChatState:
+    """Complete persisted chat state required to resume a session."""
+
+    messages: list[dict[str, str]]
+    conversation_summary: str
+
+
 @dataclass
 class ChatLockHandle:
     """Represents an active process lock for one chat ID."""
@@ -122,8 +130,14 @@ class ChatHistoryRepository:
                 ],
             ) from error
 
-    def save_chat(self, character_name: str, chat_id: str, messages: list[dict[str, str]]) -> None:
-        """Persist chat transcript to disk."""
+    def save_chat(
+        self,
+        character_name: str,
+        chat_id: str,
+        messages: list[dict[str, str]],
+        conversation_summary: str = "",
+    ) -> None:
+        """Persist chat transcript and rolling summary to disk."""
         if not _is_valid_chat_id(chat_id):
             raise ChatCliError(
                 f"Invalid chat id: {chat_id}",
@@ -138,6 +152,7 @@ class ChatHistoryRepository:
             "character_name": character_name,
             "updated_at": _utc_now_iso(),
             "messages": messages,
+            "conversation_summary": conversation_summary,
         }
 
         try:
@@ -167,6 +182,10 @@ class ChatHistoryRepository:
 
     def load_chat(self, character_name: str, chat_id: str) -> list[dict[str, str]]:
         """Load one chat transcript by ID."""
+        return self.load_chat_state(character_name, chat_id).messages
+
+    def load_chat_state(self, character_name: str, chat_id: str) -> ChatState:
+        """Load one chat transcript and persisted summary by ID."""
         path = self._chat_path(character_name, chat_id)
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
@@ -196,7 +215,21 @@ class ChatHistoryRepository:
                     "Remove the file to recreate it automatically",
                 ],
             )
-        return [message for message in messages if isinstance(message, dict)]
+
+        conversation_summary = payload.get("conversation_summary", "")
+        if not isinstance(conversation_summary, str):
+            raise ChatCliError(
+                f"Invalid chat history format in {path}",
+                hints=[
+                    "Expected conversation_summary to be a string",
+                    "Fix the file or remove it to recreate chat state automatically",
+                ],
+            )
+
+        return ChatState(
+            messages=[message for message in messages if isinstance(message, dict)],
+            conversation_summary=conversation_summary,
+        )
 
     def list_chats(self, character_name: str) -> list[ChatSummary]:
         """List saved chats for a character, newest first."""

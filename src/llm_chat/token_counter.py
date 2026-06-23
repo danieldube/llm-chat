@@ -4,11 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass
 from typing import Any, Protocol
 
 from llm_chat.errors import ChatCliError
-from llm_chat.memory import estimate_tokens
 
 
 class TokenizationClient(Protocol):
@@ -25,25 +23,6 @@ class TokenCounter(Protocol):
     def count_message_tokens(
         self, messages: list[dict[str, str]], *, add_generation_prompt: bool
     ) -> int: ...
-
-
-@dataclass(frozen=True)
-class HeuristicTokenCounter:
-    """Fallback estimator that mirrors historical behavior."""
-
-    def count_text_tokens(self, text: str) -> int:
-        return estimate_tokens(text)
-
-    def count_message_tokens(
-        self, messages: list[dict[str, str]], *, add_generation_prompt: bool
-    ) -> int:
-        del add_generation_prompt
-        return sum(
-            self.count_text_tokens(message.get("role", ""))
-            + self.count_text_tokens(message.get("content", ""))
-            + 4
-            for message in messages
-        )
 
 
 class LlamaCppTokenCounter:
