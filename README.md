@@ -93,6 +93,14 @@ Shows:
 
 Error messages include suggestions and log file locations. Common issues:
 
+### Context Reduction And Summaries
+
+- When context trimming is active, a rolling summary is always included in the request window.
+- The required state must fit together: system prompt, character profile, rolling summary, and recent turns.
+- If that required state does not fit, chat exits with a configuration error instead of truncating or omitting required context.
+- A startup preflight validates the required state budget before the first interactive turn.
+- With `--verbose`, inspect `generated/context-reduction-*.md`, `generated/context-window-*.md`, and `generated/count-tokens-*.md`.
+
 ### "Required file not found"
 Create the file or use custom paths:
 ```bash

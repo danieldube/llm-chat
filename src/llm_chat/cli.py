@@ -24,6 +24,7 @@ from llm_chat.server import (
     reserve_slot_for_session,
 )
 from llm_chat.timing import StepTimingLogger
+from llm_chat.token_counter import LlamaCppTokenCounter
 
 # Default configuration
 DEFAULT_HOST = "127.0.0.1"
@@ -207,6 +208,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--summary-source-window-messages",
+        type=positive_int,
+        default=None,
+        help=(
+            "Limit how many older messages are fed into each summary update "
+            "(default: unlimited older messages)"
+        ),
+    )
+    parser.add_argument(
         "--chat-debug-log-file",
         type=Path,
         default=DEFAULT_CHAT_DEBUG_LOG_PATH,
@@ -369,6 +379,26 @@ def run(argv: list[str] | None = None) -> int:
         with step_timing.step("startup.create_clients"):
             base_client = HttpJsonClient(server_options.base_url, timeout_seconds=args.request_timeout)
             client = ManagedServerClient(base_client, server_guard)
+            token_counter = LlamaCppTokenCounter(client)
+
+        effective_context_max_tokens = args.context_max_tokens
+        with step_timing.step("startup.resolve_context_budget"):
+            try:
+                server_context_size = token_counter.get_context_size()
+            except ChatCliError as error:
+                server_context_size = None
+                log_step(
+                    "Context size probe skipped; using configured context budget "
+                    f"({args.context_max_tokens}) because /props lookup failed: {error.message}"
+                )
+            if server_context_size is not None:
+                effective_context_max_tokens = min(args.context_max_tokens, server_context_size)
+                if effective_context_max_tokens != args.context_max_tokens:
+                    log_step(
+                        "Adjusted context budget to server n_ctx: "
+                        f"requested={args.context_max_tokens}, n_ctx={server_context_size}, "
+                        f"effective={effective_context_max_tokens}"
+                    )
 
         selected_slot_id: int | None = None
         with step_timing.step("startup.select_slot"):
@@ -411,11 +441,13 @@ def run(argv: list[str] | None = None) -> int:
             chat_id=selected_chat_id,
             initial_messages=initial_messages,
             chat_lock=chat_lock,
-            context_max_tokens=args.context_max_tokens,
+            context_max_tokens=effective_context_max_tokens,
             summary_max_tokens=args.summary_max_tokens,
             context_keep_recent_messages=args.context_keep_recent_messages,
+            summary_source_window_messages=args.summary_source_window_messages,
             slot_id=selected_slot_id,
             verbose=verbose,
+            token_counter=token_counter,
         )
 
         print(f"llama-server ready at {server_options.base_url}")

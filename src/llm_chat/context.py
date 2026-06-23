@@ -44,11 +44,22 @@ Return an updated summary in this format:
 class ContextReducer:
     """Reduce chat context to a bounded recent window plus rolling summary."""
 
-    def __init__(self, turns_to_keep: int, reduction_prompt: str = DEFAULT_REDUCTION_PROMPT) -> None:
+    def __init__(
+        self,
+        turns_to_keep: int,
+        reduction_prompt: str = DEFAULT_REDUCTION_PROMPT,
+        summary_source_window_messages: int | None = None,
+    ) -> None:
         if turns_to_keep < 0:
             raise ValueError(f"turns_to_keep must be >= 0, got {turns_to_keep}")
+        if summary_source_window_messages is not None and summary_source_window_messages <= 0:
+            raise ValueError(
+                "summary_source_window_messages must be > 0 when provided, "
+                f"got {summary_source_window_messages}"
+            )
         self._turns_to_keep = turns_to_keep
         self._reduction_prompt = reduction_prompt
+        self._summary_source_window_messages = summary_source_window_messages
 
     def reduce(
         self,
@@ -74,11 +85,12 @@ class ContextReducer:
                 return conversation_summary, history
 
         older_turns, recent_turns = self._split_history(history)
-        prompt = self._assemble_reduction_prompt(conversation_summary, older_turns)
+        summary_source_turns = self._select_summary_source_turns(older_turns)
+        prompt = self._assemble_reduction_prompt(conversation_summary, summary_source_turns)
 
         summarized = self._summarize_with_context(prompt, llm_context)
         if not summarized:
-            summarized = self._fallback_summary(conversation_summary, older_turns)
+            summarized = self._fallback_summary(conversation_summary, summary_source_turns)
 
         return summarized.strip(), recent_turns
 
@@ -88,6 +100,12 @@ class ContextReducer:
         if self._turns_to_keep <= 0:
             return history, []
         return history[:-self._turns_to_keep], history[-self._turns_to_keep :]
+
+    def _select_summary_source_turns(self, older_turns: list[dict[str, str]]) -> list[dict[str, str]]:
+        """Limit summarization source to a bounded tail window when configured."""
+        if self._summary_source_window_messages is None:
+            return older_turns
+        return older_turns[-self._summary_source_window_messages :]
 
     def _estimate_context_tokens(
         self,

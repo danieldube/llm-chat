@@ -13,8 +13,8 @@ from unittest.mock import patch
 from llm_chat.assets import GenerationSettings, RoleplayAssets
 import llm_chat.chat as chat_module
 from llm_chat.chat import ChatSession
+from llm_chat.errors import ChatCliError
 from llm_chat.history import ChatHistoryRepository
-from llm_chat.memory import estimate_tokens
 from llm_chat.server import HttpJsonClient
 
 
@@ -412,6 +412,40 @@ class ChatStreamingTests(unittest.TestCase):
             self.assertIn("tokens_streamed_est=", trace)
             self.assertIn("tokens_per_second_est=", trace)
 
+    def test_verbose_mode_logs_token_count_and_writes_count_file(self) -> None:
+        class MockClient(HttpJsonClient):
+            def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any:
+                yield "Counted"
+
+            def post_json(self, path: str, payload: dict[str, Any]) -> Any:
+                return {"choices": [{"message": {"content": "Counted"}}]}
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            debug_log = Path(tmp_dir) / "chat-debug.log"
+            session = ChatSession(
+                self.assets,
+                self.settings,
+                MockClient("http://localhost:8080"),
+                debug_log_path=debug_log,
+                verbose=True,
+            )
+            session._messages.append({"role": "user", "content": "Please count this context"})
+
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                reply = session._request_reply()
+
+            self.assertEqual(reply, "Counted")
+            trace = debug_log.read_text(encoding="utf-8")
+            self.assertIn("Token count: current_token_length=", trace)
+
+            count_file = Path(tmp_dir) / "count-tokens-0001.md"
+            self.assertTrue(count_file.exists())
+            count_trace = count_file.read_text(encoding="utf-8")
+            self.assertIn("# Token Count 0001", count_trace)
+            self.assertIn("current_token_length:", count_trace)
+            self.assertIn("## Context Window", count_trace)
+            self.assertIn("Please count this context", count_trace)
+
     def test_verbose_mode_writes_context_reduction_file_with_input_and_result(self) -> None:
         class MockClient(HttpJsonClient):
             def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any:
@@ -599,19 +633,20 @@ class ChatSessionHelperTests(unittest.TestCase):
             },
         )
 
-    def test_handle_non_positive_history_budget_returns_latest_message(self) -> None:
+    def test_handle_non_positive_history_budget_raises_error(self) -> None:
         self.session._messages = [
             {"role": "user", "content": "first"},
             {"role": "assistant", "content": "second"},
         ]
         self.session._context_max_tokens = 10
 
-        result = self.session._handle_non_positive_history_budget(
-            budget_for_history=0,
-            system_tokens=12,
-        )
+        with self.assertRaises(ChatCliError) as ctx:
+            self.session._handle_non_positive_history_budget(
+                budget_for_history=0,
+                system_tokens=12,
+            )
 
-        self.assertEqual(result, [{"role": "assistant", "content": "second"}])
+        self.assertIn("Context window is too small", ctx.exception.message)
 
     def test_handle_non_positive_history_budget_returns_none_when_budget_positive(self) -> None:
         self.assertIsNone(
@@ -649,9 +684,34 @@ class ChatSessionHelperTests(unittest.TestCase):
         ) = self.session._context_budget_details(system_message)
 
         self.assertEqual(total_history_messages, 2)
-        self.assertEqual(total_history_tokens, self.session._messages_token_cost(self.session._messages))
-        self.assertEqual(system_tokens, estimate_tokens(system_message))
-        self.assertEqual(budget_for_history, 120 - estimate_tokens(system_message))
+        self.assertEqual(
+            total_history_tokens,
+            self.session._request_messages_token_cost(system_message, self.session._messages),
+        )
+        expected_system_tokens = self.session._request_messages_token_cost(system_message, [])
+        self.assertEqual(system_tokens, expected_system_tokens)
+        self.assertEqual(budget_for_history, 120 - expected_system_tokens)
+
+    def test_validate_startup_context_budget_raises_when_required_state_does_not_fit(self) -> None:
+        self.session._context_max_tokens = 15
+        self.session._context_keep_recent_messages = 1
+        self.session._conversation_summary = "# Conversation Summary\n- Detailed summary content"
+        self.session._messages = [
+            {"role": "user", "content": "This is a long user turn that increases the required startup budget."}
+        ]
+
+        with self.assertRaises(ChatCliError) as ctx:
+            self.session.validate_startup_context_budget()
+
+        self.assertIn("required chat state at startup", ctx.exception.message)
+
+    def test_validate_startup_context_budget_passes_when_required_state_fits(self) -> None:
+        self.session._context_max_tokens = 5000
+        self.session._context_keep_recent_messages = 1
+        self.session._conversation_summary = "# Conversation Summary\n- Brief"
+        self.session._messages = [{"role": "user", "content": "Short turn"}]
+
+        self.session.validate_startup_context_budget()
 
     def test_build_request_messages_with_reducer_injects_summary_message(self) -> None:
         class MockClient(HttpJsonClient):
@@ -688,6 +748,41 @@ class ChatSessionHelperTests(unittest.TestCase):
         self.assertGreaterEqual(len(messages), 2)
         self.assertEqual(messages[0]["role"], "system")
         self.assertIn("Conversation summary (earlier turns):", messages[0]["content"])
+
+    def test_build_request_messages_with_reducer_raises_when_required_state_does_not_fit(self) -> None:
+        class MockClient(HttpJsonClient):
+            def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any:
+                return iter(())
+
+            def post_json(self, path: str, payload: dict[str, Any]) -> Any:
+                return {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": " ".join(["very-long-summary"] * 120)
+                            }
+                        }
+                    ]
+                }
+
+        session = ChatSession(
+            self.assets,
+            self.settings,
+            MockClient("http://localhost:8080"),
+            context_max_tokens=45,
+            summary_max_tokens=80,
+            context_keep_recent_messages=1,
+        )
+        session._messages = [
+            {"role": "user", "content": "Turn one " + ("detail " * 30)},
+            {"role": "assistant", "content": "Reply one " + ("detail " * 30)},
+            {"role": "user", "content": "Final question"},
+        ]
+
+        with self.assertRaises(ChatCliError) as ctx:
+            session._build_request_messages(session._assets.combined_system_message)
+
+        self.assertIn("required chat state", ctx.exception.message)
 
 
 if __name__ == "__main__":

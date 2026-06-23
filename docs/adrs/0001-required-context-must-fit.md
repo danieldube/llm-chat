@@ -1,0 +1,37 @@
+# 0001: Required Context Must Fit
+
+- Status: Accepted
+- Date: 2026-06-23
+
+## Context
+
+`llm-chat` now performs exact token counting with the active `llama.cpp` server and model. During context reduction, the application must preserve conversation continuity and character consistency.
+
+A degraded behavior where required context was dropped or truncated made responses inconsistent and hard to debug.
+
+## Decision
+
+When context reduction is active, the required request state is:
+
+1. Combined system message (system prompt + character profile)
+2. Rolling conversation summary
+3. Configured recent turns (`--context-keep-recent-messages`)
+
+This required state must fit inside `--context-max-tokens`.
+
+If the required state does not fit, the program terminates with `ChatCliError` and actionable hints.
+
+The program must not silently:
+
+- omit the summary,
+- drop configured recent turns,
+- or truncate required state to force a request through.
+
+## Consequences
+
+- Fail-fast behavior replaces silent degradation.
+- Startup performs a preflight budget check before the first turn.
+- Users get explicit remediation steps (`--context-max-tokens`, `--context-keep-recent-messages`, roleplay asset size).
+- Verbose logs and debug artifacts (`generated/context-reduction-*.md`, `generated/context-window-*.md`, `generated/count-tokens-*.md`) remain the primary diagnostics path.
+
+

@@ -19,6 +19,7 @@
 - Generation config is strict: `GenerationSettings.from_json_file()` requires all seven keys and `max_tokens > 0`.
 - Character naming depends on parsing `^Name:` from profile text (`RoleplayAssets.character_name`); keep this format if editing roleplay files.
 - Terminal clearing only happens when both stdin/stdout are TTY (`clear_terminal()`), so non-interactive runs should avoid escape-noise.
+- Context reduction contract is strict: required state must fit in-context together (`system + character profile + rolling summary + recent turns`). Do not silently truncate/omit required state; raise `ChatCliError` with actionable hints.
 
 ## Developer workflows
 - Setup (from `README.md`):
@@ -73,6 +74,8 @@
   ```
 
 - **Verbose Mode**: `--verbose` flag threads through `run()` to enable startup progress logging ("Loading assets...", "Starting server..."). Useful for diagnosing which step fails or hangs.
+- **Context Budget Failures**: If required context state cannot fit into `--context-max-tokens`, fail fast with a clear configuration error. Error text should report what must be increased/reduced (for example: raise `--context-max-tokens`, lower `--context-keep-recent-messages`, shorten roleplay assets).
+- **Startup Preflight**: Validate required context fit before the first interactive turn so misconfigured budgets fail immediately rather than after user input.
 
 - **entrypoint() Behavior**:
   - Formats `ChatCliError` messages, hints, and log references for user readability

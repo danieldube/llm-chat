@@ -35,10 +35,11 @@ class ContextReducerTests(unittest.TestCase):
         )
 
         self.assertIsNotNone(captured_prompt)
-        self.assertIn("Existing summary:", captured_prompt)
-        self.assertIn(old_summary, captured_prompt)
-        self.assertIn("New conversation turns:", captured_prompt)
-        self.assertIn("- User: I prefer tea over coffee.", captured_prompt)
+        prompt = captured_prompt or ""
+        self.assertIn("Existing summary:", prompt)
+        self.assertIn(old_summary, prompt)
+        self.assertIn("New conversation turns:", prompt)
+        self.assertIn("- User: I prefer tea over coffee.", prompt)
         self.assertEqual(new_summary.splitlines()[0], "# Conversation Summary")
         self.assertEqual(len(new_history), 2)
 
@@ -80,6 +81,38 @@ class ContextReducerTests(unittest.TestCase):
         self.assertIn("# Open Threads", new_summary)
         self.assertIn("# Stable Facts", new_summary)
         self.assertEqual(new_history, [{"role": "assistant", "content": "I will be there."}])
+
+    def test_reduce_limits_summary_source_turns_when_window_is_configured(self) -> None:
+        captured_prompt: str | None = None
+
+        def summarize(prompt: str) -> str:
+            nonlocal captured_prompt
+            captured_prompt = prompt
+            return "# Conversation Summary\n- Updated\n\n# Open Threads\n- Thread\n\n# Stable Facts\n- Fact"
+
+        reducer = ContextReducer(turns_to_keep=1, summary_source_window_messages=2)
+        history = [
+            {"role": "user", "content": "turn-1"},
+            {"role": "assistant", "content": "turn-2"},
+            {"role": "user", "content": "turn-3"},
+            {"role": "assistant", "content": "turn-4"},
+            {"role": "user", "content": "turn-5"},
+        ]
+
+        _summary, _history = reducer.reduce(
+            system_prompt="System",
+            character_profile="Name: Alice",
+            conversation_summary="",
+            chat_history=history,
+            llm_context=summarize,
+        )
+
+        self.assertIsNotNone(captured_prompt)
+        prompt = captured_prompt or ""
+        self.assertIn("- User: turn-3", prompt)
+        self.assertIn("- Assistant: turn-4", prompt)
+        self.assertNotIn("turn-1", prompt)
+        self.assertNotIn("turn-2", prompt)
 
 
 if __name__ == "__main__":
