@@ -799,6 +799,66 @@ class ChatSessionHelperTests(unittest.TestCase):
 
         self.assertIn("required chat state", ctx.exception.message)
 
+    def test_build_request_messages_with_reducer_shows_context_compression_spinner(self) -> None:
+        class MockClient(HttpJsonClient):
+            def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any:
+                return iter(())
+
+            def post_json(self, path: str, payload: dict[str, Any]) -> Any:
+                return {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": (
+                                    "# Conversation Summary\n- Updated\n\n"
+                                    "# Open Threads\n- Thread\n\n"
+                                    "# Stable Facts\n- Fact"
+                                )
+                            }
+                        }
+                    ]
+                }
+
+        class FakeSpinner:
+            last_instance: FakeSpinner | None = None
+
+            def __init__(self, prefix: str, interval_seconds: float = 0.1) -> None:
+                self.prefix = prefix
+                self.interval_seconds = interval_seconds
+                self.enabled = True
+                self.start_calls = 0
+                self.stop_calls: list[bool] = []
+                FakeSpinner.last_instance = self
+
+            def start(self) -> None:
+                self.start_calls += 1
+
+            def stop(self, clear_line: bool = False) -> None:
+                self.stop_calls.append(clear_line)
+
+        session = ChatSession(
+            self.assets,
+            self.settings,
+            MockClient("http://localhost:8080"),
+            context_max_tokens=500,
+            summary_max_tokens=60,
+            context_keep_recent_messages=1,
+        )
+        session._messages = [
+            {"role": "user", "content": "Turn one " + ("detail " * 30)},
+            {"role": "assistant", "content": "Reply one " + ("detail " * 30)},
+            {"role": "user", "content": "Final question"},
+        ]
+
+        with patch.object(chat_module, "_ThinkingSpinner", FakeSpinner):
+            messages = session._build_request_messages(session._assets.combined_system_message)
+
+        self.assertGreaterEqual(len(messages), 2)
+        self.assertIsNotNone(FakeSpinner.last_instance)
+        self.assertEqual(FakeSpinner.last_instance.prefix, "Context> compressing")
+        self.assertEqual(FakeSpinner.last_instance.start_calls, 1)
+        self.assertEqual(FakeSpinner.last_instance.stop_calls, [True])
+
 
 if __name__ == "__main__":
     unittest.main()

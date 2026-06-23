@@ -526,13 +526,20 @@ class ChatSession:
         """Use ContextReducer to build rolling summary and reduced request history."""
         older_messages_count = cut_index
         old_summary = self._conversation_summary
-        new_summary, reduced_history = self._context_reducer.reduce(
-            system_prompt=system_message,
-            character_profile=self._assets.character_profile,
-            conversation_summary=old_summary,
-            chat_history=self._messages,
-            llm_context=self._summarize_context_with_llm,
-        )
+        reduction_spinner = _ThinkingSpinner("Context> compressing")
+        if reduction_spinner.enabled:
+            reduction_spinner.start()
+        try:
+            new_summary, reduced_history = self._context_reducer.reduce(
+                system_prompt=system_message,
+                character_profile=self._assets.character_profile,
+                conversation_summary=old_summary,
+                chat_history=self._messages,
+                llm_context=self._summarize_context_with_llm,
+            )
+        finally:
+            if reduction_spinner.enabled:
+                reduction_spinner.stop(clear_line=True)
         self._conversation_summary = new_summary
 
         summary_text = new_summary.strip()
