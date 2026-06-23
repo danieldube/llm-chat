@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
+import string
 import sys
 import threading
 import time
-import string
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Protocol
@@ -15,8 +15,8 @@ from llm_chat.context import ContextReducer
 from llm_chat.errors import ChatCliError
 from llm_chat.history import ChatHistoryRepository, ChatLockHandle
 from llm_chat.memory import MemoryRepository, estimate_tokens
-from llm_chat.token_counter import EstimatedTokenCounter, TokenCounter
 from llm_chat.timing import StepTimingLogger
+from llm_chat.token_counter import EstimatedTokenCounter, TokenCounter
 
 
 class ChatClient(Protocol):
@@ -25,6 +25,7 @@ class ChatClient(Protocol):
     def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any: ...
 
     def post_json(self, path: str, payload: dict[str, Any]) -> Any: ...
+
 
 EXIT_COMMANDS = {"/exit", "/quit"}
 LIST_CHATS_COMMAND = "/chats"
@@ -232,16 +233,20 @@ class ChatSession:
         self._log_token_count(request_context_tokens, payload_messages)
         raw_history_tokens = self._messages_token_cost(self._messages)
         sent_history_tokens = self._messages_token_cost(request_messages)
-        compression_ratio = (raw_history_tokens / sent_history_tokens) if sent_history_tokens > 0 else 1.0
+        compression_ratio = (
+            (raw_history_tokens / sent_history_tokens) if sent_history_tokens > 0 else 1.0
+        )
         history_token_savings = max(0, raw_history_tokens - sent_history_tokens)
         self._debug(
             "Request envelope: "
             f"message_count={len(payload_messages)}, context_tokens_est={request_context_tokens}, "
-            f"raw_history_tokens_est={raw_history_tokens}, sent_history_tokens_est={sent_history_tokens}, "
+            f"raw_history_tokens_est={raw_history_tokens}, "
+            f"sent_history_tokens_est={sent_history_tokens}, "
             f"history_token_savings_est={history_token_savings}, "
             f"compression_ratio_est={compression_ratio:.2f}, "
             f"generation_max_tokens={self._generation_settings.max_tokens}, "
-            f"estimated_total_tokens={request_context_tokens + self._generation_settings.max_tokens}"
+            "estimated_total_tokens="
+            f"{request_context_tokens + self._generation_settings.max_tokens}"
         )
 
     def _log_token_count(
@@ -314,7 +319,9 @@ class ChatSession:
                 request_messages=request_messages,
                 reply_so_far=reply,
             )
-            with self._step_timing.step(f"request_reply.continuation_generation.{continuation_count}"):
+            with self._step_timing.step(
+                f"request_reply.continuation_generation.{continuation_count}"
+            ):
                 continuation_reply, finish_reason = self._stream_reply(continuation_payload)
             if not continuation_reply:
                 break
@@ -490,7 +497,8 @@ class ChatSession:
             "Context assembly: "
             f"max_tokens={self._context_max_tokens}, system_tokens={system_tokens}, "
             f"history_budget={budget_for_history}, history_messages={total_history_messages}, "
-            f"history_tokens_est={total_history_tokens}, keep_recent={self._context_keep_recent_messages}, "
+            f"history_tokens_est={total_history_tokens}, "
+            f"keep_recent={self._context_keep_recent_messages}, "
             f"summary_max_tokens={self._summary_max_tokens}, "
             f"summary_source_window_messages={self._summary_source_window_messages}"
         )
@@ -532,7 +540,10 @@ class ChatSession:
             raise ChatCliError(
                 "Context summary is required but was empty after reduction",
                 hints=[
-                    "Retry with the same input; the summary generation may have produced empty output",
+                    (
+                        "Retry with the same input; the summary generation may "
+                        "have produced empty output"
+                    ),
                     "If this repeats, increase --summary-max-tokens",
                     "If --verbose is enabled, inspect generated/context-reduction-*.md for details",
                 ],
@@ -551,7 +562,10 @@ class ChatSession:
                 f"required_recent_messages={len(reduced_history)})"
             )
             raise ChatCliError(
-                "Context window is too small for required chat state (system prompt, summary, and recent turns)",
+                (
+                    "Context window is too small for required chat state "
+                    "(system prompt, summary, and recent turns)"
+                ),
                 hints=[
                     (
                         "Increase --context-max-tokens to at least "
@@ -567,7 +581,8 @@ class ChatSession:
 
         self._debug(
             "Context compression applied: "
-            f"older_messages={older_messages_count}, reduced_history_messages={len(reduced_history)}, "
+            f"older_messages={older_messages_count}, "
+            f"reduced_history_messages={len(reduced_history)}, "
             f"summary_updated={new_summary != old_summary}, summary_included=True, "
             f"budget={budget_for_history}, final_tokens={required_tokens}"
         )
@@ -587,9 +602,15 @@ class ChatSession:
         raise ChatCliError(
             "Context window is too small for the configured system prompt",
             hints=[
-                f"Increase --context-max-tokens above {system_tokens} (current: {self._context_max_tokens})",
+                (
+                    "Increase --context-max-tokens above "
+                    f"{system_tokens} (current: {self._context_max_tokens})"
+                ),
                 "Or shorten roleplay/system_prompt.txt and roleplay/character_profile.txt",
-                "If --verbose is enabled, inspect generated/count-tokens-*.md for exact token counts",
+                (
+                    "If --verbose is enabled, inspect "
+                    "generated/count-tokens-*.md for exact token counts"
+                ),
             ],
         )
 
@@ -686,9 +707,7 @@ class ChatSession:
 
         reduction_path.write_text("\n".join(lines), encoding="utf-8")
 
-    def _select_recent_messages(
-        self, system_message: str
-    ) -> tuple[list[dict[str, str]], int, int]:
+    def _select_recent_messages(self, system_message: str) -> tuple[list[dict[str, str]], int, int]:
         """Select the newest messages within budget, always keeping a minimum tail window."""
         if self._context_max_tokens is None:
             return list(self._messages), 0, 0
@@ -814,7 +833,7 @@ class ChatSession:
             ],
         )
 
-    def _start_output(self, spinner: "_ThinkingSpinner", speaker: str) -> bool:
+    def _start_output(self, spinner: _ThinkingSpinner, speaker: str) -> bool:
         """Start spinner or print speaker prefix when no spinner is available."""
         if not spinner.enabled:
             print(f"{speaker}> ", end="", flush=True)
@@ -827,7 +846,7 @@ class ChatSession:
         *,
         payload: dict[str, object],
         speaker: str,
-        spinner: "_ThinkingSpinner",
+        spinner: _ThinkingSpinner,
         started_output: bool,
     ) -> tuple[list[str], int, bool, float | None]:
         """Consume streaming deltas and track first-token timing metadata."""
@@ -896,7 +915,7 @@ class ChatSession:
         decode_seconds = (
             max(0.0, stream_finished_at - first_chunk_at) if first_chunk_at is not None else None
         )
-        # Estimate token throughput from the final assembled reply to smooth chunk granularity noise.
+        # Estimate throughput from final assembled reply to smooth chunk granularity noise.
         reply_tokens_est = estimate_tokens(reply) if reply else 0
         tokens_per_second_est = (
             (reply_tokens_est / decode_seconds)
@@ -906,10 +925,12 @@ class ChatSession:
 
         health_check_ms = (
             f"{health_check_seconds * 1000:.2f}"
-            if isinstance(health_check_seconds, (float, int))
+            if isinstance(health_check_seconds, float | int)
             else "n/a"
         )
-        first_token_value = f"{first_token_seconds:.2f}" if first_token_seconds is not None else "n/a"
+        first_token_value = (
+            f"{first_token_seconds:.2f}" if first_token_seconds is not None else "n/a"
+        )
         decode_value = f"{decode_seconds:.2f}" if decode_seconds is not None else "n/a"
         rate_value = f"{tokens_per_second_est:.2f}" if tokens_per_second_est is not None else "n/a"
         fallback_value = f"{fallback_seconds:.2f}" if fallback_seconds is not None else "n/a"
@@ -1039,7 +1060,8 @@ class ChatSession:
         for chat in chats:
             marker = "*" if chat.chat_id == self._chat_id else " "
             print(
-                f" {marker} {chat.chat_id} ({chat.message_count} messages, updated {chat.updated_at})"
+                f" {marker} {chat.chat_id} ({chat.message_count} messages, "
+                f"updated {chat.updated_at})"
             )
 
     def _start_new_chat(self) -> None:
@@ -1143,7 +1165,3 @@ class _ThinkingSpinner:
             print(f"\r{self._prefix} {frame}", end="", flush=True)
             index += 1
             time.sleep(self._interval_seconds)
-
-
-
-

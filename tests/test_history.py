@@ -11,7 +11,9 @@ from llm_chat.errors import ChatCliError
 from llm_chat.history import ChatHistoryRepository
 
 
-def _try_acquire_lock(base_dir: str, character_name: str, chat_id: str, queue: multiprocessing.Queue) -> None:
+def _try_acquire_lock(
+    base_dir: str, character_name: str, chat_id: str, queue: multiprocessing.Queue
+) -> None:
     repo = ChatHistoryRepository(Path(base_dir))
     try:
         lock = repo.acquire_chat_lock(character_name, chat_id)
@@ -114,6 +116,3 @@ class ChatHistoryRepositoryTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-
-
-

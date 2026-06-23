@@ -16,7 +16,11 @@ class ContextReducerTests(unittest.TestCase):
         def summarize(prompt: str) -> str:
             nonlocal captured_prompt
             captured_prompt = prompt
-            return "# Conversation Summary\n- Updated\n\n# Open Threads\n- Thread\n\n# Stable Facts\n- Fact"
+            return (
+                "# Conversation Summary\n- Updated\n\n"
+                "# Open Threads\n- Thread\n\n"
+                "# Stable Facts\n- Fact"
+            )
 
         reducer = ContextReducer(turns_to_keep=2)
         old_summary = "# Conversation Summary\n- Existing"
@@ -88,7 +92,11 @@ class ContextReducerTests(unittest.TestCase):
         def summarize(prompt: str) -> str:
             nonlocal captured_prompt
             captured_prompt = prompt
-            return "# Conversation Summary\n- Updated\n\n# Open Threads\n- Thread\n\n# Stable Facts\n- Fact"
+            return (
+                "# Conversation Summary\n- Updated\n\n"
+                "# Open Threads\n- Thread\n\n"
+                "# Stable Facts\n- Fact"
+            )
 
         reducer = ContextReducer(turns_to_keep=1, summary_source_window_messages=2)
         history = [
@@ -117,4 +125,3 @@ class ContextReducerTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-

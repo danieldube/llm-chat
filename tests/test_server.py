@@ -48,7 +48,9 @@ class SharedLlamaServerGuardTests(unittest.TestCase):
 
     def test_reuses_running_server_when_model_matches(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
-            guard = SharedLlamaServerGuard(self._server_options(tmp_dir), self._generation_settings())
+            guard = SharedLlamaServerGuard(
+                self._server_options(tmp_dir), self._generation_settings()
+            )
             fake_lock = MagicMock()
             fake_lock.__enter__ = MagicMock(return_value=fake_lock)
             fake_lock.__exit__ = MagicMock(return_value=None)
@@ -66,7 +68,9 @@ class SharedLlamaServerGuardTests(unittest.TestCase):
 
     def test_fails_when_running_server_model_differs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
-            guard = SharedLlamaServerGuard(self._server_options(tmp_dir), self._generation_settings())
+            guard = SharedLlamaServerGuard(
+                self._server_options(tmp_dir), self._generation_settings()
+            )
             fake_lock = MagicMock()
             fake_lock.__enter__ = MagicMock(return_value=fake_lock)
             fake_lock.__exit__ = MagicMock(return_value=None)
@@ -75,16 +79,18 @@ class SharedLlamaServerGuardTests(unittest.TestCase):
                 patch.object(guard, "_acquire_startup_lock", return_value=fake_lock),
                 patch.object(guard, "_is_server_ready", return_value=True),
                 patch.object(guard, "_detect_running_model", return_value="different/model:Q8"),
+                self.assertRaises(ChatCliError) as ctx,
             ):
-                with self.assertRaises(ChatCliError) as ctx:
-                    guard.ensure_server_running()
+                guard.ensure_server_running()
 
             self.assertIn("different model", ctx.exception.message)
 
     def test_accepts_matching_hf_ref_and_resolved_cache_path(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             guard = SharedLlamaServerGuard(
-                self._server_options(tmp_dir, model="bartowski/dolphin-2.9.4-llama3.1-8b-GGUF:Q4_K_M"),
+                self._server_options(
+                    tmp_dir, model="bartowski/dolphin-2.9.4-llama3.1-8b-GGUF:Q4_K_M"
+                ),
                 self._generation_settings(),
             )
             fake_lock = MagicMock()
@@ -110,7 +116,9 @@ class SharedLlamaServerGuardTests(unittest.TestCase):
     def test_rejects_same_repo_when_quant_differs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             guard = SharedLlamaServerGuard(
-                self._server_options(tmp_dir, model="bartowski/dolphin-2.9.4-llama3.1-8b-GGUF:Q8_0"),
+                self._server_options(
+                    tmp_dir, model="bartowski/dolphin-2.9.4-llama3.1-8b-GGUF:Q8_0"
+                ),
                 self._generation_settings(),
             )
             fake_lock = MagicMock()
@@ -135,7 +143,9 @@ class SharedLlamaServerGuardTests(unittest.TestCase):
 
     def test_starts_server_when_none_is_running(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
-            guard = SharedLlamaServerGuard(self._server_options(tmp_dir), self._generation_settings())
+            guard = SharedLlamaServerGuard(
+                self._server_options(tmp_dir), self._generation_settings()
+            )
             fake_lock = MagicMock()
             fake_lock.__enter__ = MagicMock(return_value=fake_lock)
             fake_lock.__exit__ = MagicMock(return_value=None)
@@ -153,7 +163,9 @@ class SharedLlamaServerGuardTests(unittest.TestCase):
 
     def test_reuses_server_when_health_endpoint_reports_loading_model(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
-            guard = SharedLlamaServerGuard(self._server_options(tmp_dir), self._generation_settings())
+            guard = SharedLlamaServerGuard(
+                self._server_options(tmp_dir), self._generation_settings()
+            )
             fake_lock = MagicMock()
             fake_lock.__enter__ = MagicMock(return_value=fake_lock)
             fake_lock.__exit__ = MagicMock(return_value=None)
@@ -308,14 +320,11 @@ class SlotInventoryTests(unittest.TestCase):
             )
         )
 
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            with self.assertRaises(ChatCliError) as ctx:
-                reserve_slot_for_session(inventory, Path(tmp_dir) / "slot-locks")
+        with tempfile.TemporaryDirectory() as tmp_dir, self.assertRaises(ChatCliError) as ctx:
+            reserve_slot_for_session(inventory, Path(tmp_dir) / "slot-locks")
 
         self.assertIn("All llama-server slots are currently in use", ctx.exception.message)
 
 
 if __name__ == "__main__":
     unittest.main()
-
-

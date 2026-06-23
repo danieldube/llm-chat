@@ -51,4 +51,3 @@ class ChatCliError(RuntimeError):
         error = cls(message, hints=hints, log_path=log_path)
         # Re-raise with the original exception as context
         raise error from exception
-

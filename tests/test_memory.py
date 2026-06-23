@@ -116,9 +116,7 @@ class MemoryDatabaseInitTests(unittest.TestCase):
             # Verify schema exists
             conn = sqlite3.connect(str(db_path))
             cursor = conn.cursor()
-            cursor.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name='memories'"
-            )
+            cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='memories'")
             self.assertIsNotNone(cursor.fetchone())
             conn.close()
 
@@ -438,10 +436,12 @@ class MemoryCliOptionsTests(unittest.TestCase):
     def test_memory_db_path_argument(self) -> None:
         from llm_chat.cli import parse_args
 
-        args = parse_args([
-            "--memory-db-path",
-            "/tmp/custom_memories.db",
-        ])
+        args = parse_args(
+            [
+                "--memory-db-path",
+                "/tmp/custom_memories.db",
+            ]
+        )
         self.assertEqual(args.memory_db_path, Path("/tmp/custom_memories.db"))
 
     def test_memory_top_k_argument(self) -> None:
@@ -558,7 +558,3 @@ class SemanticRetrievalFallbackTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-
-
-
-

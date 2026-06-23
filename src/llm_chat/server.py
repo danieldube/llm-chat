@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
-import json
 import fcntl
+import json
 import re
 import subprocess
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Literal
+from typing import Any, Literal
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -113,7 +114,9 @@ def discover_server_slots(client: HttpJsonClient) -> SlotInventory:
     return SlotInventory(supported=True, slots=slots)
 
 
-def reserve_slot_for_session(slot_inventory: SlotInventory, lock_dir: Path) -> SlotReservationHandle | None:
+def reserve_slot_for_session(
+    slot_inventory: SlotInventory, lock_dir: Path
+) -> SlotReservationHandle | None:
     """Reserve one free slot for this CLI process across its full session lifetime."""
     if not slot_inventory.supported:
         return None
@@ -189,7 +192,9 @@ def _parse_slot_inventory(payload: Any) -> list[SlotInfo]:
         if existing is None:
             deduped[slot.slot_id] = slot
             continue
-        deduped[slot.slot_id] = SlotInfo(slot_id=slot.slot_id, in_use=existing.in_use or slot.in_use)
+        deduped[slot.slot_id] = SlotInfo(
+            slot_id=slot.slot_id, in_use=existing.in_use or slot.in_use
+        )
     return sorted(deduped.values(), key=lambda item: item.slot_id)
 
 
@@ -213,9 +218,7 @@ def _slot_in_use(payload: dict[str, Any]) -> bool:
         state = payload.get(key)
         if isinstance(state, str):
             lowered = state.strip().lower()
-            if lowered in {"free", "idle", "available", "empty", "ready"}:
-                return False
-            return True
+            return lowered not in {"free", "idle", "available", "empty", "ready"}
 
     for key in ("n_past", "prompt_tokens", "tokens", "n_tokens"):
         value = payload.get(key)
@@ -291,12 +294,16 @@ class HttpJsonClient:
                             ],
                         ) from error
 
-                    finish_reason = choice.get("finish_reason") if isinstance(choice, dict) else None
+                    finish_reason = (
+                        choice.get("finish_reason") if isinstance(choice, dict) else None
+                    )
                     if isinstance(finish_reason, str) and finish_reason:
                         self._last_stream_finish_reason = finish_reason
 
                     delta_payload = choice.get("delta") if isinstance(choice, dict) else None
-                    delta = delta_payload.get("content") if isinstance(delta_payload, dict) else None
+                    delta = (
+                        delta_payload.get("content") if isinstance(delta_payload, dict) else None
+                    )
 
                     if isinstance(delta, str) and delta:
                         yield delta
@@ -426,7 +433,10 @@ class SharedLlamaServerGuard:
                         "A llama-server is already starting up but did not become ready in time",
                         hints=[
                             "Wait a bit longer and retry the command",
-                            f"Increase --startup-timeout (current: {self._server_options.startup_timeout_seconds}s)",
+                            (
+                                "Increase --startup-timeout (current: "
+                                f"{self._server_options.startup_timeout_seconds}s)"
+                            ),
                             f"Check startup details in: {self._server_options.log_path}",
                         ],
                         log_path=self._server_options.log_path,
@@ -482,7 +492,9 @@ class SharedLlamaServerGuard:
             return is_llama_server_loading(error)
         return False
 
-    def _wait_for_loading_server(self, client: HttpJsonClient) -> Literal["ready", "gone", "timeout"]:
+    def _wait_for_loading_server(
+        self, client: HttpJsonClient
+    ) -> Literal["ready", "gone", "timeout"]:
         """Wait for an already-starting server to become ready or disappear."""
         deadline = time.monotonic() + self._server_options.startup_timeout_seconds
         while time.monotonic() < deadline:
@@ -822,8 +834,3 @@ class LlamaServerProcess:
             ],
             log_path=self._server_options.log_path,
         )
-
-
-
-
-

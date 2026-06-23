@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from time import perf_counter
-from typing import Callable, Iterator
 
 
 class StepTimingLogger:
@@ -28,4 +28,3 @@ class StepTimingLogger:
         finally:
             elapsed = perf_counter() - started_at
             self._emit(f"  step {name} took {elapsed:.2f} seconds.")
-

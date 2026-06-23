@@ -99,9 +99,11 @@ class ContextReducer:
     ) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
         if self._turns_to_keep <= 0:
             return history, []
-        return history[:-self._turns_to_keep], history[-self._turns_to_keep :]
+        return history[: -self._turns_to_keep], history[-self._turns_to_keep :]
 
-    def _select_summary_source_turns(self, older_turns: list[dict[str, str]]) -> list[dict[str, str]]:
+    def _select_summary_source_turns(
+        self, older_turns: list[dict[str, str]]
+    ) -> list[dict[str, str]]:
         """Limit summarization source to a bounded tail window when configured."""
         if self._summary_source_window_messages is None:
             return older_turns
@@ -118,14 +120,14 @@ class ContextReducer:
         base = estimate_tokens(system_prompt) + estimate_tokens(character_profile)
         summary_tokens = estimate_tokens(conversation_summary)
         message_tokens = sum(
-            estimate_tokens(message.get("role", "")) + estimate_tokens(message.get("content", "")) + 4
+            estimate_tokens(message.get("role", ""))
+            + estimate_tokens(message.get("content", ""))
+            + 4
             for message in chat_history
         )
         return base + summary_tokens + message_tokens
 
-    def _assemble_reduction_prompt(
-        self, old_summary: str, old_turns: list[dict[str, str]]
-    ) -> str:
+    def _assemble_reduction_prompt(self, old_summary: str, old_turns: list[dict[str, str]]) -> str:
         rendered_turns = self._render_turns(old_turns)
         return self._reduction_prompt.format(
             old_summary=old_summary.strip() or "(none)",
@@ -136,7 +138,9 @@ class ContextReducer:
         lines: list[str] = []
         for message in turns:
             role = message.get("role", "unknown")
-            speaker = "User" if role == "user" else "Assistant" if role == "assistant" else role.title()
+            speaker = (
+                "User" if role == "user" else "Assistant" if role == "assistant" else role.title()
+            )
             content = " ".join(message.get("content", "").split())
             if not content:
                 continue
@@ -144,7 +148,9 @@ class ContextReducer:
         return "\n".join(lines)
 
     def _summarize_with_context(self, prompt: str, llm_context: Any) -> str:
-        summarizer = llm_context if callable(llm_context) else getattr(llm_context, "summarize", None)
+        summarizer = (
+            llm_context if callable(llm_context) else getattr(llm_context, "summarize", None)
+        )
         if not callable(summarizer):
             return ""
         result = summarizer(prompt)
@@ -156,7 +162,9 @@ class ContextReducer:
             lines.append(f"- Previous summary: {' '.join(old_summary.split())}")
         for turn in old_turns:
             role = turn.get("role", "unknown")
-            speaker = "User" if role == "user" else "Assistant" if role == "assistant" else role.title()
+            speaker = (
+                "User" if role == "user" else "Assistant" if role == "assistant" else role.title()
+            )
             content = self._truncate_text(turn.get("content", "").strip(), 40)
             if content:
                 lines.append(f"- {speaker}: {content}")
@@ -189,4 +197,3 @@ class ContextReducer:
         if kept_words:
             return f"{' '.join(kept_words)} ..."
         return text[: max(1, token_budget * 4)]
-

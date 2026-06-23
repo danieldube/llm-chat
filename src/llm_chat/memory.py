@@ -307,6 +307,3 @@ class MemoryRepository:
             return int(result[0]) if result else 0
         except Exception:
             return 0
-
-
-

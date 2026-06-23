@@ -10,8 +10,8 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
-from llm_chat.assets import GenerationSettings, RoleplayAssets
 import llm_chat.chat as chat_module
+from llm_chat.assets import GenerationSettings, RoleplayAssets
 from llm_chat.chat import ChatSession
 from llm_chat.errors import ChatCliError
 from llm_chat.history import ChatHistoryRepository
@@ -43,7 +43,9 @@ class ChatStreamingTests(unittest.TestCase):
                 yield " world"
 
             def post_json(self, path: str, payload: dict[str, Any]) -> Any:
-                raise AssertionError("post_json fallback should not be used when stream emits chunks")
+                raise AssertionError(
+                    "post_json fallback should not be used when stream emits chunks"
+                )
 
         session = ChatSession(self.assets, self.settings, MockClient("http://localhost:8080"))
         session._messages.append({"role": "user", "content": "Hi"})
@@ -111,7 +113,7 @@ class ChatStreamingTests(unittest.TestCase):
                 raise AssertionError("post_json fallback should not run for streamed output")
 
         class FakeSpinner:
-            last_instance: "FakeSpinner | None" = None
+            last_instance: FakeSpinner | None = None
 
             def __init__(self, prefix: str, interval_seconds: float = 0.1) -> None:
                 self.prefix = prefix
@@ -456,7 +458,11 @@ class ChatStreamingTests(unittest.TestCase):
                     "choices": [
                         {
                             "message": {
-                                "content": "# Conversation Summary\n- Updated summary\n\n# Open Threads\n- Pending plan\n\n# Stable Facts\n- Tea preference"
+                                "content": (
+                                    "# Conversation Summary\n- Updated summary\n\n"
+                                    "# Open Threads\n- Pending plan\n\n"
+                                    "# Stable Facts\n- Tea preference"
+                                )
                             }
                         }
                     ]
@@ -534,7 +540,10 @@ class ChatSwitchingTests(unittest.TestCase):
             )
 
             with (
-                patch("builtins.input", side_effect=["hello", "/newchat", "/switch " + first_chat_id, "/quit"]),
+                patch(
+                    "builtins.input",
+                    side_effect=["hello", "/newchat", "/switch " + first_chat_id, "/quit"],
+                ),
                 redirect_stdout(io.StringIO()),
             ):
                 session.run()
@@ -629,7 +638,10 @@ class ChatSessionHelperTests(unittest.TestCase):
             messages[3],
             {
                 "role": "user",
-                "content": "Continue from exactly where your previous response stopped. Do not repeat prior text.",
+                "content": (
+                    "Continue from exactly where your previous response stopped. "
+                    "Do not repeat prior text."
+                ),
             },
         )
 
@@ -697,7 +709,10 @@ class ChatSessionHelperTests(unittest.TestCase):
         self.session._context_keep_recent_messages = 1
         self.session._conversation_summary = "# Conversation Summary\n- Detailed summary content"
         self.session._messages = [
-            {"role": "user", "content": "This is a long user turn that increases the required startup budget."}
+            {
+                "role": "user",
+                "content": "This is a long user turn that increases the required startup budget.",
+            }
         ]
 
         with self.assertRaises(ChatCliError) as ctx:
@@ -723,7 +738,11 @@ class ChatSessionHelperTests(unittest.TestCase):
                     "choices": [
                         {
                             "message": {
-                                "content": "# Conversation Summary\n- Updated\n\n# Open Threads\n- Thread\n\n# Stable Facts\n- Fact"
+                                "content": (
+                                    "# Conversation Summary\n- Updated\n\n"
+                                    "# Open Threads\n- Thread\n\n"
+                                    "# Stable Facts\n- Fact"
+                                )
                             }
                         }
                     ]
@@ -749,20 +768,16 @@ class ChatSessionHelperTests(unittest.TestCase):
         self.assertEqual(messages[0]["role"], "system")
         self.assertIn("Conversation summary (earlier turns):", messages[0]["content"])
 
-    def test_build_request_messages_with_reducer_raises_when_required_state_does_not_fit(self) -> None:
+    def test_build_request_messages_with_reducer_raises_when_required_state_does_not_fit(
+        self,
+    ) -> None:
         class MockClient(HttpJsonClient):
             def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any:
                 return iter(())
 
             def post_json(self, path: str, payload: dict[str, Any]) -> Any:
                 return {
-                    "choices": [
-                        {
-                            "message": {
-                                "content": " ".join(["very-long-summary"] * 120)
-                            }
-                        }
-                    ]
+                    "choices": [{"message": {"content": " ".join(["very-long-summary"] * 120)}}]
                 }
 
         session = ChatSession(
@@ -787,6 +802,3 @@ class ChatSessionHelperTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-
-
-

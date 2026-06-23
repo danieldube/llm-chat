@@ -250,7 +250,10 @@ class CliValidationTests(unittest.TestCase):
             )
 
             with (
-                patch("llm_chat.cli.SharedLlamaServerGuard.ensure_server_running", return_value="reused"),
+                patch(
+                    "llm_chat.cli.SharedLlamaServerGuard.ensure_server_running",
+                    return_value="reused",
+                ),
                 patch("llm_chat.cli.discover_server_slots", return_value=used_slots),
                 self.assertRaises(ChatCliError) as ctx,
             ):
@@ -305,7 +308,10 @@ class CliValidationTests(unittest.TestCase):
             )
 
             with (
-                patch("llm_chat.cli.SharedLlamaServerGuard.ensure_server_running", return_value="reused"),
+                patch(
+                    "llm_chat.cli.SharedLlamaServerGuard.ensure_server_running",
+                    return_value="reused",
+                ),
                 patch("llm_chat.cli.discover_server_slots", return_value=slot_inventory),
                 patch(
                     "llm_chat.cli.ChatSession.run",
@@ -345,4 +351,3 @@ class CliValidationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-

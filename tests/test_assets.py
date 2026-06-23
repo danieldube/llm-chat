@@ -50,9 +50,7 @@ class RoleplayAssetsTests(unittest.TestCase):
     """Test roleplay assets."""
 
     def test_character_name_is_parsed(self) -> None:
-        assets = RoleplayAssets(
-            system_prompt="foo", character_profile="Name: Mira\nRole: PI"
-        )
+        assets = RoleplayAssets(system_prompt="foo", character_profile="Name: Mira\nRole: PI")
         self.assertEqual(assets.character_name, "Mira")
 
 
@@ -153,4 +151,3 @@ class GenerationSettingsErrorTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-

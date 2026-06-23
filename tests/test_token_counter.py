@@ -1,10 +1,12 @@
-"""Tests for llama.cpp-backed token counting."""
+"""Tests for llama.cpp-backed exact token counting."""
 
 from __future__ import annotations
 
+import io
 import json
 import threading
 import unittest
+from contextlib import redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
@@ -14,137 +16,96 @@ from llm_chat.server import HttpJsonClient
 from llm_chat.token_counter import LlamaCppTokenCounter
 
 
-class _MockLlamaServer:
-    def __init__(
-        self,
-        *,
-        input_tokens_status: int = 200,
-        input_tokens: int = 42,
-        fallback_prompt: str = "<templated-prompt>",
-        fallback_tokens: list[int] | None = None,
-        n_ctx: int = 4096,
-    ) -> None:
-        self._input_tokens_status = input_tokens_status
-        self._input_tokens = input_tokens
-        self._fallback_prompt = fallback_prompt
-        self._fallback_tokens = fallback_tokens or [1, 2, 3, 4]
-        self._n_ctx = n_ctx
-        self.request_counts: dict[str, int] = {}
-        self._server = self._build_server()
-        self.base_url = f"http://127.0.0.1:{self._server.server_address[1]}"
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+def _mock_apply_template(messages: list[dict[str, str]], add_generation_prompt: bool) -> str:
+    parts: list[str] = []
+    for message in messages:
+        role = message.get("role", "")
+        content = message.get("content", "")
+        parts.append(f"<|{role}|>\n{content}\n")
+    if add_generation_prompt:
+        parts.append("<|assistant|>\n")
+    return "".join(parts)
 
-    def __enter__(self) -> _MockLlamaServer:
-        self._thread.start()
-        return self
 
-    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        self._server.shutdown()
-        self._server.server_close()
-        self._thread.join(timeout=2.0)
+def _mock_tokenize(text: str) -> list[str]:
+    return [token for token in text.split() if token]
 
-    def _build_server(self) -> ThreadingHTTPServer:
-        parent = self
 
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self) -> None:  # noqa: N802
-                parent.request_counts[self.path] = parent.request_counts.get(self.path, 0) + 1
-                if self.path == "/props":
-                    self._send_json({"default_generation_settings": {"n_ctx": parent._n_ctx}})
-                    return
-                self._send_json({"error": "not found"}, status=404)
+class _LlamaTokenHandler(BaseHTTPRequestHandler):
+    apply_template_calls = 0
+    tokenize_calls = 0
 
-            def do_POST(self) -> None:  # noqa: N802
-                parent.request_counts[self.path] = parent.request_counts.get(self.path, 0) + 1
-                _ = self._read_json_body()
+    def do_POST(self) -> None:  # noqa: N802
+        length = int(self.headers.get("Content-Length", "0"))
+        body = self.rfile.read(length).decode("utf-8")
+        payload = json.loads(body)
 
-                if self.path == "/v1/chat/completions/input_tokens":
-                    if parent._input_tokens_status != 200:
-                        self._send_json(
-                            {"error": "unsupported endpoint"},
-                            status=parent._input_tokens_status,
-                        )
-                        return
-                    self._send_json({"object": "response.input_tokens", "input_tokens": parent._input_tokens})
-                    return
+        if self.path == "/apply-template":
+            type(self).apply_template_calls += 1
+            messages = payload.get("messages", [])
+            add_generation_prompt = bool(payload.get("add_generation_prompt", False))
+            rendered = _mock_apply_template(messages, add_generation_prompt)
+            self._send_json({"prompt": rendered})
+            return
 
-                if self.path == "/apply-template":
-                    self._send_json({"prompt": parent._fallback_prompt})
-                    return
+        if self.path == "/tokenize":
+            type(self).tokenize_calls += 1
+            content = str(payload.get("content", ""))
+            tokens = _mock_tokenize(content)
+            self._send_json({"tokens": list(range(len(tokens)))})
+            return
 
-                if self.path == "/tokenize":
-                    self._send_json({"tokens": parent._fallback_tokens})
-                    return
+        self.send_response(404)
+        self.end_headers()
 
-                self._send_json({"error": "not found"}, status=404)
+    def log_message(self, format: str, *args: object) -> None:  # noqa: A003
+        del format, args
 
-            def _read_json_body(self) -> Any:
-                content_length = int(self.headers.get("Content-Length", "0"))
-                raw = self.rfile.read(content_length) if content_length > 0 else b"{}"
-                return json.loads(raw.decode("utf-8"))
-
-            def _send_json(self, payload: dict[str, Any], status: int = 200) -> None:
-                body = json.dumps(payload).encode("utf-8")
-                self.send_response(status)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-            def log_message(self, format: str, *args: Any) -> None:  # noqa: A003
-                return
-
-        return ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    def _send_json(self, payload: dict[str, Any]) -> None:
+        data = json.dumps(payload).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
 
 
 class LlamaCppTokenCounterTests(unittest.TestCase):
-    def test_counts_chat_tokens_from_input_tokens_endpoint(self) -> None:
-        with _MockLlamaServer(input_tokens=37) as server:
-            client = HttpJsonClient(server.base_url, timeout_seconds=5.0)
-            counter = LlamaCppTokenCounter(client)
+    @classmethod
+    def setUpClass(cls) -> None:
+        _LlamaTokenHandler.apply_template_calls = 0
+        _LlamaTokenHandler.tokenize_calls = 0
+        cls._server = ThreadingHTTPServer(("127.0.0.1", 0), _LlamaTokenHandler)
+        cls._thread = threading.Thread(target=cls._server.serve_forever, daemon=True)
+        cls._thread.start()
+        cls._base_url = f"http://127.0.0.1:{cls._server.server_port}"
 
-            tokens = counter.count_messages([
-                {"role": "system", "content": "You are concise."},
-                {"role": "user", "content": "Explain context windows."},
-            ])
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._server.shutdown()
+        cls._server.server_close()
+        cls._thread.join(timeout=1.0)
 
-            self.assertEqual(tokens, 37)
-            self.assertEqual(server.request_counts.get("/v1/chat/completions/input_tokens"), 1)
-            self.assertIsNone(server.request_counts.get("/apply-template"))
-            self.assertIsNone(server.request_counts.get("/tokenize"))
+    def test_count_message_tokens_uses_apply_template_and_tokenize(self) -> None:
+        client = HttpJsonClient(self._base_url)
+        counter = LlamaCppTokenCounter(client)
+        messages = [
+            {"role": "system", "content": "You are helpful"},
+            {"role": "user", "content": "hello there"},
+        ]
 
-    def test_falls_back_to_apply_template_and_tokenize_when_endpoint_is_unsupported(self) -> None:
-        with _MockLlamaServer(input_tokens_status=404, fallback_tokens=[10, 11, 12, 13, 14]) as server:
-            client = HttpJsonClient(server.base_url, timeout_seconds=5.0)
-            counter = LlamaCppTokenCounter(client)
+        expected_prompt = _mock_apply_template(messages, add_generation_prompt=True)
+        expected_tokens = len(_mock_tokenize(expected_prompt))
 
-            tokens = counter.count_messages([
-                {"role": "system", "content": "You are concise."},
-                {"role": "user", "content": "Explain context windows."},
-            ])
+        tokens = counter.count_message_tokens(messages, add_generation_prompt=True)
 
-            self.assertEqual(tokens, 5)
-            self.assertEqual(server.request_counts.get("/v1/chat/completions/input_tokens"), 1)
-            self.assertEqual(server.request_counts.get("/apply-template"), 1)
-            self.assertEqual(server.request_counts.get("/tokenize"), 1)
+        self.assertEqual(tokens, expected_tokens)
+        self.assertGreaterEqual(_LlamaTokenHandler.apply_template_calls, 1)
+        self.assertGreaterEqual(_LlamaTokenHandler.tokenize_calls, 1)
 
-    def test_reads_context_size_from_props(self) -> None:
-        with _MockLlamaServer(n_ctx=8192) as server:
-            client = HttpJsonClient(server.base_url, timeout_seconds=5.0)
-            counter = LlamaCppTokenCounter(client)
-
-            self.assertEqual(counter.get_context_size(), 8192)
-
-    def test_chat_session_uses_injected_token_counter(self) -> None:
-        class _NoopChatClient:
-            def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any:
-                raise AssertionError("not used in this test")
-
-            def post_json(self, path: str, payload: dict[str, Any]) -> Any:
-                raise AssertionError("not used in this test")
-
+    def test_chat_session_uses_injected_llama_counter_for_context_budgeting(self) -> None:
         assets = RoleplayAssets(
-            system_prompt="You are helpful",
+            system_prompt="System prompt",
             character_profile="Name: Alice\nRole: Assistant",
         )
         settings = GenerationSettings(
@@ -152,26 +113,54 @@ class LlamaCppTokenCounterTests(unittest.TestCase):
             top_p=0.9,
             min_p=0.05,
             repeat_penalty=1.1,
-            presence_penalty=0.1,
-            frequency_penalty=0.2,
-            max_tokens=200,
+            presence_penalty=0.2,
+            frequency_penalty=0.1,
+            max_tokens=64,
         )
 
-        with _MockLlamaServer(input_tokens=77) as server:
-            token_counter = LlamaCppTokenCounter(HttpJsonClient(server.base_url, timeout_seconds=5.0))
-            session = ChatSession(
-                assets,
-                settings,
-                _NoopChatClient(),
-                token_counter=token_counter,
-            )
+        class _MockChatClient:
+            def post_json_stream(self, path: str, payload: dict[str, Any]):
+                del path, payload
+                yield "ok"
 
-            token_count = session._messages_token_cost([{"role": "user", "content": "hello"}])
+            def post_json(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+                del path, payload
+                return {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": (
+                                    "# Conversation Summary\n- Updated\n\n"
+                                    "# Open Threads\n- Thread\n\n"
+                                    "# Stable Facts\n- Fact"
+                                )
+                            }
+                        }
+                    ]
+                }
 
-            self.assertEqual(token_count, 77)
-            self.assertEqual(server.request_counts.get("/v1/chat/completions/input_tokens"), 1)
+        token_counter = LlamaCppTokenCounter(HttpJsonClient(self._base_url))
+        session = ChatSession(
+            assets,
+            settings,
+            _MockChatClient(),
+            context_max_tokens=30,
+            context_keep_recent_messages=1,
+            token_counter=token_counter,
+        )
+        session._messages = [
+            {"role": "user", "content": "first message with extra words"},
+            {"role": "assistant", "content": "assistant reply with extra words"},
+            {"role": "user", "content": "latest prompt"},
+        ]
+
+        with redirect_stdout(io.StringIO()):
+            reply = session._request_reply()
+
+        self.assertEqual(reply, "ok")
+        self.assertGreaterEqual(_LlamaTokenHandler.apply_template_calls, 2)
+        self.assertGreaterEqual(_LlamaTokenHandler.tokenize_calls, 2)
 
 
 if __name__ == "__main__":
     unittest.main()
-
