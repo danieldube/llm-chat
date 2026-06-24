@@ -667,10 +667,8 @@ class ChatSession:
     def _request_messages_with_summary(
         self, request_history: list[dict[str, str]]
     ) -> list[dict[str, str]]:
-        """Inject rolling summary as the first request message when summary text exists."""
+        """Inject rolling summary block as the first request message."""
         summary_text = self._conversation_summary.strip()
-        if not summary_text:
-            return list(request_history)
         return [self._build_summary_message(summary_text), *list(request_history)]
 
     def _validate_required_context_state(
@@ -797,9 +795,12 @@ class ChatSession:
 
     def _build_summary_message(self, summary_text: str) -> dict[str, str]:
         """Create the synthetic system summary message injected into request context."""
+        summary_body = summary_text.strip() or (
+            "No older summary is available in this context window."
+        )
         return {
             "role": "system",
-            "content": f"CONVERSATION MEMORY:\n{summary_text}",
+            "content": f"CONVERSATION MEMORY:\n{summary_body}",
         }
 
     def _summarize_context_with_llm(self, prompt: str) -> str:

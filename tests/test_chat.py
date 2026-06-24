@@ -444,7 +444,10 @@ class ChatStreamingTests(unittest.TestCase):
             self.assertIn("# Context Window 0001", trace)
             self.assertIn("## [1] role=system", trace)
             self.assertIn("You are helpful", trace)
-            self.assertIn("## [2] role=user", trace)
+            self.assertIn("## [2] role=system", trace)
+            self.assertIn("CONVERSATION MEMORY:", trace)
+            self.assertIn("No older summary is available in this context window.", trace)
+            self.assertIn("## [3] role=user", trace)
             self.assertIn("Please log this context", trace)
 
     def test_verbose_mode_writes_step_timing_logs_to_debug_log_only(self) -> None:
@@ -881,6 +884,26 @@ class ChatSessionHelperTests(unittest.TestCase):
 
         self.assertEqual(request_messages[0]["role"], "system")
         self.assertIn("CONVERSATION MEMORY:", request_messages[0]["content"])
+        self.assertEqual(request_messages[1]["role"], "user")
+        self.assertEqual(request_messages[1]["content"], "latest question")
+
+    def test_build_request_messages_includes_empty_summary_note_when_summary_missing(self) -> None:
+        self.session._context_max_tokens = None
+        self.session._conversation_summary = ""
+        self.session._messages = [
+            {"role": "user", "content": "latest question"},
+        ]
+
+        request_messages = self.session._build_request_messages(
+            self.session._assets.combined_system_message
+        )
+
+        self.assertEqual(request_messages[0]["role"], "system")
+        self.assertIn("CONVERSATION MEMORY:", request_messages[0]["content"])
+        self.assertIn(
+            "No older summary is available in this context window.",
+            request_messages[0]["content"],
+        )
         self.assertEqual(request_messages[1]["role"], "user")
         self.assertEqual(request_messages[1]["content"], "latest question")
 

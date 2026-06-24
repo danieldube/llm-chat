@@ -203,6 +203,10 @@ class ContextReducer:
         if self._token_counter is None:
             return None
 
+        summary_body = conversation_summary.strip() or (
+            "No older summary is available in this context window."
+        )
+
         messages = [
             {
                 "role": "system",
@@ -210,7 +214,7 @@ class ContextReducer:
             },
             {
                 "role": "system",
-                "content": ("CONVERSATION MEMORY:\n" f"{conversation_summary.strip() or '(none)'}"),
+                "content": f"CONVERSATION MEMORY:\n{summary_body}",
             },
             *chat_history,
         ]
