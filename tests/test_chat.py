@@ -226,6 +226,11 @@ class ChatStreamingTests(unittest.TestCase):
         self.assertEqual(
             sent_messages[-1]["content"], "Final question with details " + ("detail " * 20)
         )
+        # Summarized turns are removed from active history once summary is created.
+        self.assertEqual(len(session._messages), 1)
+        self.assertEqual(
+            session._messages[0]["content"], "Final question with details " + ("detail " * 20)
+        )
 
     def test_request_reply_includes_slot_id_in_payload_when_configured(self) -> None:
         class MockClient(HttpJsonClient):
@@ -697,6 +702,52 @@ class ChatSwitchingTests(unittest.TestCase):
 
             self.assertEqual(restarted_session._conversation_summary, persisted_summary)
 
+    def test_summarize_command_compresses_history_without_context_budget(self) -> None:
+        class MockClient(HttpJsonClient):
+            def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any:
+                raise AssertionError("post_json_stream should not run for /summarize")
+
+            def post_json(self, path: str, payload: dict[str, Any]) -> Any:
+                return {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": (
+                                    "# Conversation Summary\n- Updated by command\n\n"
+                                    "# Open Threads\n- Pending\n\n"
+                                    "# Characters Emotional State\n- Steady\n\n"
+                                    "# Stable Facts\n- Favorite drink is tea"
+                                )
+                            }
+                        }
+                    ]
+                }
+
+        session = ChatSession(
+            self.assets,
+            self.settings,
+            MockClient("http://localhost:8080"),
+            context_keep_recent_messages=1,
+            token_counter=self.token_counter,
+        )
+        session._messages = [
+            {"role": "user", "content": "Turn one"},
+            {"role": "assistant", "content": "Turn one reply"},
+            {"role": "user", "content": "Turn two"},
+            {"role": "assistant", "content": "Most recent"},
+        ]
+
+        with (
+            patch("builtins.input", side_effect=["/summarize", "/quit"]),
+            redirect_stdout(io.StringIO()) as output,
+        ):
+            session.run()
+
+        self.assertEqual(len(session._messages), 1)
+        self.assertEqual(session._messages[0]["content"], "Most recent")
+        self.assertIn("# Conversation Summary", session._conversation_summary)
+        self.assertIn("History summarized:", output.getvalue())
+
 
 class ChatSessionHelperTests(unittest.TestCase):
     """Verify extracted helper methods used by request assembly and continuation."""
@@ -801,6 +852,22 @@ class ChatSessionHelperTests(unittest.TestCase):
         self.assertEqual(len(self.session._messages), 2)
         self.assertEqual(len(result), 3)
 
+    def test_build_request_messages_includes_summary_when_context_budget_disabled(self) -> None:
+        self.session._context_max_tokens = None
+        self.session._conversation_summary = "# Conversation Summary\n- Prior turns"
+        self.session._messages = [
+            {"role": "user", "content": "latest question"},
+        ]
+
+        request_messages = self.session._build_request_messages(
+            self.session._assets.combined_system_message
+        )
+
+        self.assertEqual(request_messages[0]["role"], "system")
+        self.assertIn("Conversation summary (earlier turns):", request_messages[0]["content"])
+        self.assertEqual(request_messages[1]["role"], "user")
+        self.assertEqual(request_messages[1]["content"], "latest question")
+
     def test_context_budget_details_returns_expected_values(self) -> None:
         self.session._context_max_tokens = 120
         self.session._messages = [
@@ -848,6 +915,38 @@ class ChatSessionHelperTests(unittest.TestCase):
         self.session._messages = [{"role": "user", "content": "Short turn"}]
 
         self.session.validate_startup_context_budget()
+
+    def test_force_summarize_history_noops_when_keep_window_already_covers_history(self) -> None:
+        class NoSummarizeClient(HttpJsonClient):
+            def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any:
+                return iter(())
+
+            def post_json(self, path: str, payload: dict[str, Any]) -> Any:
+                raise AssertionError("post_json should not run when there is nothing to summarize")
+
+        session = ChatSession(
+            self.assets,
+            self.settings,
+            NoSummarizeClient("http://localhost:8080"),
+            context_keep_recent_messages=10,
+            token_counter=self.token_counter,
+        )
+        session._messages = [
+            {"role": "user", "content": "hello"},
+            {"role": "assistant", "content": "world"},
+        ]
+        session._conversation_summary = ""
+
+        stream = io.StringIO()
+        with redirect_stdout(stream):
+            session._force_summarize_history()
+
+        self.assertEqual(len(session._messages), 2)
+        self.assertEqual(session._conversation_summary, "")
+        self.assertIn(
+            "No summarization performed: history already within keep-recent window.",
+            stream.getvalue(),
+        )
 
     def test_build_request_messages_with_reducer_injects_summary_message(self) -> None:
         class MockClient(HttpJsonClient):

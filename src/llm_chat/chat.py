@@ -31,6 +31,7 @@ EXIT_COMMANDS = {"/exit", "/quit"}
 LIST_CHATS_COMMAND = "/chats"
 NEW_CHAT_COMMAND = "/newchat"
 SWITCH_CHAT_COMMAND = "/switch"
+SUMMARIZE_COMMAND = "/summarize"
 
 
 class ChatSession:
@@ -124,6 +125,10 @@ class ChatSession:
                 if user_input.startswith(f"{SWITCH_CHAT_COMMAND} "):
                     chat_id = user_input[len(SWITCH_CHAT_COMMAND) + 1 :].strip()
                     self._switch_chat(chat_id)
+                    needs_full_render = True
+                    continue
+                if user_input == SUMMARIZE_COMMAND:
+                    self._force_summarize_history()
                     needs_full_render = True
                     continue
 
@@ -403,7 +408,7 @@ class ChatSession:
     def _build_request_messages(self, system_message: str) -> list[dict[str, str]]:
         """Assemble bounded request history so latency does not grow unbounded over long chats."""
         if self._context_max_tokens is None:
-            return self._full_history_request_messages()
+            return self._request_messages_with_summary(self._full_history_request_messages())
 
         total_history_messages, total_history_tokens, system_tokens, budget_for_history = (
             self._context_budget_details(system_message)
@@ -426,7 +431,10 @@ class ChatSession:
         )
         if cut_index == 0:
             self._debug("Context assembly: no summarization needed; full history fits in budget")
-            return selected_recent
+            return self._validate_required_context_state(
+                system_message=system_message,
+                request_history=selected_recent,
+            )
 
         return self._build_request_messages_with_reducer(
             system_message=system_message,
@@ -557,35 +565,13 @@ class ChatSession:
                 ],
             )
 
-        request_messages = [self._build_summary_message(summary_text), *list(reduced_history)]
-        context_max_tokens = self._context_max_tokens
-        if context_max_tokens is None:
-            return request_messages
-
+        # Drop summarized turns from active history so they are not re-sent in future requests.
+        self._messages = list(reduced_history)
+        request_messages = self._validate_required_context_state(
+            system_message=system_message,
+            request_history=self._messages,
+        )
         required_tokens = self._request_messages_token_cost(system_message, request_messages)
-        if required_tokens > context_max_tokens:
-            self._debug(
-                "Context compression failed: required context does not fit budget "
-                f"(required_tokens={required_tokens}, max_tokens={context_max_tokens}, "
-                f"required_recent_messages={len(reduced_history)})"
-            )
-            raise ChatCliError(
-                (
-                    "Context window is too small for required chat state "
-                    "(system prompt, summary, and recent turns)"
-                ),
-                hints=[
-                    (
-                        "Increase --context-max-tokens to at least "
-                        f"{required_tokens} (current: {context_max_tokens})"
-                    ),
-                    (
-                        "Or lower --context-keep-recent-messages to reduce required recent turns "
-                        f"(current: {self._context_keep_recent_messages})"
-                    ),
-                    "Or shorten roleplay/system_prompt.txt and roleplay/character_profile.txt",
-                ],
-            )
 
         self._debug(
             "Context compression applied: "
@@ -595,6 +581,111 @@ class ChatSession:
             f"budget={budget_for_history}, final_tokens={required_tokens}"
         )
         return request_messages
+
+    def _request_messages_with_summary(
+        self, request_history: list[dict[str, str]]
+    ) -> list[dict[str, str]]:
+        """Inject rolling summary as the first request message when summary text exists."""
+        summary_text = self._conversation_summary.strip()
+        if not summary_text:
+            return list(request_history)
+        return [self._build_summary_message(summary_text), *list(request_history)]
+
+    def _validate_required_context_state(
+        self,
+        *,
+        system_message: str,
+        request_history: list[dict[str, str]],
+    ) -> list[dict[str, str]]:
+        """Build request messages with summary and enforce required-state fit in bounded mode."""
+        request_messages = self._request_messages_with_summary(request_history)
+        context_max_tokens = self._context_max_tokens
+        if context_max_tokens is None:
+            return request_messages
+
+        required_tokens = self._request_messages_token_cost(system_message, request_messages)
+        if required_tokens <= context_max_tokens:
+            return request_messages
+
+        self._debug(
+            "Context compression failed: required context does not fit budget "
+            f"(required_tokens={required_tokens}, max_tokens={context_max_tokens}, "
+            f"required_recent_messages={len(request_history)})"
+        )
+        raise ChatCliError(
+            (
+                "Context window is too small for required chat state "
+                "(system prompt, summary, and recent turns)"
+            ),
+            hints=[
+                (
+                    "Increase --context-max-tokens to at least "
+                    f"{required_tokens} (current: {context_max_tokens})"
+                ),
+                (
+                    "Or lower --context-keep-recent-messages to reduce required recent turns "
+                    f"(current: {self._context_keep_recent_messages})"
+                ),
+                "Or shorten roleplay/system_prompt.txt and roleplay/character_profile.txt",
+            ],
+        )
+
+    def _force_summarize_history(self) -> None:
+        """Immediately compress in-memory history, independent of context budget checks."""
+        if not self._messages:
+            print("Conversation is empty; nothing to summarize.")
+            return
+
+        old_message_count = len(self._messages)
+        old_summary = self._conversation_summary
+        reduction_spinner = _ThinkingSpinner("Context> compressing")
+        if reduction_spinner.enabled:
+            reduction_spinner.start()
+        try:
+            new_summary, reduced_history = self._context_reducer.reduce(
+                system_prompt=self._assets.combined_system_message,
+                character_profile=self._assets.character_profile,
+                conversation_summary=old_summary,
+                chat_history=self._messages,
+                llm_context=self._summarize_context_with_llm,
+            )
+        finally:
+            if reduction_spinner.enabled:
+                reduction_spinner.stop(clear_line=True)
+
+        if len(reduced_history) == old_message_count and new_summary.strip() == old_summary.strip():
+            print("No summarization performed: history already within keep-recent window.")
+            return
+
+        summary_text = new_summary.strip()
+        if not summary_text:
+            raise ChatCliError(
+                "Context summary is required but was empty after manual summarization",
+                hints=[
+                    "Retry /summarize; summary generation may have produced empty output",
+                    (
+                        "Lower --context-keep-recent-messages so more history can be summarized "
+                        f"(current: {self._context_keep_recent_messages})"
+                    ),
+                    "If --verbose is enabled, inspect generated/context-reduction-*.md for details",
+                ],
+            )
+
+        self._conversation_summary = summary_text
+        self._messages = list(reduced_history)
+        self._persist_history()
+        dropped_messages = max(0, old_message_count - len(reduced_history))
+        self._debug(
+            "Manual context compression applied: "
+            f"dropped_messages={dropped_messages}, kept_messages={len(reduced_history)}, "
+            f"summary_updated={summary_text != old_summary.strip()}"
+        )
+        print(
+            "History summarized: "
+            "dropped "
+            f"{dropped_messages} older messages, "
+            f"kept {len(reduced_history)} recent messages."
+        )
 
     def _handle_non_positive_history_budget(
         self, *, budget_for_history: int, system_tokens: int
@@ -1041,7 +1132,7 @@ class ChatSession:
         print(f"Character: {self._assets.character_name}")
         if self._chat_id:
             print(f"Chat: {self._chat_id}")
-        print("Commands: /reset, /chats, /newchat, /switch <chat-id>, /quit")
+        print("Commands: /reset, /summarize, /chats, /newchat, /switch <chat-id>, /quit")
         print()
         if not self._messages:
             print("Conversation is empty.")
