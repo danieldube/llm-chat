@@ -21,5 +21,6 @@ If required state does not fit in `--context-max-tokens`, the existing fail-fast
 
 - The CLI is simpler: one fewer context-reduction tuning flag.
 - Summary quality is no longer constrained by a small explicit summary generation cap.
+- Summary source scope is not tail-window capped; reduction summarizes all reducible turns.
 - Required-state fit is still enforced by `--context-max-tokens` and `--context-keep-recent-messages`.
 - Future additional compression behavior (if needed) should be introduced as an explicit strategy, not by silently truncating summary output.

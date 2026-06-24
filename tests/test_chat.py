@@ -785,11 +785,11 @@ class ChatSessionHelperTests(unittest.TestCase):
         )
 
     def test_build_continuation_payload_keeps_context_and_appends_continue_prompt(self) -> None:
-        request_messages = [{"role": "user", "content": "Tell me more"}]
+        history_messages = [{"role": "user", "content": "Tell me more"}]
 
         payload = self.session._build_continuation_payload(
             system_message="System context",
-            request_messages=request_messages,
+            history_messages=history_messages,
             reply_so_far="First segment",
         )
 

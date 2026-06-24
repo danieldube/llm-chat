@@ -19,7 +19,7 @@
 - Generation config is strict: `GenerationSettings.from_json_file()` requires all seven keys and `max_tokens > 0`.
 - Character naming depends on parsing `^Name:` from profile text (`RoleplayAssets.character_name`); keep this format if editing roleplay files.
 - Terminal clearing only happens when both stdin/stdout are TTY (`clear_terminal()`), so non-interactive runs should avoid escape-noise.
-- Context reduction contract is strict: required state must fit in-context together (`system + character profile + rolling summary + recent turns`). Do not silently truncate/omit required state; raise `ChatCliError` with actionable hints.
+- Context reduction contract is strict: required state must fit in-context together (`system + character profile + rolling summary + recent turns`). Summary input must use `messages[:-keep_recent]` plus the prior summary, and live request history must use `messages[-keep_recent:]`. Do not silently truncate/omit required state; raise `ChatCliError` with actionable hints.
 
 ## Developer workflows
 - Setup (from `README.md`):

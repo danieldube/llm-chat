@@ -22,7 +22,7 @@ class ContextReducerTests(unittest.TestCase):
                 "# Stable Facts\n- Fact"
             )
 
-        reducer = ContextReducer(turns_to_keep=2)
+        reducer = ContextReducer(keep_recent_messages=2)
         old_summary = "# Conversation Summary\n- Existing"
         history = [
             {"role": "user", "content": "I prefer tea over coffee."},
@@ -33,9 +33,9 @@ class ContextReducerTests(unittest.TestCase):
         new_summary, new_history = reducer.reduce(
             system_prompt="System",
             character_profile="Name: Alice",
-            conversation_summary=old_summary,
+            prior_conversation_summary=old_summary,
             chat_history=history,
-            llm_context=summarize,
+            summarizer_or_context_limit=summarize,
         )
 
         self.assertIsNotNone(captured_prompt)
@@ -48,7 +48,7 @@ class ContextReducerTests(unittest.TestCase):
         self.assertEqual(len(new_history), 2)
 
     def test_reduce_returns_original_history_when_context_fits(self) -> None:
-        reducer = ContextReducer(turns_to_keep=2)
+        reducer = ContextReducer(keep_recent_messages=2)
         summary = ""
         history = [
             {"role": "user", "content": "Hi"},
@@ -58,16 +58,16 @@ class ContextReducerTests(unittest.TestCase):
         new_summary, new_history = reducer.reduce(
             system_prompt="System",
             character_profile="Name: Alice",
-            conversation_summary=summary,
+            prior_conversation_summary=summary,
             chat_history=history,
-            llm_context=1000,
+            summarizer_or_context_limit=1000,
         )
 
         self.assertEqual(new_summary, summary)
         self.assertEqual(new_history, history)
 
     def test_reduce_falls_back_to_local_summary_when_no_summarizer(self) -> None:
-        reducer = ContextReducer(turns_to_keep=1)
+        reducer = ContextReducer(keep_recent_messages=1)
         history = [
             {"role": "user", "content": "We promised to meet at dawn near the old bridge."},
             {"role": "assistant", "content": "I will be there."},
@@ -76,9 +76,9 @@ class ContextReducerTests(unittest.TestCase):
         new_summary, new_history = reducer.reduce(
             system_prompt="System",
             character_profile="Name: Alice",
-            conversation_summary="",
+            prior_conversation_summary="",
             chat_history=history,
-            llm_context=10,
+            summarizer_or_context_limit=10,
         )
 
         self.assertIn("# Conversation Summary", new_summary)
@@ -86,7 +86,7 @@ class ContextReducerTests(unittest.TestCase):
         self.assertIn("# Stable Facts", new_summary)
         self.assertEqual(new_history, [{"role": "assistant", "content": "I will be there."}])
 
-    def test_reduce_limits_summary_source_turns_when_window_is_configured(self) -> None:
+    def test_reduce_uses_all_older_turns_for_summary_source(self) -> None:
         captured_prompt: str | None = None
 
         def summarize(prompt: str) -> str:
@@ -98,7 +98,7 @@ class ContextReducerTests(unittest.TestCase):
                 "# Stable Facts\n- Fact"
             )
 
-        reducer = ContextReducer(turns_to_keep=1, summary_source_window_messages=2)
+        reducer = ContextReducer(keep_recent_messages=1)
         history = [
             {"role": "user", "content": "turn-1"},
             {"role": "assistant", "content": "turn-2"},
@@ -110,17 +110,17 @@ class ContextReducerTests(unittest.TestCase):
         _summary, _history = reducer.reduce(
             system_prompt="System",
             character_profile="Name: Alice",
-            conversation_summary="",
+            prior_conversation_summary="",
             chat_history=history,
-            llm_context=summarize,
+            summarizer_or_context_limit=summarize,
         )
 
         self.assertIsNotNone(captured_prompt)
         prompt = captured_prompt or ""
+        self.assertIn("- User: turn-1", prompt)
+        self.assertIn("- Assistant: turn-2", prompt)
         self.assertIn("- User: turn-3", prompt)
         self.assertIn("- Assistant: turn-4", prompt)
-        self.assertNotIn("turn-1", prompt)
-        self.assertNotIn("turn-2", prompt)
 
 
 class TokenBudgetPolicyTests(unittest.TestCase):

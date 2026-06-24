@@ -19,6 +19,12 @@ When context reduction is active, the required request state is:
 
 This required state must fit inside `--context-max-tokens`.
 
+The reduction algorithm is fixed and explicit:
+
+- Summary input is built from the previous rolling summary plus all reducible turns (`messages[:-keep_recent]`).
+- Active request turns are the kept recent tail (`messages[-keep_recent:]`).
+- The next request context is assembled as: combined system message, character settings (inside combined system message), new rolling summary, kept recent turns.
+
 If the required state does not fit, the program terminates with `ChatCliError` and actionable hints.
 
 The program must not silently:

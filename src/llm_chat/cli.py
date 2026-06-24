@@ -214,15 +214,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument(
-        "--summary-source-window-messages",
-        type=positive_int,
-        default=None,
-        help=(
-            "Optional number of newest messages to use as the summary source window "
-            "(default: disabled)"
-        ),
-    )
-    parser.add_argument(
         "--chat-debug-log-file",
         type=Path,
         default=DEFAULT_CHAT_DEBUG_LOG_PATH,
@@ -436,7 +427,6 @@ def run(argv: list[str] | None = None) -> int:
             context_max_tokens=args.context_max_tokens,
             context_reduction_threshold_ratio=args.context_reduction_threshold_ratio,
             context_keep_recent_messages=args.context_keep_recent_messages,
-            summary_source_window_messages=args.summary_source_window_messages,
             slot_id=selected_slot_id,
             verbose=verbose,
             token_counter=token_counter,
