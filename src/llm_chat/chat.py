@@ -11,7 +11,12 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from llm_chat.assets import GenerationSettings, RoleplayAssets
-from llm_chat.context import ContextReducer
+from llm_chat.context import (
+    ContextReducer,
+    TokenBudgetDecision,
+    TokenBudgetPolicy,
+    TokenBudgetSnapshot,
+)
 from llm_chat.errors import ChatCliError
 from llm_chat.history import ChatHistoryRepository, ChatLockHandle
 from llm_chat.memory import MemoryRepository
@@ -52,6 +57,7 @@ class ChatSession:
         initial_summary: str = "",
         chat_lock: ChatLockHandle | None = None,
         context_max_tokens: int | None = None,
+        context_reduction_threshold_ratio: float = 1.0,
         context_keep_recent_messages: int = 8,
         summary_source_window_messages: int | None = None,
         slot_id: int | None = None,
@@ -73,6 +79,7 @@ class ChatSession:
         self._context_keep_recent_messages = context_keep_recent_messages
         self._summary_source_window_messages = summary_source_window_messages
         self._token_counter = token_counter or LlamaCppTokenCounter(self._client)
+        self._token_budget_policy = TokenBudgetPolicy(context_reduction_threshold_ratio)
         self._context_reducer = ContextReducer(
             turns_to_keep=context_keep_recent_messages,
             summary_source_window_messages=summary_source_window_messages,
@@ -244,7 +251,7 @@ class ChatSession:
         history_token_savings = max(0, raw_history_tokens - sent_history_tokens)
         self._debug(
             "Request envelope: "
-            f"message_count={len(payload_messages)}, context_tokens={request_context_tokens}, "
+            f"message_count={len(payload_messages)}, total_prompt_tokens={request_context_tokens}, "
             f"raw_history_tokens={raw_history_tokens}, "
             f"sent_history_tokens={sent_history_tokens}, "
             f"history_token_savings={history_token_savings}, "
@@ -410,27 +417,39 @@ class ChatSession:
         if self._context_max_tokens is None:
             return self._request_messages_with_summary(self._full_history_request_messages())
 
-        total_history_messages, total_history_tokens, system_tokens, budget_for_history = (
-            self._context_budget_details(system_message)
-        )
+        system_tokens = self._request_messages_token_cost(system_message, [])
+        available_tokens_after_system = self._context_max_tokens - system_tokens
         self._debug_context_assembly(
-            total_history_messages=total_history_messages,
-            total_history_tokens=total_history_tokens,
+            system_message=system_message,
             system_tokens=system_tokens,
-            budget_for_history=budget_for_history,
+            available_tokens_after_system=available_tokens_after_system,
         )
-        budget_limited_messages = self._handle_non_positive_history_budget(
-            budget_for_history=budget_for_history,
+        self._ensure_system_prompt_fits_context_window(
+            available_tokens_after_system=available_tokens_after_system,
             system_tokens=system_tokens,
         )
-        if budget_limited_messages is not None:
-            return budget_limited_messages
 
-        selected_recent, _remaining_budget, cut_index = self._select_recent_messages_with_debug(
-            system_message
+        selected_recent = self._select_recent_messages_with_debug(system_message)
+        snapshot = self._build_token_budget_snapshot(
+            system_message=system_message,
+            request_history=self._messages,
         )
-        if cut_index == 0:
+        decision = self._token_budget_policy.evaluate(snapshot)
+        self._log_token_budget_decision(phase="request", snapshot=snapshot, decision=decision)
+
+        if not decision.requires_reduction:
             self._debug("Context assembly: no summarization needed; full history fits in budget")
+            return self._validate_required_context_state(
+                system_message=system_message,
+                request_history=self._messages,
+            )
+
+        reducible_count = max(0, len(self._messages) - self._context_keep_recent_messages)
+        if reducible_count <= 0:
+            self._debug(
+                "Context assembly: reduction requested by token budget policy "
+                "but no reducible turns are available"
+            )
             return self._validate_required_context_state(
                 system_message=system_message,
                 request_history=selected_recent,
@@ -438,23 +457,13 @@ class ChatSession:
 
         return self._build_request_messages_with_reducer(
             system_message=system_message,
-            cut_index=cut_index,
-            budget_for_history=budget_for_history,
+            decision=decision,
         )
 
     def _full_history_request_messages(self) -> list[dict[str, str]]:
         """Return full history when context window limiting is disabled."""
         self._debug("Context assembly: disabled (context_max_tokens=None), sending full history")
         return list(self._messages)
-
-    def _context_budget_details(self, system_message: str) -> tuple[int, int, int, int]:
-        """Compute context budget and baseline token counters for debug logging."""
-        assert self._context_max_tokens is not None
-        total_history_messages = len(self._messages)
-        total_history_tokens = self._request_messages_token_cost(system_message, self._messages)
-        system_tokens = self._request_messages_token_cost(system_message, [])
-        budget_for_history = self._context_max_tokens - system_tokens
-        return total_history_messages, total_history_tokens, system_tokens, budget_for_history
 
     def validate_startup_context_budget(self) -> None:
         """Fail fast when required context state cannot fit into configured context budget."""
@@ -464,12 +473,19 @@ class ChatSession:
         keep_count = min(self._context_keep_recent_messages, len(self._messages))
         required_recent_turns = list(self._messages[-keep_count:])
         summary_text = self._conversation_summary.strip() or "(summary pending)"
-        required_messages = [self._build_summary_message(summary_text), *required_recent_turns]
-
-        required_tokens = self._request_messages_token_cost(
-            self._assets.combined_system_message,
-            required_messages,
+        snapshot = self._build_token_budget_snapshot(
+            system_message=self._assets.combined_system_message,
+            request_history=required_recent_turns,
+            summary_text=summary_text,
         )
+        decision = self._token_budget_policy.evaluate(snapshot)
+        self._log_token_budget_decision(
+            phase="startup_preflight",
+            snapshot=snapshot,
+            decision=decision,
+        )
+
+        required_tokens = snapshot.total_tokens
         self._debug(
             "Startup context budget preflight: "
             f"required_tokens={required_tokens}, max_tokens={self._context_max_tokens}, "
@@ -496,24 +512,79 @@ class ChatSession:
     def _debug_context_assembly(
         self,
         *,
-        total_history_messages: int,
-        total_history_tokens: int,
+        system_message: str,
         system_tokens: int,
-        budget_for_history: int,
+        available_tokens_after_system: int,
     ) -> None:
         """Write context sizing inputs before selecting messages for the request window."""
+        total_history_messages = len(self._messages)
+        total_history_tokens = self._request_messages_token_cost(system_message, self._messages)
         self._debug(
             "Context assembly: "
-            f"max_tokens={self._context_max_tokens}, system_tokens={system_tokens}, "
-            f"history_budget={budget_for_history}, history_messages={total_history_messages}, "
+            f"context_max_tokens={self._context_max_tokens}, system_tokens={system_tokens}, "
+            f"available_tokens_after_system={available_tokens_after_system}, "
+            f"history_messages={total_history_messages}, "
             f"history_tokens={total_history_tokens}, "
             f"keep_recent={self._context_keep_recent_messages}, "
             f"summary_source_window_messages={self._summary_source_window_messages}"
         )
 
-    def _select_recent_messages_with_debug(
-        self, system_message: str
-    ) -> tuple[list[dict[str, str]], int, int]:
+    def _build_token_budget_snapshot(
+        self,
+        *,
+        system_message: str,
+        request_history: list[dict[str, str]],
+        summary_text: str | None = None,
+    ) -> TokenBudgetSnapshot:
+        """Build measured token snapshot consumed by TokenBudgetPolicy."""
+        if self._context_max_tokens is None:
+            raise ValueError(
+                "context_max_tokens must be configured to build token budget snapshots"
+            )
+
+        system_and_character_tokens = self._message_token_cost(
+            {"role": "system", "content": system_message}
+        )
+        resolved_summary = (
+            self._conversation_summary.strip() if summary_text is None else summary_text.strip()
+        )
+        summary_tokens = (
+            self._message_token_cost(self._build_summary_message(resolved_summary))
+            if resolved_summary
+            else 0
+        )
+        history_tokens = self._messages_token_cost(request_history)
+        return TokenBudgetSnapshot(
+            context_max_tokens=self._context_max_tokens,
+            system_and_character_tokens=system_and_character_tokens,
+            summary_tokens=summary_tokens,
+            history_tokens=history_tokens,
+        )
+
+    def _log_token_budget_decision(
+        self,
+        *,
+        phase: str,
+        snapshot: TokenBudgetSnapshot,
+        decision: TokenBudgetDecision,
+    ) -> None:
+        """Emit policy decision diagnostics in verbose mode."""
+        if not self._verbose:
+            return
+        self._debug(
+            "Token budget decision: "
+            f"phase={phase}, requires_reduction={decision.requires_reduction}, "
+            f"threshold_ratio={decision.reduction_threshold_ratio:.2f}, "
+            f"threshold_tokens={decision.threshold_tokens}, "
+            f"context_max_tokens={decision.context_max_tokens}, "
+            f"system_and_character_tokens={snapshot.system_and_character_tokens}, "
+            f"summary_tokens={snapshot.summary_tokens}, history_tokens={snapshot.history_tokens}, "
+            f"total_tokens={decision.total_tokens}, usage_ratio={decision.usage_ratio:.3f}, "
+            f"headroom_tokens={decision.headroom_tokens}, "
+            f"overflow_tokens={decision.overflow_tokens}"
+        )
+
+    def _select_recent_messages_with_debug(self, system_message: str) -> list[dict[str, str]]:
         """Select recent messages and log resulting token/budget counters."""
         selected_recent, remaining_budget, cut_index = self._select_recent_messages(system_message)
         selected_recent_tokens = self._request_messages_token_cost(system_message, selected_recent)
@@ -522,17 +593,16 @@ class ChatSession:
             f"selected_messages={len(selected_recent)}, selected_tokens={selected_recent_tokens}, "
             f"cut_index={cut_index}, remaining_budget={remaining_budget}"
         )
-        return selected_recent, remaining_budget, cut_index
+        return selected_recent
 
     def _build_request_messages_with_reducer(
         self,
         *,
         system_message: str,
-        cut_index: int,
-        budget_for_history: int,
+        decision: TokenBudgetDecision,
     ) -> list[dict[str, str]]:
         """Use ContextReducer to build rolling summary and reduced request history."""
-        older_messages_count = cut_index
+        older_messages_count = max(0, len(self._messages) - self._context_keep_recent_messages)
         old_summary = self._conversation_summary
         reduction_spinner = _ThinkingSpinner("Context> compressing")
         if reduction_spinner.enabled:
@@ -578,7 +648,7 @@ class ChatSession:
             f"older_messages={older_messages_count}, "
             f"reduced_history_messages={len(reduced_history)}, "
             f"summary_updated={new_summary != old_summary}, summary_included=True, "
-            f"budget={budget_for_history}, final_tokens={required_tokens}"
+            f"threshold_tokens={decision.threshold_tokens}, final_tokens={required_tokens}"
         )
         return request_messages
 
@@ -687,12 +757,12 @@ class ChatSession:
             f"kept {len(reduced_history)} recent messages."
         )
 
-    def _handle_non_positive_history_budget(
-        self, *, budget_for_history: int, system_tokens: int
-    ) -> list[dict[str, str]] | None:
+    def _ensure_system_prompt_fits_context_window(
+        self, *, available_tokens_after_system: int, system_tokens: int
+    ) -> None:
         """Raise when system prompt alone exceeds configured context window."""
-        if budget_for_history > 0:
-            return None
+        if available_tokens_after_system > 0:
+            return
         self._debug(
             "Context budget too small after system prompt; "
             f"system_tokens={system_tokens}, max_tokens={self._context_max_tokens}; "

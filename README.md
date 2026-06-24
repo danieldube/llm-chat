@@ -101,6 +101,18 @@ Error messages include suggestions and log file locations. Common issues:
 - A startup preflight validates the required state budget before the first interactive turn.
 - With `--verbose`, inspect `generated/context-reduction-*.md`, `generated/context-window-*.md`, and `generated/count-tokens-*.md`.
 
+Context reduction controls:
+
+```bash
+llm-chat --context-max-tokens 3000                # Hard context window budget
+llm-chat --context-keep-recent-messages 8         # Required recent turns to preserve
+llm-chat --context-reduction-threshold-ratio 0.85 # Start reducing before hard limit
+```
+
+- `--context-reduction-threshold-ratio` is evaluated against `--context-max-tokens`.
+- Example: `3000 * 0.85 = 2550`; reduction starts once prompt context exceeds 2550 tokens.
+- `1.0` keeps legacy behavior (reduce only when needed near hard context ceiling).
+
 ### "Required file not found"
 Create the file or use custom paths:
 ```bash

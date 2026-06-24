@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import unittest
 
-from llm_chat.context import ContextReducer
+from llm_chat.context import ContextReducer, TokenBudgetPolicy, TokenBudgetSnapshot
 
 
 class ContextReducerTests(unittest.TestCase):
@@ -121,6 +121,53 @@ class ContextReducerTests(unittest.TestCase):
         self.assertIn("- Assistant: turn-4", prompt)
         self.assertNotIn("turn-1", prompt)
         self.assertNotIn("turn-2", prompt)
+
+
+class TokenBudgetPolicyTests(unittest.TestCase):
+    """Verify token budget snapshot evaluation and threshold behavior."""
+
+    def test_requires_reduction_false_when_total_at_threshold(self) -> None:
+        snapshot = TokenBudgetSnapshot(
+            context_max_tokens=100,
+            system_and_character_tokens=20,
+            summary_tokens=10,
+            history_tokens=20,
+        )
+        policy = TokenBudgetPolicy(reduction_threshold_ratio=0.5)
+
+        self.assertFalse(policy.requires_reduction(snapshot))
+
+    def test_requires_reduction_true_when_total_exceeds_threshold(self) -> None:
+        snapshot = TokenBudgetSnapshot(
+            context_max_tokens=120,
+            system_and_character_tokens=30,
+            summary_tokens=20,
+            history_tokens=15,
+        )
+        policy = TokenBudgetPolicy(reduction_threshold_ratio=0.5)
+
+        decision = policy.evaluate(snapshot)
+
+        self.assertTrue(decision.requires_reduction)
+        self.assertEqual(decision.threshold_tokens, 60)
+        self.assertEqual(decision.total_tokens, 65)
+        self.assertEqual(decision.overflow_tokens, 5)
+        self.assertEqual(decision.headroom_tokens, 0)
+
+    def test_snapshot_rejects_negative_component_tokens(self) -> None:
+        with self.assertRaises(ValueError):
+            TokenBudgetSnapshot(
+                context_max_tokens=128,
+                system_and_character_tokens=-1,
+                summary_tokens=0,
+                history_tokens=10,
+            )
+
+    def test_policy_rejects_out_of_range_threshold_ratio(self) -> None:
+        with self.assertRaises(ValueError):
+            TokenBudgetPolicy(reduction_threshold_ratio=0)
+        with self.assertRaises(ValueError):
+            TokenBudgetPolicy(reduction_threshold_ratio=1.1)
 
 
 if __name__ == "__main__":

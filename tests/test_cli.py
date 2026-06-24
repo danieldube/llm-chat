@@ -6,6 +6,8 @@ import json
 import multiprocessing
 import tempfile
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
@@ -36,6 +38,29 @@ class CliValidationTests(unittest.TestCase):
     def test_parse_args_rejects_non_positive_port(self) -> None:
         with self.assertRaises(SystemExit):
             parse_args(["--port", "0"])
+
+    def test_parse_args_accepts_context_reduction_threshold_ratio(self) -> None:
+        args = parse_args(["--context-reduction-threshold-ratio", "0.75"])
+        self.assertEqual(args.context_reduction_threshold_ratio, 0.75)
+
+    def test_parse_args_rejects_context_reduction_threshold_ratio_above_one(self) -> None:
+        with self.assertRaises(SystemExit):
+            parse_args(["--context-reduction-threshold-ratio", "1.2"])
+
+    def test_help_describes_context_budget_and_reduction_threshold_relationship(self) -> None:
+        stream = StringIO()
+        with self.assertRaises(SystemExit), redirect_stdout(stream):
+            parse_args(["--help"])
+
+        output = stream.getvalue()
+        self.assertIn(
+            "Hard token budget for prompt context (system/profile/summary/history)",
+            output,
+        )
+        self.assertIn(
+            "Fraction of --context-max-tokens that triggers proactive reduction",
+            output,
+        )
 
     def test_run_does_not_load_memories_when_feature_is_disabled(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:

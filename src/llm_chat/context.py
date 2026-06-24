@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any
 
 from llm_chat.token_counter import TokenCounter
@@ -43,6 +44,98 @@ Return an updated summary in this format:
 # Stable Facts
 - ...
 """
+
+
+@dataclass(frozen=True, slots=True)
+class TokenBudgetSnapshot:
+    """Measured token state used by budget policy decisions."""
+
+    context_max_tokens: int
+    system_and_character_tokens: int
+    summary_tokens: int
+    history_tokens: int
+
+    def __post_init__(self) -> None:
+        if self.context_max_tokens <= 0:
+            raise ValueError(
+                f"context_max_tokens must be a positive integer, got {self.context_max_tokens}"
+            )
+        for field_name, value in (
+            ("system_and_character_tokens", self.system_and_character_tokens),
+            ("summary_tokens", self.summary_tokens),
+            ("history_tokens", self.history_tokens),
+        ):
+            if value < 0:
+                raise ValueError(f"{field_name} must be >= 0, got {value}")
+
+    @property
+    def total_tokens(self) -> int:
+        """Return total prompt-context tokens represented by this snapshot."""
+        return self.system_and_character_tokens + self.summary_tokens + self.history_tokens
+
+    @property
+    def usage_ratio(self) -> float:
+        """Return usage against the model context window (0.0+)."""
+        return self.total_tokens / self.context_max_tokens
+
+
+@dataclass(frozen=True, slots=True)
+class TokenBudgetDecision:
+    """Result of evaluating a token budget snapshot against policy settings."""
+
+    requires_reduction: bool
+    reduction_threshold_ratio: float
+    context_max_tokens: int
+    threshold_tokens: int
+    total_tokens: int
+    headroom_tokens: int
+    overflow_tokens: int
+
+    @property
+    def usage_ratio(self) -> float:
+        """Return usage against the configured maximum context window."""
+        return self.total_tokens / self.context_max_tokens
+
+
+class TokenBudgetPolicy:
+    """Pure decision policy for context-reduction triggering."""
+
+    def __init__(self, reduction_threshold_ratio: float = 1.0) -> None:
+        if reduction_threshold_ratio <= 0 or reduction_threshold_ratio > 1:
+            raise ValueError(
+                "reduction_threshold_ratio must be > 0 and <= 1, "
+                f"got {reduction_threshold_ratio}"
+            )
+        self._reduction_threshold_ratio = reduction_threshold_ratio
+
+    @property
+    def reduction_threshold_ratio(self) -> float:
+        """Return configured threshold ratio used for reduction decisions."""
+        return self._reduction_threshold_ratio
+
+    def requires_reduction(self, snapshot: TokenBudgetSnapshot) -> bool:
+        """Return True when snapshot usage exceeds configured threshold."""
+        return self.evaluate(snapshot).requires_reduction
+
+    def evaluate(self, snapshot: TokenBudgetSnapshot) -> TokenBudgetDecision:
+        """Evaluate snapshot and return detailed decision diagnostics."""
+        threshold_tokens = max(
+            1,
+            int(snapshot.context_max_tokens * self._reduction_threshold_ratio),
+        )
+        total_tokens = snapshot.total_tokens
+        requires_reduction = total_tokens > threshold_tokens
+        overflow_tokens = max(0, total_tokens - threshold_tokens)
+        headroom_tokens = max(0, threshold_tokens - total_tokens)
+        return TokenBudgetDecision(
+            requires_reduction=requires_reduction,
+            reduction_threshold_ratio=self._reduction_threshold_ratio,
+            context_max_tokens=snapshot.context_max_tokens,
+            threshold_tokens=threshold_tokens,
+            total_tokens=total_tokens,
+            headroom_tokens=headroom_tokens,
+            overflow_tokens=overflow_tokens,
+        )
 
 
 class ContextReducer:

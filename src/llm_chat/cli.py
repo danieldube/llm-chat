@@ -47,6 +47,7 @@ DEFAULT_MEMORY_TOP_K = 5
 DEFAULT_MEMORY_MAX_TOKENS = 800
 DEFAULT_CONTEXT_MAX_TOKENS = 3000
 DEFAULT_CONTEXT_KEEP_RECENT_MESSAGES = 8
+DEFAULT_CONTEXT_REDUCTION_THRESHOLD_RATIO = 1.0
 
 
 def positive_int(value: str) -> int:
@@ -62,6 +63,14 @@ def positive_float(value: str) -> float:
     parsed = float(value)
     if parsed <= 0:
         raise argparse.ArgumentTypeError("value must be greater than zero")
+    return parsed
+
+
+def ratio_float(value: str) -> float:
+    """Validate float ratio argument in the (0, 1] range."""
+    parsed = float(value)
+    if parsed <= 0 or parsed > 1:
+        raise argparse.ArgumentTypeError("value must be > 0 and <= 1")
     return parsed
 
 
@@ -181,7 +190,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=positive_int,
         default=DEFAULT_CONTEXT_MAX_TOKENS,
         help=(
-            "Approximate max tokens to allocate to per-request context "
+            "Hard token budget for prompt context (system/profile/summary/history) "
             f"(default: {DEFAULT_CONTEXT_MAX_TOKENS})"
         ),
     )
@@ -192,6 +201,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help=(
             "Minimum number of most recent messages to always keep in request context "
             f"(default: {DEFAULT_CONTEXT_KEEP_RECENT_MESSAGES})"
+        ),
+    )
+    parser.add_argument(
+        "--context-reduction-threshold-ratio",
+        type=ratio_float,
+        default=DEFAULT_CONTEXT_REDUCTION_THRESHOLD_RATIO,
+        help=(
+            "Fraction of --context-max-tokens that triggers proactive reduction "
+            "(e.g., 3000 * 0.85 = 2550 trigger) "
+            f"(default: {DEFAULT_CONTEXT_REDUCTION_THRESHOLD_RATIO})"
         ),
     )
     parser.add_argument(
@@ -415,6 +434,7 @@ def run(argv: list[str] | None = None) -> int:
             initial_summary=initial_summary,
             chat_lock=chat_lock,
             context_max_tokens=args.context_max_tokens,
+            context_reduction_threshold_ratio=args.context_reduction_threshold_ratio,
             context_keep_recent_messages=args.context_keep_recent_messages,
             summary_source_window_messages=args.summary_source_window_messages,
             slot_id=selected_slot_id,

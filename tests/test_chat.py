@@ -539,6 +539,8 @@ class ChatStreamingTests(unittest.TestCase):
                 reply = session._request_reply()
 
             self.assertEqual(reply, "Compressed")
+            debug_trace = debug_log.read_text(encoding="utf-8")
+            self.assertIn("Token budget decision:", debug_trace)
             reduction_file = Path(tmp_dir) / "context-reduction-0001.md"
             self.assertTrue(reduction_file.exists())
             trace = reduction_file.read_text(encoding="utf-8")
@@ -782,15 +784,6 @@ class ChatSessionHelperTests(unittest.TestCase):
             token_counter=self.token_counter,
         )
 
-    def test_latest_user_message_returns_most_recent_user_turn(self) -> None:
-        self.session._messages = [
-            {"role": "user", "content": "old question"},
-            {"role": "assistant", "content": "old answer"},
-            {"role": "user", "content": "new question"},
-        ]
-
-        self.assertEqual(self.session._latest_user_message(), "new question")
-
     def test_build_continuation_payload_keeps_context_and_appends_continue_prompt(self) -> None:
         request_messages = [{"role": "user", "content": "Tell me more"}]
 
@@ -817,7 +810,7 @@ class ChatSessionHelperTests(unittest.TestCase):
             },
         )
 
-    def test_handle_non_positive_history_budget_raises_error(self) -> None:
+    def test_ensure_system_prompt_fits_context_window_raises_error(self) -> None:
         self.session._messages = [
             {"role": "user", "content": "first"},
             {"role": "assistant", "content": "second"},
@@ -825,19 +818,17 @@ class ChatSessionHelperTests(unittest.TestCase):
         self.session._context_max_tokens = 10
 
         with self.assertRaises(ChatCliError) as ctx:
-            self.session._handle_non_positive_history_budget(
-                budget_for_history=0,
+            self.session._ensure_system_prompt_fits_context_window(
+                available_tokens_after_system=0,
                 system_tokens=12,
             )
 
         self.assertIn("Context window is too small", ctx.exception.message)
 
-    def test_handle_non_positive_history_budget_returns_none_when_budget_positive(self) -> None:
-        self.assertIsNone(
-            self.session._handle_non_positive_history_budget(
-                budget_for_history=10,
-                system_tokens=2,
-            )
+    def test_ensure_system_prompt_fits_context_window_returns_when_budget_positive(self) -> None:
+        self.session._ensure_system_prompt_fits_context_window(
+            available_tokens_after_system=10,
+            system_tokens=2,
         )
 
     def test_full_history_request_messages_returns_copy(self) -> None:
@@ -867,30 +858,6 @@ class ChatSessionHelperTests(unittest.TestCase):
         self.assertIn("Conversation summary (earlier turns):", request_messages[0]["content"])
         self.assertEqual(request_messages[1]["role"], "user")
         self.assertEqual(request_messages[1]["content"], "latest question")
-
-    def test_context_budget_details_returns_expected_values(self) -> None:
-        self.session._context_max_tokens = 120
-        self.session._messages = [
-            {"role": "user", "content": "hello"},
-            {"role": "assistant", "content": "world"},
-        ]
-        system_message = "System prompt"
-
-        (
-            total_history_messages,
-            total_history_tokens,
-            system_tokens,
-            budget_for_history,
-        ) = self.session._context_budget_details(system_message)
-
-        self.assertEqual(total_history_messages, 2)
-        self.assertEqual(
-            total_history_tokens,
-            self.session._request_messages_token_cost(system_message, self.session._messages),
-        )
-        expected_system_tokens = self.session._request_messages_token_cost(system_message, [])
-        self.assertEqual(system_tokens, expected_system_tokens)
-        self.assertEqual(budget_for_history, 120 - expected_system_tokens)
 
     def test_validate_startup_context_budget_raises_when_required_state_does_not_fit(self) -> None:
         self.session._context_max_tokens = 15
@@ -973,6 +940,7 @@ class ChatSessionHelperTests(unittest.TestCase):
             self.settings,
             MockClient("http://localhost:8080"),
             context_max_tokens=500,
+            context_reduction_threshold_ratio=0.1,
             context_keep_recent_messages=1,
             token_counter=self.token_counter,
         )
@@ -986,7 +954,7 @@ class ChatSessionHelperTests(unittest.TestCase):
         with patch.object(
             session,
             "_select_recent_messages_with_debug",
-            return_value=(forced_recent, 100, 1),
+            return_value=forced_recent,
         ):
             messages = session._build_request_messages(session._assets.combined_system_message)
 
@@ -1067,6 +1035,7 @@ class ChatSessionHelperTests(unittest.TestCase):
             self.settings,
             MockClient("http://localhost:8080"),
             context_max_tokens=140,
+            context_reduction_threshold_ratio=0.5,
             context_keep_recent_messages=1,
             token_counter=self.token_counter,
         )
@@ -1082,7 +1051,7 @@ class ChatSessionHelperTests(unittest.TestCase):
             patch.object(
                 session,
                 "_select_recent_messages_with_debug",
-                return_value=(forced_recent, 100, 1),
+                return_value=forced_recent,
             ),
         ):
             messages = session._build_request_messages(session._assets.combined_system_message)
