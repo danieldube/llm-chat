@@ -137,6 +137,32 @@ class ChatStreamingTests(unittest.TestCase):
 
         self.assertEqual(render_calls, 1)
 
+    def test_run_raises_chat_cli_error_when_terminal_input_decode_fails(self) -> None:
+        class MockClient(HttpJsonClient):
+            def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any:
+                return iter(())
+
+            def post_json(self, path: str, payload: dict[str, Any]) -> Any:
+                return {"choices": [{"message": {"content": "unused"}}]}
+
+        session = ChatSession(
+            self.assets,
+            self.settings,
+            MockClient("http://localhost:8080"),
+            token_counter=self.token_counter,
+        )
+
+        decode_error = UnicodeDecodeError("utf-8", b"\xc3(", 0, 1, "invalid continuation byte")
+        with (
+            patch("builtins.input", side_effect=decode_error),
+            redirect_stdout(io.StringIO()),
+            self.assertRaises(ChatCliError) as ctx,
+        ):
+            session.run()
+
+        self.assertIn("Failed to decode terminal input", ctx.exception.message)
+        self.assertIn("UTF-8", " ".join(ctx.exception.hints))
+
     def test_streaming_spinner_does_not_clear_completed_reply_line(self) -> None:
         class MockClient(HttpJsonClient):
             def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any:
@@ -218,8 +244,7 @@ class ChatStreamingTests(unittest.TestCase):
         self.assertGreaterEqual(len(sent_messages), 2)
         self.assertTrue(
             any(
-                message["role"] == "system"
-                and "Conversation summary (earlier turns):" in message["content"]
+                message["role"] == "system" and "CONVERSATION MEMORY:" in message["content"]
                 for message in sent_messages
             )
         )
@@ -855,7 +880,7 @@ class ChatSessionHelperTests(unittest.TestCase):
         )
 
         self.assertEqual(request_messages[0]["role"], "system")
-        self.assertIn("Conversation summary (earlier turns):", request_messages[0]["content"])
+        self.assertIn("CONVERSATION MEMORY:", request_messages[0]["content"])
         self.assertEqual(request_messages[1]["role"], "user")
         self.assertEqual(request_messages[1]["content"], "latest question")
 
@@ -960,7 +985,7 @@ class ChatSessionHelperTests(unittest.TestCase):
 
         self.assertGreaterEqual(len(messages), 2)
         self.assertEqual(messages[0]["role"], "system")
-        self.assertIn("Conversation summary (earlier turns):", messages[0]["content"])
+        self.assertIn("CONVERSATION MEMORY:", messages[0]["content"])
 
     def test_build_request_messages_with_reducer_raises_when_required_state_does_not_fit(
         self,

@@ -23,6 +23,7 @@ Keep only information that may matter later:
 Do not include irrelevant small talk.
 Do not invent facts.
 Preserve names, relationships, and concrete details.
+Never use "Assistant" in summaries. Use the active character name or "the character".
 
 Existing summary:
 {prior_summary}
@@ -209,10 +210,7 @@ class ContextReducer:
             },
             {
                 "role": "system",
-                "content": (
-                    "Conversation summary (earlier turns):\n"
-                    f"{conversation_summary.strip() or '(none)'}"
-                ),
+                "content": ("CONVERSATION MEMORY:\n" f"{conversation_summary.strip() or '(none)'}"),
             },
             *chat_history,
         ]

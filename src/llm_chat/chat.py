@@ -107,6 +107,22 @@ class ChatSession:
                 except KeyboardInterrupt:
                     print()
                     return
+                except UnicodeDecodeError as error:
+                    stdin_encoding = sys.stdin.encoding or "utf-8"
+                    raise ChatCliError(
+                        (
+                            "Failed to decode terminal input as UTF-8-compatible text "
+                            f"(stdin encoding: {stdin_encoding})."
+                        ),
+                        hints=[
+                            (
+                                "Set your shell locale to UTF-8 "
+                                "(for example, export LANG=en_US.UTF-8)."
+                            ),
+                            "If input is piped, ensure the source emits valid UTF-8 text.",
+                            "Try running with PYTHONUTF8=1 to force UTF-8 mode.",
+                        ],
+                    ) from error
 
                 if not user_input:
                     continue
@@ -783,7 +799,7 @@ class ChatSession:
         """Create the synthetic system summary message injected into request context."""
         return {
             "role": "system",
-            "content": f"Conversation summary (earlier turns):\n{summary_text}",
+            "content": f"CONVERSATION MEMORY:\n{summary_text}",
         }
 
     def _summarize_context_with_llm(self, prompt: str) -> str:
