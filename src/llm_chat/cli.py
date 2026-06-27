@@ -20,6 +20,7 @@ from llm_chat.server import (
     ServerOptions,
     SharedLlamaServerGuard,
     SlotReservationHandle,
+    discover_loaded_model,
     discover_remote_context_size,
     discover_remote_default_model,
     discover_server_slots,
@@ -353,16 +354,16 @@ def run(argv: list[str] | None = None) -> int:
 
         with step_timing.step("startup.configure_server"):
             is_remote_host = args.host.startswith("http://") or args.host.startswith("https://")
-            model = args.model if args.model is not None else DEFAULT_MODEL
+            model = args.model
             ctx_size = args.ctx_size if args.ctx_size is not None else DEFAULT_CTX_SIZE
             context_max_tokens = args.context_max_tokens
 
-            if is_remote_host and (args.model is None or args.ctx_size is None):
+            if args.model is None or (is_remote_host and args.ctx_size is None):
                 discovery_options = ServerOptions(
                     llama_cpp_path=args.llama_cpp_path,
                     host=args.host,
                     port=args.port,
-                    model=model,
+                    model=DEFAULT_MODEL,
                     ctx_size=ctx_size,
                     threads=args.threads,
                     threads_batch=args.threads_batch,
@@ -372,12 +373,27 @@ def run(argv: list[str] | None = None) -> int:
                 discovery_client = HttpJsonClient(discovery_options.base_url, timeout_seconds=5.0)
 
                 if args.model is None:
-                    model = discover_remote_default_model(discovery_client)
-                    log_step(f"Remote default model selected: {model}")
+                    if is_remote_host:
+                        model = discover_remote_default_model(discovery_client)
+                        log_step(f"Remote default model selected: {model}")
+                    else:
+                        discovered_model = discover_loaded_model(discovery_client)
+                        if discovered_model is not None:
+                            model = discovered_model
+                            log_step(f"Using model from running server: {model}")
+                        else:
+                            model = DEFAULT_MODEL
+                            log_step(
+                                "No running server model detected; "
+                                f"falling back to default model: {model}"
+                            )
 
-                if args.ctx_size is None:
+                if is_remote_host and args.ctx_size is None:
                     ctx_size = discover_remote_context_size(discovery_client)
                     log_step(f"Remote context window detected: {ctx_size}")
+
+            if model is None:
+                model = DEFAULT_MODEL
 
             if context_max_tokens is None:
                 context_max_tokens = derive_context_max_tokens(ctx_size)

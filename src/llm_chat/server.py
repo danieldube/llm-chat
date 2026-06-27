@@ -467,6 +467,19 @@ def discover_remote_default_model(client: HttpJsonClient) -> str:
     )
 
 
+def discover_loaded_model(client: HttpJsonClient) -> str | None:
+    """Best-effort detection of the currently loaded model on a running server."""
+    for path in ("/props", "/v1/models", "/health"):
+        try:
+            payload = client.get_json(path)
+        except ChatCliError:
+            continue
+        model = extract_model_from_payload(payload)
+        if model:
+            return model
+    return None
+
+
 def _extract_context_size_from_props(payload: Any) -> int | None:
     """Extract n_ctx from common /props response layouts."""
     if not isinstance(payload, dict):
@@ -517,6 +530,42 @@ def _extract_model_ids(payload: Any) -> list[str]:
         seen.add(item)
         deduped.append(item)
     return deduped
+
+
+def extract_model_from_payload(payload: Any) -> str | None:
+    """Extract one model identifier from common llama-server payloads."""
+    if isinstance(payload, dict):
+        data = payload.get("data")
+        if isinstance(data, list) and data:
+            first = data[0]
+            if isinstance(first, dict) and isinstance(first.get("id"), str):
+                return str(first["id"]).strip()
+
+        for key in (
+            "model",
+            "model_path",
+            "model_alias",
+            "hf_repo",
+            "hf_model",
+            "model_id",
+            "id",
+        ):
+            value = payload.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+
+        for value in payload.values():
+            nested = extract_model_from_payload(value)
+            if nested:
+                return nested
+
+    if isinstance(payload, list):
+        for item in payload:
+            nested = extract_model_from_payload(item)
+            if nested:
+                return nested
+
+    return None
 
 
 def is_llama_server_unreachable(error: ChatCliError) -> bool:
@@ -723,50 +772,7 @@ class SharedLlamaServerGuard:
         return "timeout"
 
     def _detect_running_model(self, client: HttpJsonClient) -> str | None:
-        # /props is the most direct llama-server source when available.
-        for path in ("/props", "/v1/models", "/health"):
-            try:
-                payload = client.get_json(path)
-            except ChatCliError:
-                continue
-            model = self._extract_model_from_payload(payload)
-            if model:
-                return model
-        return None
-
-    def _extract_model_from_payload(self, payload: Any) -> str | None:
-        if isinstance(payload, dict):
-            data = payload.get("data")
-            if isinstance(data, list) and data:
-                first = data[0]
-                if isinstance(first, dict) and isinstance(first.get("id"), str):
-                    return str(first["id"]).strip()
-
-            for key in (
-                "model",
-                "model_path",
-                "model_alias",
-                "hf_repo",
-                "hf_model",
-                "model_id",
-                "id",
-            ):
-                value = payload.get(key)
-                if isinstance(value, str) and value.strip():
-                    return value.strip()
-
-            for value in payload.values():
-                nested = self._extract_model_from_payload(value)
-                if nested:
-                    return nested
-
-        if isinstance(payload, list):
-            for item in payload:
-                nested = self._extract_model_from_payload(item)
-                if nested:
-                    return nested
-
-        return None
+        return discover_loaded_model(client)
 
     def _acquire_startup_lock(self) -> Any:
         self._lock_path.parent.mkdir(parents=True, exist_ok=True)

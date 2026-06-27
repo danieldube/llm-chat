@@ -11,7 +11,7 @@ from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
-from llm_chat.cli import parse_args, run
+from llm_chat.cli import DEFAULT_MODEL, parse_args, run
 from llm_chat.errors import ChatCliError
 from llm_chat.history import ChatHistoryRepository
 from llm_chat.server import SlotInfo, SlotInventory
@@ -570,6 +570,125 @@ class CliValidationTests(unittest.TestCase):
 
             self.assertEqual(exit_code, 0)
             self.assertEqual(chat_session_cls.call_args.kwargs["context_max_tokens"], 7000)
+
+    def test_local_mode_uses_running_server_model_when_unspecified(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            system_prompt = root / "system_prompt.txt"
+            profile = root / "character_profile.txt"
+            generation = root / "generation_params.json"
+            history_dir = root / "chats"
+
+            system_prompt.write_text("You are helpful", encoding="utf-8")
+            profile.write_text("Name: Alice\nRole: Assistant", encoding="utf-8")
+            generation.write_text(
+                json.dumps(
+                    {
+                        "temperature": 0.8,
+                        "top_p": 0.9,
+                        "min_p": 0.05,
+                        "repeat_penalty": 1.1,
+                        "presence_penalty": 0.0,
+                        "frequency_penalty": 0.0,
+                        "max_tokens": 128,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            with (
+                patch(
+                    "llm_chat.cli.discover_loaded_model",
+                    return_value="/workspace/models/running.gguf",
+                ) as model_discovery,
+                patch("llm_chat.cli.SharedLlamaServerGuard") as guard_cls,
+                self.assertRaises(ChatCliError),
+            ):
+                guard_cls.return_value.ensure_server_running.side_effect = ChatCliError(
+                    "startup failed for test"
+                )
+                run(
+                    [
+                        "--host",
+                        "127.0.0.1",
+                        "--port",
+                        "8000",
+                        "--llama-cpp-path",
+                        str(root / "missing-llama-cpp"),
+                        "--system-prompt",
+                        str(system_prompt),
+                        "--character-profile",
+                        str(profile),
+                        "--generation-params",
+                        str(generation),
+                        "--chat-history-dir",
+                        str(history_dir),
+                        "--chat-id",
+                        "new",
+                    ]
+                )
+
+            model_discovery.assert_called_once()
+            server_options = guard_cls.call_args[0][0]
+            self.assertEqual(server_options.model, "/workspace/models/running.gguf")
+
+    def test_local_mode_falls_back_to_default_model_when_no_running_server_model(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            system_prompt = root / "system_prompt.txt"
+            profile = root / "character_profile.txt"
+            generation = root / "generation_params.json"
+            history_dir = root / "chats"
+
+            system_prompt.write_text("You are helpful", encoding="utf-8")
+            profile.write_text("Name: Alice\nRole: Assistant", encoding="utf-8")
+            generation.write_text(
+                json.dumps(
+                    {
+                        "temperature": 0.8,
+                        "top_p": 0.9,
+                        "min_p": 0.05,
+                        "repeat_penalty": 1.1,
+                        "presence_penalty": 0.0,
+                        "frequency_penalty": 0.0,
+                        "max_tokens": 128,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            with (
+                patch("llm_chat.cli.discover_loaded_model", return_value=None) as model_discovery,
+                patch("llm_chat.cli.SharedLlamaServerGuard") as guard_cls,
+                self.assertRaises(ChatCliError),
+            ):
+                guard_cls.return_value.ensure_server_running.side_effect = ChatCliError(
+                    "startup failed for test"
+                )
+                run(
+                    [
+                        "--host",
+                        "127.0.0.1",
+                        "--port",
+                        "8000",
+                        "--llama-cpp-path",
+                        str(root / "missing-llama-cpp"),
+                        "--system-prompt",
+                        str(system_prompt),
+                        "--character-profile",
+                        str(profile),
+                        "--generation-params",
+                        str(generation),
+                        "--chat-history-dir",
+                        str(history_dir),
+                        "--chat-id",
+                        "new",
+                    ]
+                )
+
+            model_discovery.assert_called_once()
+            server_options = guard_cls.call_args[0][0]
+            self.assertEqual(server_options.model, DEFAULT_MODEL)
 
 
 if __name__ == "__main__":
