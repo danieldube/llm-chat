@@ -401,24 +401,24 @@ class HttpJsonClient:
 
 
 def discover_remote_context_size(client: HttpJsonClient) -> int:
-    """Fetch context window size from a remote llama-server."""
+    """Fetch context window size from a llama-server endpoint."""
     try:
         props = client.get_json("/props")
     except ChatCliError as error:
         raise ChatCliError(
-            "Could not determine remote context window size",
+            "Could not determine server context window size",
             hints=[
                 f"Endpoint error: {error.message}",
-                "Verify the remote server exposes /props",
+                "Verify the server exposes /props",
                 "Or pass --ctx-size explicitly to override automatic detection",
-                "Check remote connectivity and try again",
+                "Check endpoint connectivity and try again",
             ],
         ) from error
 
     n_ctx = _extract_context_size_from_props(props)
     if n_ctx is None:
         raise ChatCliError(
-            "Remote server did not report a valid context window size",
+            "Server did not report a valid context window size",
             hints=[
                 "Verify /props includes n_ctx or default_generation_settings.n_ctx",
                 "Or pass --ctx-size explicitly to continue",

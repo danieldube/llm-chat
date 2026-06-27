@@ -7,6 +7,7 @@ import argparse
 import os
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 
 from llm_chat.assets import GenerationSettings, load_roleplay_assets
@@ -199,7 +200,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help=(
             "Hard token budget for prompt context (system/profile/summary/history). "
-            "Default scales with --ctx-size "
+            "Default scales with the detected server context window "
+            "(or --ctx-size override) "
             f"(base: {DEFAULT_CONTEXT_MAX_TOKENS} at ctx-size {DEFAULT_CTX_SIZE})"
         ),
     )
@@ -358,7 +360,7 @@ def run(argv: list[str] | None = None) -> int:
             ctx_size = args.ctx_size if args.ctx_size is not None else DEFAULT_CTX_SIZE
             context_max_tokens = args.context_max_tokens
 
-            if args.model is None or (is_remote_host and args.ctx_size is None):
+            if args.model is None:
                 discovery_options = ServerOptions(
                     llama_cpp_path=args.llama_cpp_path,
                     host=args.host,
@@ -388,19 +390,8 @@ def run(argv: list[str] | None = None) -> int:
                                 f"falling back to default model: {model}"
                             )
 
-                if is_remote_host and args.ctx_size is None:
-                    ctx_size = discover_remote_context_size(discovery_client)
-                    log_step(f"Remote context window detected: {ctx_size}")
-
             if model is None:
                 model = DEFAULT_MODEL
-
-            if context_max_tokens is None:
-                context_max_tokens = derive_context_max_tokens(ctx_size)
-                log_step(
-                    "Context budget set from context window: "
-                    f"context_max_tokens={context_max_tokens}, ctx_size={ctx_size}"
-                )
 
             log_step(f"Configuring server: {args.host}:{args.port} with {model}")
             server_options = ServerOptions(
@@ -442,6 +433,30 @@ def run(argv: list[str] | None = None) -> int:
             base_client = HttpJsonClient(
                 server_options.base_url, timeout_seconds=args.request_timeout
             )
+
+            # Keep local/remote behavior aligned: resolve context window from live server
+            # whenever --ctx-size is omitted. In local mode this happens after startup checks,
+            # so a missing local process can be started first.
+            if args.ctx_size is None:
+                detected_ctx_size = discover_remote_context_size(base_client)
+                if detected_ctx_size != ctx_size:
+                    log_step(
+                        "Server context window detected: "
+                        f"ctx_size={detected_ctx_size} (previous configured ctx_size={ctx_size})"
+                    )
+                else:
+                    log_step(f"Server context window detected: ctx_size={detected_ctx_size}")
+                ctx_size = detected_ctx_size
+                server_options = replace(server_options, ctx_size=ctx_size)
+                server_guard = SharedLlamaServerGuard(server_options, generation_settings)
+
+            if context_max_tokens is None:
+                context_max_tokens = derive_context_max_tokens(ctx_size)
+                log_step(
+                    "Context budget set from context window: "
+                    f"context_max_tokens={context_max_tokens}, ctx_size={ctx_size}"
+                )
+
             client = ManagedServerClient(base_client, server_guard)
             token_counter = LlamaCppTokenCounter(client)
 

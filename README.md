@@ -112,6 +112,11 @@ llm-chat --context-keep-recent-messages 8         # Required recent turns to pre
 llm-chat --context-reduction-threshold-ratio 0.85 # Start reducing before hard limit
 ```
 
+- If `--ctx-size` is omitted, `llm-chat` discovers the live server context window (`n_ctx` from `/props`) for both local and remote endpoints.
+- Local mode still starts `llama-server` when needed; after readiness checks, context-window discovery follows the same path as remote mode.
+- If `--context-max-tokens` is omitted, it is derived from the detected context window.
+- Use `--ctx-size` to override auto-discovery explicitly.
+- If the server does not expose usable `/props` context metadata and `--ctx-size` is omitted, startup fails with an actionable configuration error.
 - `--context-reduction-threshold-ratio` is evaluated against `--context-max-tokens`.
 - Example: `3000 * 0.85 = 2550`; reduction starts once prompt context exceeds 2550 tokens.
 - `1.0` keeps legacy behavior (reduce only when needed near hard context ceiling).

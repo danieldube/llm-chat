@@ -4,4 +4,5 @@
 - [0002 - Summary Generation Is Not Token-Capped](0002-summary-not-token-capped.md)
 - [0003 - Cached Token Estimates For Recent-Window Selection](0003-cached-token-estimates-for-recent-window.md)
 - [0004 - Local Default Model Follows Running Server](0004-local-default-model-follows-running-server.md)
+- [0005 - Context Window Auto-Discovery After Server Readiness](0005-context-window-auto-discovery-after-server-ready.md)
 

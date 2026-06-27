@@ -220,6 +220,8 @@ class CliValidationTests(unittest.TestCase):
                         str(profile),
                         "--generation-params",
                         str(generation),
+                        "--ctx-size",
+                        "4096",
                         "--chat-history-dir",
                         str(history_dir),
                         "--chat-id",
@@ -292,6 +294,8 @@ class CliValidationTests(unittest.TestCase):
                         str(profile),
                         "--generation-params",
                         str(generation),
+                        "--ctx-size",
+                        "4096",
                         "--chat-history-dir",
                         str(history_dir),
                         "--chat-id",
@@ -355,6 +359,8 @@ class CliValidationTests(unittest.TestCase):
                         str(profile),
                         "--generation-params",
                         str(generation),
+                        "--ctx-size",
+                        "4096",
                         "--chat-history-dir",
                         str(history_dir),
                         "--chat-id",
@@ -398,6 +404,8 @@ class CliValidationTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
+            unsupported_slots = SlotInventory(supported=False, slots=[], reason="disabled")
+
             with (
                 patch(
                     "llm_chat.cli.discover_remote_default_model",
@@ -407,13 +415,16 @@ class CliValidationTests(unittest.TestCase):
                     "llm_chat.cli.discover_remote_context_size",
                     return_value=8192,
                 ) as ctx_discovery,
-                patch("llm_chat.cli.SharedLlamaServerGuard") as guard_cls,
-                self.assertRaises(ChatCliError),
+                patch(
+                    "llm_chat.cli.SharedLlamaServerGuard.ensure_server_running",
+                    return_value="reused",
+                ),
+                patch("llm_chat.cli.discover_server_slots", return_value=unsupported_slots),
+                patch("llm_chat.cli.ChatSession", autospec=True) as chat_session_cls,
+                patch("llm_chat.cli.time.sleep", return_value=None),
             ):
-                guard_cls.return_value.ensure_server_running.side_effect = ChatCliError(
-                    "startup failed for test"
-                )
-                run(
+                chat_session_cls.return_value.run.return_value = None
+                exit_code = run(
                     [
                         "--host",
                         "https://example.com",
@@ -434,11 +445,11 @@ class CliValidationTests(unittest.TestCase):
                     ]
                 )
 
+            self.assertEqual(exit_code, 0)
             model_discovery.assert_called_once()
             ctx_discovery.assert_called_once()
-            server_options = guard_cls.call_args[0][0]
-            self.assertEqual(server_options.model, "/workspace/models/only.gguf")
-            self.assertEqual(server_options.ctx_size, 8192)
+            session_kwargs = chat_session_cls.call_args.kwargs
+            self.assertEqual(session_kwargs["context_max_tokens"], 7000)
 
     def test_remote_mode_skips_auto_discovery_when_model_and_ctx_are_overridden(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -689,6 +700,69 @@ class CliValidationTests(unittest.TestCase):
             model_discovery.assert_called_once()
             server_options = guard_cls.call_args[0][0]
             self.assertEqual(server_options.model, DEFAULT_MODEL)
+
+    def test_local_mode_auto_discovers_ctx_size_when_unspecified(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            system_prompt = root / "system_prompt.txt"
+            profile = root / "character_profile.txt"
+            generation = root / "generation_params.json"
+            history_dir = root / "chats"
+
+            system_prompt.write_text("You are helpful", encoding="utf-8")
+            profile.write_text("Name: Alice\nRole: Assistant", encoding="utf-8")
+            generation.write_text(
+                json.dumps(
+                    {
+                        "temperature": 0.8,
+                        "top_p": 0.9,
+                        "min_p": 0.05,
+                        "repeat_penalty": 1.1,
+                        "presence_penalty": 0.0,
+                        "frequency_penalty": 0.0,
+                        "max_tokens": 128,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            unsupported_slots = SlotInventory(supported=False, slots=[], reason="disabled")
+
+            with (
+                patch("llm_chat.cli.discover_loaded_model", return_value=DEFAULT_MODEL),
+                patch("llm_chat.cli.discover_remote_context_size", return_value=16384),
+                patch(
+                    "llm_chat.cli.SharedLlamaServerGuard.ensure_server_running",
+                    return_value="reused",
+                ),
+                patch("llm_chat.cli.discover_server_slots", return_value=unsupported_slots),
+                patch("llm_chat.cli.ChatSession", autospec=True) as chat_session_cls,
+                patch("llm_chat.cli.time.sleep", return_value=None),
+            ):
+                chat_session_cls.return_value.run.return_value = None
+                exit_code = run(
+                    [
+                        "--host",
+                        "127.0.0.1",
+                        "--port",
+                        "8000",
+                        "--llama-cpp-path",
+                        str(root / "missing-llama-cpp"),
+                        "--system-prompt",
+                        str(system_prompt),
+                        "--character-profile",
+                        str(profile),
+                        "--generation-params",
+                        str(generation),
+                        "--chat-history-dir",
+                        str(history_dir),
+                        "--chat-id",
+                        "new",
+                    ]
+                )
+
+            self.assertEqual(exit_code, 0)
+            self.assertEqual(chat_session_cls.call_args.kwargs["context_max_tokens"], 14000)
 
 
 if __name__ == "__main__":
