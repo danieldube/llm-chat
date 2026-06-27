@@ -31,9 +31,9 @@ DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8080
 DEFAULT_MODEL = "bartowski/dolphin-2.9.4-llama3.1-8b-GGUF:Q4_K_M"
 DEFAULT_CTX_SIZE = 4096
-DEFAULT_THREADS = 4
-DEFAULT_THREADS_BATCH = 4
-DEFAULT_TIMEOUT_SECONDS = 180.0
+DEFAULT_THREADS = 8
+DEFAULT_THREADS_BATCH = 6
+DEFAULT_TIMEOUT_SECONDS = 360.0
 DEFAULT_REQUEST_TIMEOUT_SECONDS = 600.0
 DEFAULT_SYSTEM_PROMPT_PATH = Path("roleplay/system_prompt.txt")
 DEFAULT_CHARACTER_PROFILE_PATH = Path("roleplay/character_profile.txt")
@@ -45,7 +45,7 @@ DEFAULT_CHAT_HISTORY_DIR = Path("generated/chats")
 DEFAULT_LOG_PATH = Path("generated/llama-server.log")
 DEFAULT_MEMORY_TOP_K = 5
 DEFAULT_MEMORY_MAX_TOKENS = 800
-DEFAULT_CONTEXT_MAX_TOKENS = 3000
+DEFAULT_CONTEXT_MAX_TOKENS = 3500
 DEFAULT_CONTEXT_KEEP_RECENT_MESSAGES = 8
 DEFAULT_CONTEXT_REDUCTION_THRESHOLD_RATIO = 1.0
 
@@ -460,6 +460,7 @@ def run(argv: list[str] | None = None) -> int:
 
 def entrypoint() -> int:
     """Main entry point for CLI."""
+
     try:
         return run()
     except ChatCliError as error:

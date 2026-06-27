@@ -21,6 +21,7 @@ Keep only information that may matter later:
 - important events
 
 Do not include irrelevant small talk.
+Keep details which likely influence the future conversation turns.
 Do not invent facts.
 Preserve names, relationships, and concrete details.
 Never use "Assistant" in summaries. Use the active character name or "the character".
@@ -33,17 +34,21 @@ New conversation turns:
 
 Return an updated summary in this format:
 
-# Conversation Summary
+# Conversation Summary (max. 3 bullet points)
 - ...
+...
 
-# Open Threads
+# Open Threads (max. 3 bullet points)
 - ...
+...
 
-# Characters Emotional State
+# Characters Emotional State (max. 3 bullet points)
 - ...
+...
 
-# Stable Facts
+# Stable Facts (max. 3 bullet points)
 - ...
+...
 """
 
 
