@@ -20,6 +20,8 @@ from llm_chat.server import (
     ServerOptions,
     SharedLlamaServerGuard,
     SlotReservationHandle,
+    discover_remote_context_size,
+    discover_remote_default_model,
     discover_server_slots,
     reserve_slot_for_session,
 )
@@ -48,6 +50,11 @@ DEFAULT_MEMORY_MAX_TOKENS = 800
 DEFAULT_CONTEXT_MAX_TOKENS = 3500
 DEFAULT_CONTEXT_KEEP_RECENT_MESSAGES = 8
 DEFAULT_CONTEXT_REDUCTION_THRESHOLD_RATIO = 1.0
+
+
+def derive_context_max_tokens(ctx_size: int) -> int:
+    """Derive prompt budget from server context window when not explicitly configured."""
+    return max(1, (ctx_size * DEFAULT_CONTEXT_MAX_TOKENS) // DEFAULT_CTX_SIZE)
 
 
 def positive_int(value: str) -> int:
@@ -96,13 +103,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--model",
-        default=DEFAULT_MODEL,
+        default=None,
         help="Model reference passed to llama-server",
     )
     parser.add_argument(
         "--ctx-size",
         type=positive_int,
-        default=DEFAULT_CTX_SIZE,
+        default=None,
         help=f"Context size for llama-server (default: {DEFAULT_CTX_SIZE})",
     )
     parser.add_argument(
@@ -188,10 +195,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--context-max-tokens",
         type=positive_int,
-        default=DEFAULT_CONTEXT_MAX_TOKENS,
+        default=None,
         help=(
-            "Hard token budget for prompt context (system/profile/summary/history) "
-            f"(default: {DEFAULT_CONTEXT_MAX_TOKENS})"
+            "Hard token budget for prompt context (system/profile/summary/history). "
+            "Default scales with --ctx-size "
+            f"(base: {DEFAULT_CONTEXT_MAX_TOKENS} at ctx-size {DEFAULT_CTX_SIZE})"
         ),
     )
     parser.add_argument(
@@ -344,13 +352,47 @@ def run(argv: list[str] | None = None) -> int:
             initial_summary = chat_state.conversation_summary
 
         with step_timing.step("startup.configure_server"):
-            log_step(f"Configuring server: {args.host}:{args.port} with {args.model}")
+            is_remote_host = args.host.startswith("http://") or args.host.startswith("https://")
+            model = args.model if args.model is not None else DEFAULT_MODEL
+            ctx_size = args.ctx_size if args.ctx_size is not None else DEFAULT_CTX_SIZE
+            context_max_tokens = args.context_max_tokens
+
+            if is_remote_host and (args.model is None or args.ctx_size is None):
+                discovery_options = ServerOptions(
+                    llama_cpp_path=args.llama_cpp_path,
+                    host=args.host,
+                    port=args.port,
+                    model=model,
+                    ctx_size=ctx_size,
+                    threads=args.threads,
+                    threads_batch=args.threads_batch,
+                    startup_timeout_seconds=args.startup_timeout,
+                    log_path=args.log_file,
+                )
+                discovery_client = HttpJsonClient(discovery_options.base_url, timeout_seconds=5.0)
+
+                if args.model is None:
+                    model = discover_remote_default_model(discovery_client)
+                    log_step(f"Remote default model selected: {model}")
+
+                if args.ctx_size is None:
+                    ctx_size = discover_remote_context_size(discovery_client)
+                    log_step(f"Remote context window detected: {ctx_size}")
+
+            if context_max_tokens is None:
+                context_max_tokens = derive_context_max_tokens(ctx_size)
+                log_step(
+                    "Context budget set from context window: "
+                    f"context_max_tokens={context_max_tokens}, ctx_size={ctx_size}"
+                )
+
+            log_step(f"Configuring server: {args.host}:{args.port} with {model}")
             server_options = ServerOptions(
                 llama_cpp_path=args.llama_cpp_path,
                 host=args.host,
                 port=args.port,
-                model=args.model,
-                ctx_size=args.ctx_size,
+                model=model,
+                ctx_size=ctx_size,
                 threads=args.threads,
                 threads_batch=args.threads_batch,
                 startup_timeout_seconds=args.startup_timeout,
@@ -360,16 +402,22 @@ def run(argv: list[str] | None = None) -> int:
         with step_timing.step("startup.ensure_server_running"):
             log_step(f"Ensuring llama-server is available (logging to {args.log_file})")
             if verbose:
-                command = [
-                    str(server_options.executable_path),
-                    "-hf",
-                    server_options.model,
-                    "--host",
-                    server_options.host,
-                    "--port",
-                    str(server_options.port),
-                ]
-                debug_log(f"[*] Command: {' '.join(command[:5])} ...")
+                if server_options.is_remote:
+                    debug_log(
+                        "[*] Remote mode: using configured endpoint "
+                        f"{server_options.base_url} (no local llama-server launch)"
+                    )
+                else:
+                    command = [
+                        str(server_options.executable_path),
+                        "-hf",
+                        server_options.model,
+                        "--host",
+                        server_options.host,
+                        "--port",
+                        str(server_options.port),
+                    ]
+                    debug_log(f"[*] Command: {' '.join(command[:5])} ...")
 
             server_guard = SharedLlamaServerGuard(server_options, generation_settings)
             server_status = server_guard.ensure_server_running()
@@ -424,7 +472,7 @@ def run(argv: list[str] | None = None) -> int:
             initial_messages=initial_messages,
             initial_summary=initial_summary,
             chat_lock=chat_lock,
-            context_max_tokens=args.context_max_tokens,
+            context_max_tokens=context_max_tokens,
             context_reduction_threshold_ratio=args.context_reduction_threshold_ratio,
             context_keep_recent_messages=args.context_keep_recent_messages,
             slot_id=selected_slot_id,

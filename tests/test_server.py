@@ -10,9 +10,12 @@ from unittest.mock import MagicMock, patch
 from llm_chat.assets import GenerationSettings
 from llm_chat.errors import ChatCliError
 from llm_chat.server import (
+    HttpJsonClient,
     ManagedServerClient,
     ServerOptions,
     SharedLlamaServerGuard,
+    discover_remote_context_size,
+    discover_remote_default_model,
     discover_server_slots,
     reserve_slot_for_session,
 )
@@ -28,6 +31,22 @@ class SharedLlamaServerGuardTests(unittest.TestCase):
             host="127.0.0.1",
             port=8080,
             model=model,
+            ctx_size=4096,
+            threads=4,
+            threads_batch=4,
+            startup_timeout_seconds=5.0,
+            log_path=root / "generated" / "llama-server.log",
+        )
+
+    def _remote_server_options(
+        self, tmp_dir: str, host: str = "https://example.com", port: int = 8000
+    ) -> ServerOptions:
+        root = Path(tmp_dir)
+        return ServerOptions(
+            llama_cpp_path=root,
+            host=host,
+            port=port,
+            model="repo/model:Q4",
             ctx_size=4096,
             threads=4,
             threads_batch=4,
@@ -65,6 +84,54 @@ class SharedLlamaServerGuardTests(unittest.TestCase):
 
             start_mock.assert_not_called()
             self.assertEqual(status, "reused")
+
+    def test_remote_base_url_keeps_scheme_default_port_when_url_has_no_port(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            options = self._remote_server_options(
+                tmp_dir,
+                host="https://mw0fznrc45gmqx-8000.proxy.runpod.net",
+                port=8000,
+            )
+            self.assertTrue(options.is_remote)
+            self.assertEqual(
+                options.base_url,
+                "https://mw0fznrc45gmqx-8000.proxy.runpod.net",
+            )
+
+    def test_remote_base_url_preserves_explicit_url_port(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            options = self._remote_server_options(
+                tmp_dir,
+                host="https://example.com:8443",
+                port=8000,
+            )
+            self.assertTrue(options.is_remote)
+            self.assertEqual(options.base_url, "https://example.com:8443")
+
+    def test_remote_mode_does_not_start_local_server_when_unreachable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            guard = SharedLlamaServerGuard(
+                self._remote_server_options(tmp_dir), self._generation_settings()
+            )
+            fake_lock = MagicMock()
+            fake_lock.__enter__ = MagicMock(return_value=fake_lock)
+            fake_lock.__exit__ = MagicMock(return_value=None)
+
+            with (
+                patch.object(guard, "_acquire_startup_lock", return_value=fake_lock),
+                patch.object(guard, "_is_server_ready", return_value=False),
+                patch.object(guard, "_is_server_loading", return_value=False),
+                patch("llm_chat.server.LlamaServerProcess.start") as start_mock,
+                self.assertRaises(ChatCliError) as ctx,
+            ):
+                guard.ensure_server_running()
+
+            start_mock.assert_not_called()
+            self.assertIn("Remote llama-server is not reachable", ctx.exception.message)
+            self.assertIn(
+                "will not start a local llama-server process",
+                " ".join(ctx.exception.hints or []),
+            )
 
     def test_fails_when_running_server_model_differs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -324,6 +391,112 @@ class SlotInventoryTests(unittest.TestCase):
             reserve_slot_for_session(inventory, Path(tmp_dir) / "slot-locks")
 
         self.assertIn("All llama-server slots are currently in use", ctx.exception.message)
+
+
+class RemoteDefaultsDiscoveryTests(unittest.TestCase):
+    """Verify remote model and context auto-discovery behavior."""
+
+    class _PayloadClient:
+        def __init__(self, payloads: dict[str, object]) -> None:
+            self._payloads = payloads
+
+        def get_json(self, path: str) -> object:
+            if path not in self._payloads:
+                raise ChatCliError(f"GET {path} failed with HTTP 404: not found")
+            return self._payloads[path]
+
+    def test_discover_remote_context_size_reads_n_ctx_from_props(self) -> None:
+        client = self._PayloadClient(
+            {
+                "/props": {
+                    "default_generation_settings": {"n_ctx": 8192},
+                    "n_ctx": 4096,
+                }
+            }
+        )
+
+        self.assertEqual(discover_remote_context_size(client), 4096)
+
+    def test_discover_remote_default_model_returns_single_model(self) -> None:
+        client = self._PayloadClient(
+            {
+                "/v1/models": {
+                    "data": [
+                        {
+                            "id": "/workspace/models/dolphin.gguf",
+                        }
+                    ]
+                }
+            }
+        )
+
+        self.assertEqual(discover_remote_default_model(client), "/workspace/models/dolphin.gguf")
+
+    def test_discover_remote_default_model_fails_with_multiple_models(self) -> None:
+        client = self._PayloadClient(
+            {
+                "/v1/models": {
+                    "data": [
+                        {"id": "/workspace/models/a.gguf"},
+                        {"id": "/workspace/models/b.gguf"},
+                    ]
+                }
+            }
+        )
+
+        with self.assertRaises(ChatCliError) as ctx:
+            discover_remote_default_model(client)
+
+        self.assertIn("Multiple models are available", ctx.exception.message)
+        self.assertIn("/workspace/models/a.gguf", " ".join(ctx.exception.hints or []))
+        self.assertIn("/workspace/models/b.gguf", " ".join(ctx.exception.hints or []))
+
+
+class HttpJsonClientHeaderTests(unittest.TestCase):
+    """Verify outbound requests include compatibility headers."""
+
+    class _FakeResponse:
+        def __init__(self, body: bytes) -> None:
+            self._body = body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return None
+
+        def read(self) -> bytes:
+            return self._body
+
+        def __iter__(self):
+            return iter(())
+
+    def test_get_json_sends_llm_chat_user_agent(self) -> None:
+        client = HttpJsonClient("https://example.com")
+        captured_user_agent: list[str] = []
+
+        def fake_urlopen(request, timeout):
+            captured_user_agent.append(request.headers.get("User-agent", ""))
+            return self._FakeResponse(b'{"status":"ok"}')
+
+        with patch("llm_chat.server.urlopen", side_effect=fake_urlopen):
+            response = client.get_json("/health")
+
+        self.assertEqual(response, {"status": "ok"})
+        self.assertEqual(captured_user_agent, ["llm-chat/1.0"])
+
+    def test_post_json_stream_sends_llm_chat_user_agent(self) -> None:
+        client = HttpJsonClient("https://example.com")
+        captured_user_agent: list[str] = []
+
+        def fake_urlopen(request, timeout):
+            captured_user_agent.append(request.headers.get("User-agent", ""))
+            return self._FakeResponse(b"")
+
+        with patch("llm_chat.server.urlopen", side_effect=fake_urlopen):
+            list(client.post_json_stream("/v1/chat/completions", {"stream": True}))
+
+        self.assertEqual(captured_user_agent, ["llm-chat/1.0"])
 
 
 if __name__ == "__main__":

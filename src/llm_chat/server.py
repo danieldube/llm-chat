@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Any, Literal
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 from llm_chat.assets import GenerationSettings
@@ -34,7 +35,13 @@ class ServerOptions:
 
     @property
     def base_url(self) -> str:
+        if self.is_remote:
+            return _normalize_remote_base_url(self.host)
         return f"http://{self.host}:{self.port}"
+
+    @property
+    def is_remote(self) -> bool:
+        return self.host.startswith("http://") or self.host.startswith("https://")
 
     @property
     def executable_path(self) -> Path:
@@ -234,6 +241,7 @@ class HttpJsonClient:
     def __init__(self, base_url: str, timeout_seconds: float = 60.0) -> None:
         self._base_url = base_url.rstrip("/")
         self._timeout_seconds = timeout_seconds
+        self._user_agent = "llm-chat/1.0"
         self._last_stream_finish_reason: str | None = None
 
     @property
@@ -256,6 +264,7 @@ class HttpJsonClient:
             headers={
                 "Accept": "text/event-stream, application/json",
                 "Content-Type": "application/json",
+                "User-Agent": self._user_agent,
             },
             data=data,
             method="POST",
@@ -335,6 +344,7 @@ class HttpJsonClient:
     ) -> Any:
         data: bytes | None = None
         headers = {"Accept": "application/json"}
+        headers["User-Agent"] = self._user_agent
         if payload is not None:
             data = json.dumps(payload).encode("utf-8")
             headers["Content-Type"] = "application/json"
@@ -390,6 +400,125 @@ class HttpJsonClient:
             ) from error
 
 
+def discover_remote_context_size(client: HttpJsonClient) -> int:
+    """Fetch context window size from a remote llama-server."""
+    try:
+        props = client.get_json("/props")
+    except ChatCliError as error:
+        raise ChatCliError(
+            "Could not determine remote context window size",
+            hints=[
+                f"Endpoint error: {error.message}",
+                "Verify the remote server exposes /props",
+                "Or pass --ctx-size explicitly to override automatic detection",
+                "Check remote connectivity and try again",
+            ],
+        ) from error
+
+    n_ctx = _extract_context_size_from_props(props)
+    if n_ctx is None:
+        raise ChatCliError(
+            "Remote server did not report a valid context window size",
+            hints=[
+                "Verify /props includes n_ctx or default_generation_settings.n_ctx",
+                "Or pass --ctx-size explicitly to continue",
+                "Check server version compatibility",
+            ],
+        )
+    return n_ctx
+
+
+def discover_remote_default_model(client: HttpJsonClient) -> str:
+    """Select a default remote model when only one model is available."""
+    try:
+        payload = client.get_json("/v1/models")
+    except ChatCliError as error:
+        raise ChatCliError(
+            "Could not determine remote model list",
+            hints=[
+                f"Endpoint error: {error.message}",
+                "Verify the remote server exposes /v1/models",
+                "Or pass --model explicitly to skip auto-detection",
+                "Check remote connectivity and try again",
+            ],
+        ) from error
+
+    models = _extract_model_ids(payload)
+    if not models:
+        raise ChatCliError(
+            "Remote server returned no models",
+            hints=[
+                "Verify a model is loaded on the remote server",
+                "Check /v1/models response format",
+                "Or pass --model explicitly if your endpoint uses a custom format",
+            ],
+        )
+    if len(models) == 1:
+        return models[0]
+
+    available_models = ", ".join(models)
+    raise ChatCliError(
+        "Multiple models are available on the remote server; specify --model",
+        hints=[
+            f"Available models: {available_models}",
+            "Re-run with --model set to one of the values above",
+            "If you expected one model, check remote server model configuration",
+        ],
+    )
+
+
+def _extract_context_size_from_props(payload: Any) -> int | None:
+    """Extract n_ctx from common /props response layouts."""
+    if not isinstance(payload, dict):
+        return None
+
+    top_level = payload.get("n_ctx")
+    if isinstance(top_level, int) and top_level > 0:
+        return top_level
+
+    default_settings = payload.get("default_generation_settings")
+    if isinstance(default_settings, dict):
+        nested = default_settings.get("n_ctx")
+        if isinstance(nested, int) and nested > 0:
+            return nested
+
+    return None
+
+
+def _extract_model_ids(payload: Any) -> list[str]:
+    """Extract model ids from common OpenAI-compatible /v1/models payloads."""
+    candidates: list[str] = []
+
+    def collect(value: Any) -> None:
+        if isinstance(value, dict):
+            model_id = value.get("id")
+            if isinstance(model_id, str) and model_id.strip():
+                candidates.append(model_id.strip())
+            for key in ("model", "name"):
+                raw = value.get(key)
+                if isinstance(raw, str) and raw.strip():
+                    candidates.append(raw.strip())
+
+    if isinstance(payload, dict):
+        for key in ("data", "models"):
+            value = payload.get(key)
+            if isinstance(value, list):
+                for item in value:
+                    collect(item)
+    elif isinstance(payload, list):
+        for item in payload:
+            collect(item)
+
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for item in candidates:
+        if item in seen:
+            continue
+        seen.add(item)
+        deduped.append(item)
+    return deduped
+
+
 def is_llama_server_unreachable(error: ChatCliError) -> bool:
     """Return True when an error indicates the server cannot be reached."""
     return "Cannot reach llama-server" in error.message
@@ -401,6 +530,62 @@ def is_llama_server_loading(error: ChatCliError) -> bool:
     if "get /health failed with http 503" not in message:
         return False
     return "loading model" in message or "unavailable_error" in message
+
+
+def _normalize_remote_base_url(host: str) -> str:
+    """Normalize a remote endpoint URL from --host."""
+    parsed = urlsplit(host)
+    if parsed.scheme not in {"http", "https"}:
+        raise ChatCliError(
+            f"Unsupported URL scheme in --host: {parsed.scheme or '<missing>'}",
+            hints=[
+                "Use a full remote URL like https://example.com",
+                "Supported schemes are http and https",
+                "For local mode, pass a hostname like 127.0.0.1 without a scheme",
+            ],
+        )
+
+    if not parsed.hostname:
+        raise ChatCliError(
+            f"Invalid remote server URL in --host: {host}",
+            hints=[
+                "Provide a valid hostname, for example https://example.com",
+                "Avoid empty hostnames or malformed URLs",
+                "If this is local mode, remove the URL scheme and use a plain host",
+            ],
+        )
+
+    if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+        raise ChatCliError(
+            f"Remote --host must be a base URL without path/query/fragment: {host}",
+            hints=[
+                "Use only scheme + hostname [+ optional port], for example https://example.com",
+                "Keep API paths out of --host; llm-chat appends endpoint paths automatically",
+                "Remove query parameters and URL fragments from --host",
+            ],
+        )
+
+    try:
+        url_port = parsed.port
+    except ValueError as error:
+        raise ChatCliError(
+            f"Invalid port in remote --host URL: {host}",
+            hints=[
+                "Use a numeric port between 1 and 65535",
+                "Or omit the URL port and pass --port separately",
+                "Example: --host https://example.com --port 8000",
+            ],
+        ) from error
+
+    # In remote URL mode, trust the URL authority. If no explicit port is provided,
+    # keep scheme default ports (443 for https, 80 for http).
+    final_port = url_port
+    hostname = parsed.hostname
+    assert hostname is not None
+    host_token = f"[{hostname}]" if ":" in hostname and not hostname.startswith("[") else hostname
+    if final_port is None:
+        return f"{parsed.scheme}://{host_token}"
+    return f"{parsed.scheme}://{host_token}:{final_port}"
 
 
 class SharedLlamaServerGuard:
@@ -429,6 +614,25 @@ class SharedLlamaServerGuard:
                     self._validate_running_model(health_client)
                     return "reused"
                 if loading_state == "timeout":
+                    if self._server_options.is_remote:
+                        raise ChatCliError(
+                            "Remote llama-server did not become ready within startup timeout",
+                            hints=[
+                                (
+                                    "The current configuration points to a remote server, "
+                                    "so llm-chat will not start a local llama-server process"
+                                ),
+                                (
+                                    "Increase --startup-timeout if the remote model "
+                                    "is still loading "
+                                    f"(current: {self._server_options.startup_timeout_seconds}s)"
+                                ),
+                                (
+                                    "Verify remote health endpoint: "
+                                    f"{self._server_options.base_url}/health"
+                                ),
+                            ],
+                        )
                     raise ChatCliError(
                         "A llama-server is already starting up but did not become ready in time",
                         hints=[
@@ -441,6 +645,19 @@ class SharedLlamaServerGuard:
                         ],
                         log_path=self._server_options.log_path,
                     )
+
+            if self._server_options.is_remote:
+                raise ChatCliError(
+                    f"Remote llama-server is not reachable at {self._server_options.base_url}",
+                    hints=[
+                        (
+                            "The current configuration points to a remote server, "
+                            "so llm-chat will not start a local llama-server process"
+                        ),
+                        "Start or fix the remote server, then retry",
+                        f"Verify remote health endpoint: {self._server_options.base_url}/health",
+                    ],
+                )
 
             LlamaServerProcess(self._server_options, self._generation_settings).start()
             return "started"
