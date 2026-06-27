@@ -36,6 +36,22 @@ class _DeterministicTokenCounter:
         )
 
 
+class _CountingTokenCounter(_DeterministicTokenCounter):
+    """Deterministic token counter that records message-token counting calls."""
+
+    def __init__(self) -> None:
+        self.message_count_calls = 0
+
+    def count_message_tokens(
+        self, messages: list[dict[str, str]], *, add_generation_prompt: bool
+    ) -> int:
+        self.message_count_calls += 1
+        return super().count_message_tokens(
+            messages,
+            add_generation_prompt=add_generation_prompt,
+        )
+
+
 class ChatStreamingTests(unittest.TestCase):
     """Verify streaming terminal behavior for assistant responses."""
 
@@ -1109,6 +1125,45 @@ class ChatSessionHelperTests(unittest.TestCase):
         self.assertEqual(FakeSpinner.last_instance.prefix, "Context> compressing")
         self.assertEqual(FakeSpinner.last_instance.start_calls, 1)
         self.assertEqual(FakeSpinner.last_instance.stop_calls, [True])
+
+    def test_select_recent_messages_reuses_cached_message_token_estimates(self) -> None:
+        class MockClient(HttpJsonClient):
+            def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any:
+                return iter(())
+
+            def post_json(self, path: str, payload: dict[str, Any]) -> Any:
+                return {"choices": [{"message": {"content": "reply"}}]}
+
+        counting_counter = _CountingTokenCounter()
+        session = ChatSession(
+            self.assets,
+            self.settings,
+            MockClient("http://localhost:8080"),
+            context_max_tokens=50_000,
+            context_keep_recent_messages=8,
+            token_counter=counting_counter,
+        )
+        session._messages = [
+            {
+                "role": "user" if index % 2 == 0 else "assistant",
+                "content": f"message-{index}-" + ("detail " * 10),
+            }
+            for index in range(30)
+        ]
+
+        selected_first, _tokens_first, _remaining_first, _cut_first = (
+            session._select_recent_messages(session._assets.combined_system_message)
+        )
+        first_pass_calls = counting_counter.message_count_calls
+
+        selected_second, _tokens_second, _remaining_second, _cut_second = (
+            session._select_recent_messages(session._assets.combined_system_message)
+        )
+        second_pass_increment = counting_counter.message_count_calls - first_pass_calls
+
+        self.assertEqual(len(selected_first), len(selected_second))
+        self.assertEqual(selected_first, selected_second)
+        self.assertLessEqual(second_pass_increment, 3)
 
 
 if __name__ == "__main__":

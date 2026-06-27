@@ -99,6 +99,7 @@ Error messages include suggestions and log file locations. Common issues:
 - The required state must fit together: system prompt, character profile, rolling summary, and recent turns.
 - Reduction uses explicit history slicing: summarize `messages[:-keep_recent]`, keep `messages[-keep_recent:]` in the live request window.
 - Summary updates always use the prior rolling summary plus all reducible turns (not a smaller tail sample).
+- Recent-window selection uses cached per-message token estimates for faster scans, then re-validates the boundary with exact prompt token counts.
 - If that required state does not fit, chat exits with a configuration error instead of truncating or omitting required context.
 - A startup preflight validates the required state budget before the first interactive turn.
 - With `--verbose`, inspect `generated/context-reduction-*.md`, `generated/context-window-*.md`, and `generated/count-tokens-*.md`.

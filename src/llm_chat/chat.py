@@ -89,6 +89,7 @@ class ChatSession:
         self._context_snapshot_index = 0
         self._context_reduction_index = 0
         self._token_count_index = 0
+        self._message_token_estimate_cache: dict[tuple[str, str], int] = {}
 
     def run(self) -> None:
         """Run interactive chat loop."""
@@ -598,8 +599,9 @@ class ChatSession:
 
     def _select_recent_messages_with_debug(self, system_message: str) -> list[dict[str, str]]:
         """Select recent messages and log resulting token/budget counters."""
-        selected_recent, remaining_budget, cut_index = self._select_recent_messages(system_message)
-        selected_recent_tokens = self._prompt_token_cost(system_message, selected_recent)
+        selected_recent, selected_recent_tokens, remaining_budget, cut_index = (
+            self._select_recent_messages(system_message)
+        )
         self._debug(
             "Recent-window selection: "
             f"selected_messages={len(selected_recent)}, selected_tokens={selected_recent_tokens}, "
@@ -887,30 +889,89 @@ class ChatSession:
 
         reduction_path.write_text("\n".join(lines), encoding="utf-8")
 
-    def _select_recent_messages(self, system_message: str) -> tuple[list[dict[str, str]], int, int]:
-        """Select the newest messages within budget, always keeping a minimum tail window."""
+    def _select_recent_messages(
+        self, system_message: str
+    ) -> tuple[list[dict[str, str]], int, int, int]:
+        """Select newest messages quickly, then validate exact fit near the budget boundary."""
         if self._context_max_tokens is None:
-            return list(self._messages), 0, 0
+            selected = list(self._messages)
+            used_tokens = self._prompt_token_cost(system_message, selected)
+            return selected, used_tokens, 0, 0
         if not self._messages:
-            return [], self._context_max_tokens, 0
+            used_tokens = self._prompt_token_cost(system_message, [])
+            return [], used_tokens, max(0, self._context_max_tokens - used_tokens), 0
 
         total_messages = len(self._messages)
         forced_keep = min(self._context_keep_recent_messages, total_messages)
         cutoff = total_messages - forced_keep
-        selected: list[dict[str, str]] = list(self._messages[cutoff:])
+        selected = list(self._messages[cutoff:])
+        system_tokens = self._prompt_token_cost(system_message, [])
+        estimated_selected_tokens = system_tokens + self._estimated_messages_token_cost(selected)
         cut_index = cutoff
+
+        while cut_index > 0:
+            candidate = self._messages[cut_index - 1]
+            candidate_estimated_tokens = (
+                estimated_selected_tokens + self._cached_message_token_estimate(candidate)
+            )
+            if candidate_estimated_tokens > self._context_max_tokens:
+                break
+            selected = [candidate, *selected]
+            estimated_selected_tokens = candidate_estimated_tokens
+            cut_index -= 1
+
+        selected, used_tokens, cut_index = self._refine_recent_window_with_exact_counts(
+            system_message=system_message,
+            selected=selected,
+            cut_index=cut_index,
+            cutoff=cutoff,
+        )
+        return selected, used_tokens, max(0, self._context_max_tokens - used_tokens), cut_index
+
+    def _cached_message_token_estimate(self, message: dict[str, str]) -> int:
+        """Return cached per-message token estimate for fast recent-window scans."""
+        key = (message.get("role", ""), message.get("content", ""))
+        cached = self._message_token_estimate_cache.get(key)
+        if cached is not None:
+            return cached
+        token_count = self._message_token_cost({"role": key[0], "content": key[1]})
+        self._message_token_estimate_cache[key] = token_count
+        return token_count
+
+    def _estimated_messages_token_cost(self, messages: list[dict[str, str]]) -> int:
+        """Estimate message token cost from cached per-message counts."""
+        return sum(self._cached_message_token_estimate(message) for message in messages)
+
+    def _refine_recent_window_with_exact_counts(
+        self,
+        *,
+        system_message: str,
+        selected: list[dict[str, str]],
+        cut_index: int,
+        cutoff: int,
+    ) -> tuple[list[dict[str, str]], int, int]:
+        """Reconcile estimated selection against exact prompt counts near the budget boundary."""
+        exact_tokens = self._prompt_token_cost(system_message, selected)
+        context_max_tokens = self._context_max_tokens
+        if context_max_tokens is None:
+            return selected, exact_tokens, cut_index
+
+        while exact_tokens > context_max_tokens and cut_index < cutoff:
+            selected = selected[1:]
+            cut_index += 1
+            exact_tokens = self._prompt_token_cost(system_message, selected)
 
         while cut_index > 0:
             candidate = self._messages[cut_index - 1]
             candidate_selected = [candidate, *selected]
             candidate_tokens = self._prompt_token_cost(system_message, candidate_selected)
-            if candidate_tokens > self._context_max_tokens:
+            if candidate_tokens > context_max_tokens:
                 break
             selected = candidate_selected
+            exact_tokens = candidate_tokens
             cut_index -= 1
 
-        used_tokens = self._prompt_token_cost(system_message, selected)
-        return selected, max(0, self._context_max_tokens - used_tokens), cut_index
+        return selected, exact_tokens, cut_index
 
     def _debug_preview(self, text: str, max_chars: int = 80) -> str:
         """Return a compact one-line preview for debug traces."""
