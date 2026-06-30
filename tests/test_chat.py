@@ -153,6 +153,88 @@ class ChatStreamingTests(unittest.TestCase):
 
         self.assertEqual(render_calls, 1)
 
+    def test_run_keeps_one_blank_line_between_turns(self) -> None:
+        class MockClient(HttpJsonClient):
+            def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any:
+                yield "Hello"
+
+            def post_json(self, path: str, payload: dict[str, Any]) -> Any:
+                return {"choices": [{"message": {"content": "Hello"}}]}
+
+        session = ChatSession(
+            self.assets,
+            self.settings,
+            MockClient("http://localhost:8080"),
+            token_counter=self.token_counter,
+        )
+
+        answers = iter(["hi", "/quit"])
+
+        def fake_input(prompt: str) -> str:
+            value = next(answers)
+            # Mirror terminal echo so spacing checks can assert full turn boundaries.
+            print(f"{prompt}{value}")
+            return value
+
+        stream = io.StringIO()
+        with patch("builtins.input", side_effect=fake_input), redirect_stdout(stream):
+            session.run()
+
+        self.assertIn("You> hi\n\nAlice> Hello\n\nYou> /quit", stream.getvalue())
+
+    def test_slash_command_regenerates_last_assistant_reply(self) -> None:
+        class MockClient(HttpJsonClient):
+            def __init__(self, base_url: str) -> None:
+                super().__init__(base_url)
+                self._replies = iter(["First", "Second"])
+
+            def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any:
+                yield next(self._replies)
+
+            def post_json(self, path: str, payload: dict[str, Any]) -> Any:
+                return {"choices": [{"message": {"content": "unused"}}]}
+
+        session = ChatSession(
+            self.assets,
+            self.settings,
+            MockClient("http://localhost:8080"),
+            token_counter=self.token_counter,
+        )
+
+        with (
+            patch("builtins.input", side_effect=["hi", "/", "/quit"]),
+            redirect_stdout(io.StringIO()),
+        ):
+            session.run()
+
+        self.assertEqual(len(session._messages), 2)
+        self.assertEqual(session._messages[0], {"role": "user", "content": "hi"})
+        self.assertEqual(session._messages[1], {"role": "assistant", "content": "Second"})
+
+    def test_slash_command_without_previous_reply_prints_hint(self) -> None:
+        class MockClient(HttpJsonClient):
+            def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any:
+                return iter(())
+
+            def post_json(self, path: str, payload: dict[str, Any]) -> Any:
+                return {"choices": [{"message": {"content": "unused"}}]}
+
+        session = ChatSession(
+            self.assets,
+            self.settings,
+            MockClient("http://localhost:8080"),
+            token_counter=self.token_counter,
+        )
+
+        output = io.StringIO()
+        with (
+            patch("builtins.input", side_effect=["/", "/quit"]),
+            redirect_stdout(output),
+        ):
+            session.run()
+
+        self.assertIn("Nothing to regenerate yet. Send a message first.", output.getvalue())
+
     def test_run_raises_chat_cli_error_when_terminal_input_decode_fails(self) -> None:
         class MockClient(HttpJsonClient):
             def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any:

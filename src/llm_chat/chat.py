@@ -37,6 +37,7 @@ LIST_CHATS_COMMAND = "/chats"
 NEW_CHAT_COMMAND = "/newchat"
 SWITCH_CHAT_COMMAND = "/switch"
 SUMMARIZE_COMMAND = "/summarize"
+REGENERATE_LAST_COMMAND = "/"
 
 
 class ChatSession:
@@ -152,13 +153,18 @@ class ChatSession:
                     self._force_summarize_history()
                     needs_full_render = True
                     continue
+                if user_input == REGENERATE_LAST_COMMAND:
+                    self._regenerate_last_reply()
+                    continue
 
                 self._messages.append({"role": "user", "content": user_input})
                 self._debug(f"User turn: {user_input}")
+                print()
                 assistant_reply = self._request_reply()
                 self._messages.append({"role": "assistant", "content": assistant_reply})
                 self._persist_history()
                 self._debug(f"Assistant reply: {assistant_reply}")
+                print()
         finally:
             self._release_chat_lock()
 
@@ -1276,7 +1282,7 @@ class ChatSession:
         print(f"Character: {self._assets.character_name}")
         if self._chat_id:
             print(f"Chat: {self._chat_id}")
-        print("Commands: /reset, /summarize, /chats, /newchat, /switch <chat-id>, /quit")
+        print("Commands: /, /reset, /summarize, /chats, /newchat, /switch <chat-id>, /quit")
         print()
         if not self._messages:
             print("Conversation is empty.")
@@ -1288,6 +1294,26 @@ class ChatSession:
             print(f"{speaker}:")
             print(message["content"])
             print()
+
+    def _regenerate_last_reply(self) -> None:
+        """Drop the latest assistant message and generate a replacement reply."""
+        if not self._messages or self._messages[-1].get("role") != "assistant":
+            print("Nothing to regenerate yet. Send a message first.")
+            return
+
+        previous_reply = self._messages.pop()
+        self._debug("Regenerating last assistant reply")
+        print()
+        try:
+            assistant_reply = self._request_reply()
+        except ChatCliError:
+            # Keep transcript stable if regeneration fails.
+            self._messages.append(previous_reply)
+            raise
+        self._messages.append({"role": "assistant", "content": assistant_reply})
+        self._persist_history()
+        self._debug(f"Assistant reply regenerated: {assistant_reply}")
+        print()
 
     def _print_chats(self) -> None:
         """Print persisted chats for the active character."""
