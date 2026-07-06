@@ -120,6 +120,84 @@ class ChatStreamingTests(unittest.TestCase):
         self.assertEqual(reply, "Fallback reply")
         self.assertIn("Alice> Fallback reply", stream.getvalue())
 
+    def test_request_payload_includes_chatml_stop_sequence(self) -> None:
+        class MockClient(HttpJsonClient):
+            last_payload: dict[str, Any] | None = None
+
+            def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any:
+                MockClient.last_payload = payload
+                yield "Clean reply"
+
+            def post_json(self, path: str, payload: dict[str, Any]) -> Any:
+                raise AssertionError("post_json fallback should not run for streamed output")
+
+        session = ChatSession(
+            self.assets,
+            self.settings,
+            MockClient("http://localhost:8080"),
+            token_counter=self.token_counter,
+        )
+        session._messages.append({"role": "user", "content": "Hi"})
+
+        with redirect_stdout(io.StringIO()):
+            reply = session._request_reply()
+
+        self.assertEqual(reply, "Clean reply")
+        self.assertIsNotNone(MockClient.last_payload)
+        self.assertEqual(MockClient.last_payload.get("stop"), ["<|im_end|>"])
+
+    def test_streaming_filters_split_chatml_stop_sequence_from_stdout(self) -> None:
+        class MockClient(HttpJsonClient):
+            def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any:
+                yield "Hello"
+                yield " there<|im"
+                yield "_end|>"
+                yield "ignored after stop"
+
+            def post_json(self, path: str, payload: dict[str, Any]) -> Any:
+                raise AssertionError("post_json fallback should not run for streamed output")
+
+        session = ChatSession(
+            self.assets,
+            self.settings,
+            MockClient("http://localhost:8080"),
+            token_counter=self.token_counter,
+        )
+        session._messages.append({"role": "user", "content": "Hi"})
+
+        stream = io.StringIO()
+        with redirect_stdout(stream):
+            reply = session._request_reply()
+
+        self.assertEqual(reply, "Hello there")
+        self.assertIn("Alice> Hello there", stream.getvalue())
+        self.assertNotIn("<|im_end|>", stream.getvalue())
+        self.assertNotIn("ignored after stop", stream.getvalue())
+
+    def test_fallback_strips_duplicate_chatml_stop_sequences(self) -> None:
+        class MockClient(HttpJsonClient):
+            def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any:
+                return iter(())
+
+            def post_json(self, path: str, payload: dict[str, Any]) -> Any:
+                return {"choices": [{"message": {"content": "Fallback<|im_end|><|im_end|>"}}]}
+
+        session = ChatSession(
+            self.assets,
+            self.settings,
+            MockClient("http://localhost:8080"),
+            token_counter=self.token_counter,
+        )
+        session._messages.append({"role": "user", "content": "Hi"})
+
+        stream = io.StringIO()
+        with redirect_stdout(stream):
+            reply = session._request_reply()
+
+        self.assertEqual(reply, "Fallback")
+        self.assertIn("Alice> Fallback", stream.getvalue())
+        self.assertNotIn("<|im_end|>", stream.getvalue())
+
     def test_run_only_renders_full_transcript_once_per_session_until_reset(self) -> None:
         class MockClient(HttpJsonClient):
             def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any:

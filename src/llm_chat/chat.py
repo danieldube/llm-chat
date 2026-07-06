@@ -38,6 +38,7 @@ NEW_CHAT_COMMAND = "/newchat"
 SWITCH_CHAT_COMMAND = "/switch"
 SUMMARIZE_COMMAND = "/summarize"
 REGENERATE_LAST_COMMAND = "/"
+CHAT_COMPLETION_STOP_SEQUENCES = ("<|im_end|>",)
 
 
 class ChatSession:
@@ -249,11 +250,17 @@ class ChatSession:
             "model": "local",
             "stream": True,
             "messages": full_prompt_messages,
-            **self._generation_settings.to_request_options(),
+            **self._generation_request_options(),
         }
         if self._slot_id is not None:
             payload["id_slot"] = self._slot_id
         return history_messages, payload
+
+    def _generation_request_options(self) -> dict[str, object]:
+        """Return OpenAI-compatible generation options for llama.cpp chat completions."""
+        options: dict[str, object] = dict(self._generation_settings.to_request_options())
+        options["stop"] = list(CHAT_COMPLETION_STOP_SEQUENCES)
+        return options
 
     def _debug_request_envelope(
         self,
@@ -382,7 +389,7 @@ class ChatSession:
             "stream": True,
             "messages": [{"role": "system", "content": system_message}, *continuation_messages],
             **({"id_slot": self._slot_id} if self._slot_id is not None else {}),
-            **self._generation_settings.to_request_options(),
+            **self._generation_request_options(),
         }
 
     def _append_reply_segment(self, base: str, segment: str) -> str:
@@ -823,7 +830,7 @@ class ChatSession:
                 },
                 {"role": "user", "content": prompt},
             ],
-            **self._generation_settings.to_request_options(),
+            **self._generation_request_options(),
             "temperature": 0.2,
         }
         if self._slot_id is not None:
@@ -832,7 +839,7 @@ class ChatSession:
         try:
             response = self._client.post_json("/v1/chat/completions", payload)
             choice = response["choices"][0]
-            content = str(choice["message"]["content"]).strip()
+            content = self._strip_trailing_stop_sequences(str(choice["message"]["content"]))
             self._write_context_reduction_debug(prompt=prompt, llm_result=content)
             if content:
                 return content
@@ -1021,7 +1028,13 @@ class ChatSession:
         fallback_seconds: float | None = None
 
         try:
-            chunks, chunk_count, started_output, first_chunk_at = self._collect_stream_chunks(
+            (
+                chunks,
+                chunk_count,
+                started_output,
+                first_chunk_at,
+                streamed_delta_count,
+            ) = self._collect_stream_chunks(
                 payload=payload,
                 speaker=speaker,
                 spinner=spinner,
@@ -1038,7 +1051,7 @@ class ChatSession:
             # Only clear when no streamed text was printed on the current line.
             spinner.stop(clear_line=not started_output)
 
-        reply = "".join(chunks).strip()
+        reply = self._strip_trailing_stop_sequences("".join(chunks))
         finish_reason = self._last_stream_finish_reason()
         if reply:
             if started_output:
@@ -1053,6 +1066,16 @@ class ChatSession:
                 fallback_seconds=fallback_seconds,
             )
             return reply, finish_reason
+
+        if streamed_delta_count > 0:
+            raise ChatCliError(
+                "llama-server returned only stop tokens for the assistant response",
+                hints=[
+                    "Try asking again with a shorter or more direct prompt",
+                    "Check whether the selected model's chat template matches llama.cpp",
+                    "See logs: generated/llama-server.log",
+                ],
+            )
 
         # Fallback for servers that ignore stream mode and return full JSON body.
         used_fallback = True
@@ -1098,12 +1121,23 @@ class ChatSession:
         speaker: str,
         spinner: _ThinkingSpinner,
         started_output: bool,
-    ) -> tuple[list[str], int, bool, float | None]:
+    ) -> tuple[list[str], int, bool, float | None, int]:
         """Consume streaming deltas and track first-token timing metadata."""
         chunks: list[str] = []
         chunk_count = 0
+        streamed_delta_count = 0
         first_chunk_at: float | None = None
+        pending_delta = ""
         for delta in self._client.post_json_stream("/v1/chat/completions", payload):
+            streamed_delta_count += 1
+            delta, pending_delta, stop_seen = self._consume_stop_filtered_delta(
+                pending=pending_delta,
+                delta=delta,
+            )
+            if stop_seen and not delta:
+                break
+            if not delta:
+                continue
             now = time.perf_counter()
             if first_chunk_at is None:
                 first_chunk_at = now
@@ -1114,7 +1148,69 @@ class ChatSession:
             print(delta, end="", flush=True)
             chunks.append(delta)
             chunk_count += 1
-        return chunks, chunk_count, started_output, first_chunk_at
+            if stop_seen:
+                break
+
+        if pending_delta:
+            now = time.perf_counter()
+            if first_chunk_at is None:
+                first_chunk_at = now
+            if not started_output:
+                spinner.stop(clear_line=True)
+                print(f"{speaker}> ", end="", flush=True)
+                started_output = True
+            print(pending_delta, end="", flush=True)
+            chunks.append(pending_delta)
+            chunk_count += 1
+
+        return chunks, chunk_count, started_output, first_chunk_at, streamed_delta_count
+
+    def _consume_stop_filtered_delta(
+        self,
+        *,
+        pending: str,
+        delta: str,
+    ) -> tuple[str, str, bool]:
+        """Filter stop sequences from streamed text before it reaches the terminal."""
+        buffer = f"{pending}{delta}"
+        stop_index = self._first_stop_sequence_index(buffer)
+        if stop_index is not None:
+            return buffer[:stop_index], "", True
+
+        pending_length = self._stop_sequence_prefix_suffix_length(buffer)
+        if pending_length == 0:
+            return buffer, "", False
+        return buffer[:-pending_length], buffer[-pending_length:], False
+
+    def _first_stop_sequence_index(self, text: str) -> int | None:
+        """Return the first index of any configured stop sequence in text."""
+        indexes = [
+            index
+            for stop_sequence in CHAT_COMPLETION_STOP_SEQUENCES
+            if (index := text.find(stop_sequence)) >= 0
+        ]
+        return min(indexes) if indexes else None
+
+    def _stop_sequence_prefix_suffix_length(self, text: str) -> int:
+        """Return chars to hold back because they may be the start of a stop sequence."""
+        max_length = 0
+        for stop_sequence in CHAT_COMPLETION_STOP_SEQUENCES:
+            max_prefix_length = min(len(stop_sequence) - 1, len(text))
+            for length in range(1, max_prefix_length + 1):
+                if text.endswith(stop_sequence[:length]):
+                    max_length = max(max_length, length)
+        return max_length
+
+    def _strip_trailing_stop_sequences(self, text: str) -> str:
+        """Remove leaked trailing stop tokens from completed non-stream or buffered text."""
+        cleaned = text.strip()
+        while True:
+            for stop_sequence in CHAT_COMPLETION_STOP_SEQUENCES:
+                if cleaned.endswith(stop_sequence):
+                    cleaned = cleaned[: -len(stop_sequence)].rstrip()
+                    break
+            else:
+                return cleaned
 
     def _fallback_non_stream_reply(
         self, payload: dict[str, object]
@@ -1127,7 +1223,7 @@ class ChatSession:
         fallback_seconds = time.perf_counter() - fallback_started_at
         try:
             choice = response["choices"][0]
-            reply = str(choice["message"]["content"]).strip()
+            reply = self._strip_trailing_stop_sequences(str(choice["message"]["content"]))
             finish_reason = choice.get("finish_reason") if isinstance(choice, dict) else None
         except (KeyError, IndexError, TypeError) as error:
             raise ChatCliError(
