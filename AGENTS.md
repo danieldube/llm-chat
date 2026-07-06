@@ -1,14 +1,14 @@
 # AGENTS Guide for `llm-chat`
 
 ## Project snapshot
-- Single-package Python CLI (`src/llm_chat/cli.py`) that starts a local `llama.cpp` server and runs an interactive chat loop.
-- No web app or service split: process management, HTTP client, prompt assembly, and terminal UX all live in `cli.py`.
-- Runtime assets are file-driven from `roleplay/` (`system_prompt.txt`, `character_profile.txt`, `generation_params.json`).
+- Single-package Python CLI (`src/llm_chat/cli.py`) that starts a local `llama.cpp` server and runs either an interactive chat loop or one-shot story generation.
+- No web app or service split: process management, HTTP client, prompt assembly, and terminal UX are intentionally kept cohesive in the package.
+- Runtime assets are file-driven from `roleplay/` for chat (`system_prompt.txt`, `character_profile.txt`, `generation_params.json`) and `story/` for one-shot story generation (`system_prompt.txt`, `setting.md`, `facts.md`).
 - Generated runtime output goes to `generated/` (notably `generated/llama-server.log`).
 
 ## Core architecture and data flow
 - Entry points: `llm-chat` console script (`pyproject.toml`) and legacy wrapper `chat_cli.py` both call `llm_chat.cli:entrypoint`.
-- `run()` wires the app in this order: parse args -> load assets -> load generation settings -> build `ServerOptions` -> start `LlamaServerProcess` -> create `HttpJsonClient` -> start `ChatSession`.
+- `run()` wires the app in this order: parse args -> choose mode -> load assets -> load generation settings -> build shared runtime -> start `ChatSession` or `StoryGenerator`.
 - `LlamaServerProcess.start()` launches `build/bin/llama-server` from `--llama-cpp-path`, streams stdout/stderr to log file, then polls `/health` until `{"status":"ok"}`.
 - `ChatSession` keeps in-memory `messages` and sends OpenAI-style payloads to `/v1/chat/completions` with a combined system message (`system_prompt + character profile`).
 - All domain failures surface as `ChatCliError`; `entrypoint()` is the only place that prints `error: ...` and returns exit code `1`.

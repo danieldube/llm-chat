@@ -1,0 +1,47 @@
+# ADR 0007: One-Shot Story Generation Uses Remaining Context Window
+
+## Status
+Accepted
+
+## Context
+Interactive chat and one-shot story generation have different context-management requirements.
+
+Interactive chat has unbounded user turns over time. It therefore uses a strict required-state contract: system prompt, character profile, rolling summary, and the configured recent turns must fit. Older turns may be summarized through `ContextReducer`.
+
+Story generation is different. The user provides a setting and facts, then asks `llm-chat` to generate one complete story. It is not intended to continue an already-written story through later prompts. The setting and facts are required source material and must not be silently truncated, summarized, or omitted.
+
+## Decision
+Story mode performs one request with explicit full-context budgeting:
+
+```text
+available story tokens = ctx_size - prompt_tokens - story_reserved_tokens
+```
+
+Where:
+
+- `ctx_size` is the configured or discovered llama.cpp context window;
+- `prompt_tokens` is counted with the same token counter used for chat-completion prompts, including the generation prompt;
+- `story_reserved_tokens` is a small safety margin, configurable with `--story-reserved-tokens`;
+- `--story-max-tokens` can cap the generated length, but if omitted story mode uses all available generation tokens.
+
+If the complete story prompt plus reserve cannot leave at least one generation token, story mode raises `ChatCliError` with actionable hints. It does not summarize, truncate, or omit setting/facts automatically.
+
+## Consequences
+Positive:
+
+- Story generation honors the user's complete setting and facts.
+- Failure is explicit and actionable when the prompt is too large.
+- The generated story uses the available context window by default instead of being capped by chat-oriented defaults from `generation_params.json`.
+- The policy is simple to reason about and easy to test.
+
+Negative:
+
+- Very large setting/facts files fail instead of producing a partial story.
+- A large context window can produce long responses and slow generation unless the user provides `--story-max-tokens`.
+
+## Alternatives Considered
+
+- Reuse chat context reduction: rejected because story facts are required state and should not be summarized without explicit user intent.
+- Apply `generation_params.json:max_tokens` as the default story length: rejected because it conflicts with the requirement that story mode use the full context window.
+- Continue automatically with follow-up prompts when the first story response hits length: deferred, because continuation requests complicate the one-shot contract and can introduce repetition or drift.
+

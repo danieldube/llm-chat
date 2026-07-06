@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from llm_chat.assets import GenerationSettings, RoleplayAssets
+from llm_chat.completion import DEFAULT_STOP_SEQUENCES, CompletionEngine
 from llm_chat.context import (
     ContextReducer,
     TokenBudgetDecision,
@@ -38,7 +39,7 @@ NEW_CHAT_COMMAND = "/newchat"
 SWITCH_CHAT_COMMAND = "/switch"
 SUMMARIZE_COMMAND = "/summarize"
 REGENERATE_LAST_COMMAND = "/"
-CHAT_COMPLETION_STOP_SEQUENCES = ("<|im_end|>",)
+CHAT_COMPLETION_STOP_SEQUENCES = DEFAULT_STOP_SEQUENCES
 
 
 class ChatSession:
@@ -86,6 +87,12 @@ class ChatSession:
         )
         self._conversation_summary = initial_summary.strip()
         self._slot_id = slot_id
+        self._completion_engine = CompletionEngine(
+            self._client,
+            self._generation_settings,
+            slot_id=self._slot_id,
+            stop_sequences=CHAT_COMPLETION_STOP_SEQUENCES,
+        )
         self._verbose = verbose
         self._step_timing = StepTimingLogger(self._debug, enabled=self._verbose)
         self._context_snapshot_index = 0
@@ -258,9 +265,7 @@ class ChatSession:
 
     def _generation_request_options(self) -> dict[str, object]:
         """Return OpenAI-compatible generation options for llama.cpp chat completions."""
-        options: dict[str, object] = dict(self._generation_settings.to_request_options())
-        options["stop"] = list(CHAT_COMPLETION_STOP_SEQUENCES)
-        return options
+        return self._completion_engine.generation_request_options()
 
     def _debug_request_envelope(
         self,
@@ -1184,58 +1189,21 @@ class ChatSession:
 
     def _first_stop_sequence_index(self, text: str) -> int | None:
         """Return the first index of any configured stop sequence in text."""
-        indexes = [
-            index
-            for stop_sequence in CHAT_COMPLETION_STOP_SEQUENCES
-            if (index := text.find(stop_sequence)) >= 0
-        ]
-        return min(indexes) if indexes else None
+        return self._completion_engine.first_stop_sequence_index(text)
 
     def _stop_sequence_prefix_suffix_length(self, text: str) -> int:
         """Return chars to hold back because they may be the start of a stop sequence."""
-        max_length = 0
-        for stop_sequence in CHAT_COMPLETION_STOP_SEQUENCES:
-            max_prefix_length = min(len(stop_sequence) - 1, len(text))
-            for length in range(1, max_prefix_length + 1):
-                if text.endswith(stop_sequence[:length]):
-                    max_length = max(max_length, length)
-        return max_length
+        return self._completion_engine.stop_sequence_prefix_suffix_length(text)
 
     def _strip_trailing_stop_sequences(self, text: str) -> str:
         """Remove leaked trailing stop tokens from completed non-stream or buffered text."""
-        cleaned = text.strip()
-        while True:
-            for stop_sequence in CHAT_COMPLETION_STOP_SEQUENCES:
-                if cleaned.endswith(stop_sequence):
-                    cleaned = cleaned[: -len(stop_sequence)].rstrip()
-                    break
-            else:
-                return cleaned
+        return self._completion_engine.strip_trailing_stop_sequences(text)
 
     def _fallback_non_stream_reply(
         self, payload: dict[str, object]
     ) -> tuple[str, str | None, float | None]:
         """Request a non-stream reply and parse OpenAI-compatible response body."""
-        non_stream_payload = dict(payload)
-        non_stream_payload["stream"] = False
-        fallback_started_at = time.perf_counter()
-        response = self._client.post_json("/v1/chat/completions", non_stream_payload)
-        fallback_seconds = time.perf_counter() - fallback_started_at
-        try:
-            choice = response["choices"][0]
-            reply = self._strip_trailing_stop_sequences(str(choice["message"]["content"]))
-            finish_reason = choice.get("finish_reason") if isinstance(choice, dict) else None
-        except (KeyError, IndexError, TypeError) as error:
-            raise ChatCliError(
-                f"Unexpected response format from llama-server: {response}",
-                hints=[
-                    "Response structure doesn't match OpenAI format",
-                    "Check that llama-server is the correct version",
-                    "Check generation_params.json for invalid settings",
-                    "See logs: generated/llama-server.log",
-                ],
-            ) from error
-        return reply, finish_reason, fallback_seconds
+        return self._completion_engine.fallback_non_stream_reply(payload)
 
     def _log_generation_timing(
         self,
@@ -1329,8 +1297,7 @@ class ChatSession:
 
     def _last_stream_finish_reason(self) -> str | None:
         """Read finish reason metadata from clients that expose it."""
-        finish_reason = getattr(self._client, "last_stream_finish_reason", None)
-        return finish_reason if isinstance(finish_reason, str) else None
+        return self._completion_engine.last_stream_finish_reason()
 
     def _pack_memories(self, memories: list[str]) -> str:
         """Pack retrieved memories into a bounded context block, respecting token budget."""

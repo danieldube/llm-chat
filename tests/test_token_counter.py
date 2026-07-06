@@ -144,7 +144,7 @@ class LlamaCppTokenCounterTests(unittest.TestCase):
             assets,
             settings,
             _MockChatClient(),
-            context_max_tokens=30,
+            context_max_tokens=40,
             context_keep_recent_messages=1,
             token_counter=token_counter,
         )

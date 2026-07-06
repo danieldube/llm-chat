@@ -60,9 +60,7 @@ class MemoryParsingTests(unittest.TestCase):
 
     def test_parse_bullet_list_into_individual_records(self) -> None:
         content = (
-            "- Alice grew up in Berlin\n"
-            "- She speaks three languages\n"
-            "- Her birthday is June 15"
+            "- Alice grew up in Berlin\n- She speaks three languages\n- Her birthday is June 15"
         )
         records = parse_memory_markdown(content)
 
@@ -498,7 +496,7 @@ class MemoryCliOptionsTests(unittest.TestCase):
         self.assertEqual(args.chat_debug_log_file, Path("generated/chat-debug.log"))
         self.assertEqual(args.chat_history_dir, Path("generated/chats"))
         self.assertEqual(args.chat_id, "latest")
-        self.assertEqual(args.context_max_tokens, 3000)
+        self.assertIsNone(args.context_max_tokens)
         self.assertEqual(args.context_keep_recent_messages, 8)
 
     def test_enable_memory_argument(self) -> None:

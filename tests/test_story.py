@@ -1,0 +1,343 @@
+"""Tests for one-shot story generation."""
+
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+from llm_chat.assets import GenerationSettings, StoryAssets, load_story_assets
+from llm_chat.cli import (
+    DEFAULT_STORY_DEBUG_LOG_PATH,
+    DEFAULT_STORY_FACTS_PATH,
+    DEFAULT_STORY_OUTPUT_PATH,
+    DEFAULT_STORY_SETTING_PATH,
+    DEFAULT_STORY_SYSTEM_PROMPT_PATH,
+    parse_args,
+    run,
+)
+from llm_chat.errors import ChatCliError
+from llm_chat.server import SlotInventory
+from llm_chat.story import StoryGenerator
+
+
+class _TokenCounter:
+    def __init__(self, message_tokens: int = 20) -> None:
+        self.message_tokens = message_tokens
+
+    def count_text_tokens(self, text: str) -> int:
+        return max(1, len(text.split()))
+
+    def count_message_tokens(
+        self, messages: list[dict[str, str]], *, add_generation_prompt: bool
+    ) -> int:
+        return self.message_tokens + (2 if add_generation_prompt else 0)
+
+
+class _StoryClient:
+    last_payload: dict[str, Any] | None = None
+
+    def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any:
+        _StoryClient.last_payload = payload
+        yield "Once "
+        yield "upon a generated time."
+
+    def post_json(self, path: str, payload: dict[str, Any]) -> Any:
+        raise AssertionError("non-stream fallback should not be used")
+
+
+class StoryAssetsTests(unittest.TestCase):
+    def test_parse_args_uses_default_story_artifact_paths(self) -> None:
+        args = parse_args(["story"])
+
+        self.assertEqual(args.mode, "story")
+        self.assertEqual(args.story_system_prompt, DEFAULT_STORY_SYSTEM_PROMPT_PATH)
+        self.assertEqual(args.setting, DEFAULT_STORY_SETTING_PATH)
+        self.assertEqual(args.facts, DEFAULT_STORY_FACTS_PATH)
+        self.assertEqual(args.story_output, DEFAULT_STORY_OUTPUT_PATH)
+        self.assertEqual(args.story_debug_log_file, DEFAULT_STORY_DEBUG_LOG_PATH)
+
+    def test_load_story_assets_uses_builtin_system_prompt_when_not_provided(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            setting = root / "setting.md"
+            facts = root / "facts.md"
+            setting.write_text("A moonlit city", encoding="utf-8")
+            facts.write_text("The bell rings at midnight", encoding="utf-8")
+
+            assets = load_story_assets(setting, facts)
+
+        self.assertIn("creative fiction writer", assets.system_prompt)
+        self.assertEqual(assets.setting, "A moonlit city")
+        self.assertEqual(assets.facts, "The bell rings at midnight")
+
+
+class StoryGeneratorTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.assets = StoryAssets(
+            system_prompt="Write fiction.",
+            setting="A lighthouse at the edge of a frozen sea.",
+            facts="The keeper is afraid of bells.",
+        )
+        self.settings = GenerationSettings(
+            temperature=0.8,
+            top_p=0.9,
+            min_p=0.05,
+            repeat_penalty=1.1,
+            presence_penalty=0.0,
+            frequency_penalty=0.0,
+            max_tokens=10,
+        )
+
+    def test_story_budget_uses_available_context_by_default(self) -> None:
+        generator = StoryGenerator(
+            self.assets,
+            self.settings,
+            _StoryClient(),
+            _TokenCounter(message_tokens=30),
+            ctx_size=200,
+            reserved_tokens=25,
+        )
+
+        budget = generator.compute_budget(generator.build_messages())
+
+        self.assertEqual(budget.prompt_tokens, 32)
+        self.assertEqual(budget.generation_tokens, 143)
+
+    def test_story_prompt_must_leave_generation_room(self) -> None:
+        generator = StoryGenerator(
+            self.assets,
+            self.settings,
+            _StoryClient(),
+            _TokenCounter(message_tokens=100),
+            ctx_size=110,
+            reserved_tokens=10,
+        )
+
+        with self.assertRaises(ChatCliError) as ctx:
+            generator.compute_budget(generator.build_messages())
+
+        self.assertIn("Story prompt is too large", ctx.exception.message)
+        self.assertGreaterEqual(len(ctx.exception.hints), 3)
+
+    def test_story_prompt_contains_no_chat_memory_or_history(self) -> None:
+        generator = StoryGenerator(
+            self.assets,
+            self.settings,
+            _StoryClient(),
+            _TokenCounter(),
+            ctx_size=200,
+            reserved_tokens=10,
+        )
+
+        messages = generator.build_messages()
+        rendered = "\n".join(message["content"] for message in messages)
+
+        self.assertNotIn("CONVERSATION MEMORY", rendered)
+        self.assertIn("## Setting", rendered)
+        self.assertIn("## Facts that must be respected", rendered)
+
+    def test_verbose_story_generation_writes_debug_artifacts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            debug_log = root / "story-debug.log"
+            output = root / "story.md"
+            generator = StoryGenerator(
+                self.assets,
+                self.settings,
+                _StoryClient(),
+                _TokenCounter(message_tokens=30),
+                ctx_size=200,
+                reserved_tokens=25,
+                output_path=output,
+                verbose=True,
+                debug_log_path=debug_log,
+            )
+
+            result = generator.generate()
+
+            self.assertEqual(result, "Once upon a generated time.")
+            trace = debug_log.read_text(encoding="utf-8")
+            self.assertIn("starting with step story.generate.total", trace)
+            self.assertIn("Story request envelope:", trace)
+            self.assertIn("Story generation timing:", trace)
+            self.assertIn("Story output written:", trace)
+
+            context_snapshot = root / "story-context-window-0001.md"
+            budget_snapshot = root / "story-token-budget-0001.md"
+            self.assertTrue(context_snapshot.exists())
+            self.assertTrue(budget_snapshot.exists())
+
+            context = context_snapshot.read_text(encoding="utf-8")
+            self.assertIn("# Story Context Window 0001", context)
+            self.assertIn("## Request Options", context)
+            self.assertIn("### [1] role=system", context)
+            self.assertIn("### [2] role=user", context)
+            self.assertIn("A lighthouse at the edge", context)
+
+            budget = budget_snapshot.read_text(encoding="utf-8")
+            self.assertIn("# Story Token Budget 0001", budget)
+            self.assertIn("- ctx_size: 200", budget)
+            self.assertIn("- prompt_tokens: 32", budget)
+            self.assertIn("- reserved_tokens: 25", budget)
+            self.assertIn("- final_generation_tokens: 143", budget)
+
+
+class StoryCliEndToEndTests(unittest.TestCase):
+    def test_story_mode_uses_default_story_artifacts_and_output_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            story_dir = root / "story"
+            roleplay_dir = root / "roleplay"
+            story_dir.mkdir()
+            roleplay_dir.mkdir()
+            (story_dir / "system_prompt.txt").write_text(
+                "Default story instructions.", encoding="utf-8"
+            )
+            (story_dir / "setting.md").write_text("Default setting.", encoding="utf-8")
+            (story_dir / "facts.md").write_text("Default facts.", encoding="utf-8")
+            (roleplay_dir / "generation_params.json").write_text(
+                json.dumps(
+                    {
+                        "temperature": 0.8,
+                        "top_p": 0.9,
+                        "min_p": 0.05,
+                        "repeat_penalty": 1.1,
+                        "presence_penalty": 0.0,
+                        "frequency_penalty": 0.0,
+                        "max_tokens": 10,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            _StoryClient.last_payload = None
+
+            old_cwd = Path.cwd()
+            try:
+                os.chdir(root)
+                with (
+                    patch(
+                        "llm_chat.cli.SharedLlamaServerGuard.ensure_server_running",
+                        return_value="reused",
+                    ),
+                    patch(
+                        "llm_chat.cli.discover_server_slots",
+                        return_value=SlotInventory(False, []),
+                    ),
+                    patch("llm_chat.cli.ManagedServerClient", return_value=_StoryClient()),
+                    patch("llm_chat.cli.LlamaCppTokenCounter", return_value=_TokenCounter(20)),
+                ):
+                    exit_code = run(
+                        [
+                            "story",
+                            "--llama-cpp-path",
+                            str(root / "llama.cpp"),
+                            "--model",
+                            "fake-model.gguf",
+                            "--ctx-size",
+                            "256",
+                            "--story-reserved-tokens",
+                            "8",
+                        ]
+                    )
+            finally:
+                os.chdir(old_cwd)
+
+            output_path = root / DEFAULT_STORY_OUTPUT_PATH
+            self.assertEqual(exit_code, 0)
+            self.assertEqual(output_path.read_text(encoding="utf-8"), "Once upon a generated time.")
+            self.assertIsNotNone(_StoryClient.last_payload)
+            assert _StoryClient.last_payload is not None
+            rendered = "\n".join(
+                message["content"] for message in _StoryClient.last_payload["messages"]
+            )
+            self.assertIn("Default story instructions.", rendered)
+            self.assertIn("Default setting.", rendered)
+            self.assertIn("Default facts.", rendered)
+
+    def test_story_mode_generates_output_file_without_chat_history(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            generation = root / "generation_params.json"
+            setting = root / "setting.md"
+            facts = root / "facts.md"
+            output = root / "story.md"
+            debug_log = root / "story-debug.log"
+            history_dir = root / "chats"
+            generation.write_text(
+                json.dumps(
+                    {
+                        "temperature": 0.8,
+                        "top_p": 0.9,
+                        "min_p": 0.05,
+                        "repeat_penalty": 1.1,
+                        "presence_penalty": 0.0,
+                        "frequency_penalty": 0.0,
+                        "max_tokens": 10,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            setting.write_text("A city built on sleeping giants.", encoding="utf-8")
+            facts.write_text("The mayor knows the giants are waking.", encoding="utf-8")
+            _StoryClient.last_payload = None
+
+            with (
+                patch(
+                    "llm_chat.cli.SharedLlamaServerGuard.ensure_server_running",
+                    return_value="reused",
+                ),
+                patch("llm_chat.cli.discover_server_slots", return_value=SlotInventory(False, [])),
+                patch("llm_chat.cli.ManagedServerClient", return_value=_StoryClient()),
+                patch("llm_chat.cli.LlamaCppTokenCounter", return_value=_TokenCounter(20)),
+            ):
+                exit_code = run(
+                    [
+                        "story",
+                        "--llama-cpp-path",
+                        str(root / "llama.cpp"),
+                        "--model",
+                        "fake-model.gguf",
+                        "--ctx-size",
+                        "256",
+                        "--generation-params",
+                        str(generation),
+                        "--setting",
+                        str(setting),
+                        "--facts",
+                        str(facts),
+                        "--story-output",
+                        str(output),
+                        "--story-reserved-tokens",
+                        "8",
+                        "--verbose",
+                        "--story-debug-log-file",
+                        str(debug_log),
+                        "--chat-history-dir",
+                        str(history_dir),
+                    ]
+                )
+
+            self.assertEqual(exit_code, 0)
+            self.assertEqual(output.read_text(encoding="utf-8"), "Once upon a generated time.")
+            trace = debug_log.read_text(encoding="utf-8")
+            self.assertIn("Story request envelope:", trace)
+            self.assertIn("Story generation timing:", trace)
+            self.assertTrue((root / "story-context-window-0001.md").exists())
+            self.assertTrue((root / "story-token-budget-0001.md").exists())
+            self.assertFalse(history_dir.exists())
+            self.assertIsNotNone(_StoryClient.last_payload)
+            assert _StoryClient.last_payload is not None
+            self.assertEqual(_StoryClient.last_payload["max_tokens"], 226)
+            rendered = "\n".join(
+                message["content"] for message in _StoryClient.last_payload["messages"]
+            )
+            self.assertNotIn("CONVERSATION MEMORY", rendered)
+
+
+if __name__ == "__main__":
+    unittest.main()

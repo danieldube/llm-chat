@@ -213,8 +213,16 @@ mypy src
   - `character_profile.txt`: character description
   - `generation_params.json`: model generation settings
   - `memories.md` (optional): character facts for long-term memory
+- `story/`: runtime one-shot story generation assets
+  - `system_prompt.txt`: story-writing system prompt
+  - `setting.md`: story setting used by `llm-chat story`
+  - `facts.md`: required facts/canon used by `llm-chat story`
 - `generated/`: runtime output
   - `llama-server.log`: server logs
+  - `story.md`: default generated story output
+  - `story-debug.log`: story verbose/debug trace when `llm-chat story --verbose` is used
+  - `story-context-window-*.md`: story request context snapshots in verbose mode
+  - `story-token-budget-*.md`: story context-window budget diagnostics in verbose mode
   - `memories.db` (auto-created): memory database with FTS5 index
 
 ## License
