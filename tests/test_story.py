@@ -14,6 +14,7 @@ from llm_chat.assets import GenerationSettings, StoryAssets, load_story_assets
 from llm_chat.cli import (
     DEFAULT_STORY_DEBUG_LOG_PATH,
     DEFAULT_STORY_FACTS_PATH,
+    DEFAULT_STORY_GENERATION_PARAMS_PATH,
     DEFAULT_STORY_OUTPUT_PATH,
     DEFAULT_STORY_SETTING_PATH,
     DEFAULT_STORY_SYSTEM_PROMPT_PATH,
@@ -58,6 +59,7 @@ class StoryAssetsTests(unittest.TestCase):
         self.assertEqual(args.story_system_prompt, DEFAULT_STORY_SYSTEM_PROMPT_PATH)
         self.assertEqual(args.setting, DEFAULT_STORY_SETTING_PATH)
         self.assertEqual(args.facts, DEFAULT_STORY_FACTS_PATH)
+        self.assertEqual(args.generation_params, DEFAULT_STORY_GENERATION_PARAMS_PATH)
         self.assertEqual(args.story_output, DEFAULT_STORY_OUTPUT_PATH)
         self.assertEqual(args.story_debug_log_file, DEFAULT_STORY_DEBUG_LOG_PATH)
 
@@ -214,6 +216,20 @@ class StoryCliEndToEndTests(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
+            (story_dir / "generation_params.json").write_text(
+                json.dumps(
+                    {
+                        "temperature": 0.6,
+                        "top_p": 0.7,
+                        "min_p": 0.03,
+                        "repeat_penalty": 1.05,
+                        "presence_penalty": 0.2,
+                        "frequency_penalty": 0.1,
+                        "max_tokens": 99,
+                    }
+                ),
+                encoding="utf-8",
+            )
             _StoryClient.last_payload = None
 
             old_cwd = Path.cwd()
@@ -258,6 +274,8 @@ class StoryCliEndToEndTests(unittest.TestCase):
             self.assertIn("Default story instructions.", rendered)
             self.assertIn("Default setting.", rendered)
             self.assertIn("Default facts.", rendered)
+            self.assertEqual(_StoryClient.last_payload["temperature"], 0.6)
+            self.assertEqual(_StoryClient.last_payload["top_p"], 0.7)
 
     def test_story_mode_generates_output_file_without_chat_history(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:

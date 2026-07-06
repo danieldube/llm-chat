@@ -133,6 +133,7 @@ llm-chat \
 Validate your JSON:
 ```bash
 python3 -m json.tool roleplay/generation_params.json
+python3 -m json.tool story/generation_params.json
 ```
 
 ### "llama-server executable not found"
@@ -217,6 +218,7 @@ mypy src
   - `system_prompt.txt`: story-writing system prompt
   - `setting.md`: story setting used by `llm-chat story`
   - `facts.md`: required facts/canon used by `llm-chat story`
+  - `generation_params.json`: story model generation settings
 - `generated/`: runtime output
   - `llama-server.log`: server logs
   - `story.md`: default generated story output

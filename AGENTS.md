@@ -3,7 +3,7 @@
 ## Project snapshot
 - Single-package Python CLI (`src/llm_chat/cli.py`) that starts a local `llama.cpp` server and runs either an interactive chat loop or one-shot story generation.
 - No web app or service split: process management, HTTP client, prompt assembly, and terminal UX are intentionally kept cohesive in the package.
-- Runtime assets are file-driven from `roleplay/` for chat (`system_prompt.txt`, `character_profile.txt`, `generation_params.json`) and `story/` for one-shot story generation (`system_prompt.txt`, `setting.md`, `facts.md`).
+- Runtime assets are file-driven from `roleplay/` for chat (`system_prompt.txt`, `character_profile.txt`, `generation_params.json`) and `story/` for one-shot story generation (`system_prompt.txt`, `setting.md`, `facts.md`, `generation_params.json`).
 - Generated runtime output goes to `generated/` (notably `generated/llama-server.log`).
 
 ## Core architecture and data flow

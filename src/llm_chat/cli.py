@@ -49,6 +49,7 @@ DEFAULT_MEMORIES_PATH = Path("roleplay/memories.md")
 DEFAULT_STORY_SYSTEM_PROMPT_PATH = Path("story/system_prompt.txt")
 DEFAULT_STORY_SETTING_PATH = Path("story/setting.md")
 DEFAULT_STORY_FACTS_PATH = Path("story/facts.md")
+DEFAULT_STORY_GENERATION_PARAMS_PATH = Path("story/generation_params.json")
 DEFAULT_MEMORY_DB_PATH = Path("generated/memories.db")
 DEFAULT_CHAT_DEBUG_LOG_PATH = Path("generated/chat-debug.log")
 DEFAULT_STORY_DEBUG_LOG_PATH = Path("generated/story-debug.log")
@@ -181,10 +182,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--generation-params",
         type=Path,
-        default=DEFAULT_GENERATION_PARAMS_PATH,
+        default=None,
         help=(
             f"Path to the generation parameter JSON file "
-            f"(default: {DEFAULT_GENERATION_PARAMS_PATH})"
+            f"(default: {DEFAULT_GENERATION_PARAMS_PATH} for chat, "
+            f"{DEFAULT_STORY_GENERATION_PARAMS_PATH} for story)"
         ),
     )
     parser.add_argument(
@@ -330,6 +332,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     args = parser.parse_args(raw_args)
     args.mode = mode
+    if args.generation_params is None:
+        args.generation_params = (
+            DEFAULT_STORY_GENERATION_PARAMS_PATH
+            if mode == "story"
+            else DEFAULT_GENERATION_PARAMS_PATH
+        )
     return args
 
 
