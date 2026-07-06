@@ -55,7 +55,6 @@ DEFAULT_CHAT_DEBUG_LOG_PATH = Path("generated/chat-debug.log")
 DEFAULT_STORY_DEBUG_LOG_PATH = Path("generated/story-debug.log")
 DEFAULT_CHAT_HISTORY_DIR = Path("generated/chats")
 DEFAULT_LOG_PATH = Path("generated/llama-server.log")
-DEFAULT_STORY_OUTPUT_PATH = Path("generated/story.md")
 DEFAULT_MEMORY_TOP_K = 5
 DEFAULT_MEMORY_MAX_TOKENS = 800
 DEFAULT_CONTEXT_MAX_TOKENS = 3500
@@ -304,12 +303,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help=f"Story mode facts file (default: {DEFAULT_STORY_FACTS_PATH})",
     )
     parser.add_argument(
-        "--story-output",
-        type=Path,
-        default=DEFAULT_STORY_OUTPUT_PATH,
-        help=f"Write the generated story to this file (default: {DEFAULT_STORY_OUTPUT_PATH})",
-    )
-    parser.add_argument(
         "--story-debug-log-file",
         type=Path,
         default=DEFAULT_STORY_DEBUG_LOG_PATH,
@@ -534,7 +527,6 @@ def _run_story_mode(
             verbose=verbose,
         )
 
-        output_path: Path | None = args.story_output
         generator = StoryGenerator(
             story_assets,
             generation_settings,
@@ -543,7 +535,6 @@ def _run_story_mode(
             ctx_size=runtime.ctx_size,
             reserved_tokens=args.story_reserved_tokens,
             max_tokens_override=args.story_max_tokens,
-            output_path=output_path,
             slot_id=runtime.slot_id,
             verbose=verbose,
             debug_log_path=debug_log_path,
@@ -556,8 +547,6 @@ def _run_story_mode(
             print(f"ctx size: {runtime.ctx_size}")
             if runtime.slot_id is not None:
                 print(f"slot: {runtime.slot_id}")
-            if output_path is not None:
-                print(f"story output: {output_path}")
             if debug_log_path is not None:
                 print(f"story debug log: {debug_log_path}")
 

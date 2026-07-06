@@ -39,7 +39,6 @@ class StoryGenerator:
         ctx_size: int,
         reserved_tokens: int = DEFAULT_STORY_RESERVED_TOKENS,
         max_tokens_override: int | None = None,
-        output_path: Path | None = None,
         slot_id: int | None = None,
         verbose: bool = False,
         debug_log_path: Path | None = None,
@@ -55,7 +54,6 @@ class StoryGenerator:
         self._ctx_size = ctx_size
         self._reserved_tokens = reserved_tokens
         self._max_tokens_override = max_tokens_override
-        self._output_path = output_path
         self._verbose = verbose
         self._debug_log_path = debug_log_path
         self._step_timing = StepTimingLogger(self._debug, enabled=self._verbose)
@@ -86,52 +84,28 @@ class StoryGenerator:
                 return self._generate_from_payload(payload)
 
     def _generate_from_payload(self, payload: dict[str, object]) -> str:
-        """Execute the story request and emit or persist the resulting text."""
+        """Execute the story request, stream the resulting text to stdout, and return it."""
         self._debug("Story generation started")
         generation_started_at = perf_counter()
         first_chunk_at: float | None = None
         chunk_count = 0
+        chunks_started = False
 
-        if self._output_path is None:
-            chunks_started = False
-
-            def write_stdout(delta: str) -> None:
-                nonlocal chunks_started, first_chunk_at, chunk_count
-                if first_chunk_at is None:
-                    first_chunk_at = perf_counter()
-                chunk_count += 1
-                print(delta, end="", flush=True)
-                chunks_started = True
-
-            result = self._completion_engine.complete_streaming(payload, on_delta=write_stdout)
-            chunk_count = max(chunk_count, result.streamed_chunk_count)
-            if result.used_fallback and result.text:
-                print(result.text, end="", flush=True)
-                chunks_started = True
-            if chunks_started and not result.text.endswith("\n"):
-                print()
-            self._log_generation_timing(
-                reply=result.text,
-                generation_started_at=generation_started_at,
-                first_chunk_at=first_chunk_at,
-                generation_finished_at=perf_counter(),
-                chunk_count=chunk_count,
-                used_fallback=result.used_fallback,
-                fallback_seconds=result.fallback_seconds,
-                finish_reason=result.finish_reason,
-            )
-            return result.text
-
-        def observe_delta(_delta: str) -> None:
-            nonlocal first_chunk_at, chunk_count
+        def write_stdout(delta: str) -> None:
+            nonlocal chunks_started, first_chunk_at, chunk_count
             if first_chunk_at is None:
                 first_chunk_at = perf_counter()
             chunk_count += 1
+            print(delta, end="", flush=True)
+            chunks_started = True
 
-        result = self._completion_engine.complete_streaming(payload, on_delta=observe_delta)
+        result = self._completion_engine.complete_streaming(payload, on_delta=write_stdout)
         chunk_count = max(chunk_count, result.streamed_chunk_count)
-        self._output_path.parent.mkdir(parents=True, exist_ok=True)
-        self._output_path.write_text(result.text, encoding="utf-8")
+        if result.used_fallback and result.text:
+            print(result.text, end="", flush=True)
+            chunks_started = True
+        if chunks_started and not result.text.endswith("\n"):
+            print()
         self._log_generation_timing(
             reply=result.text,
             generation_started_at=generation_started_at,
@@ -142,7 +116,7 @@ class StoryGenerator:
             fallback_seconds=result.fallback_seconds,
             finish_reason=result.finish_reason,
         )
-        self._debug(f"Story output written: path={self._output_path}, chars={len(result.text)}")
+        self._debug(f"Story output streamed to terminal: chars={len(result.text)}")
         return result.text
 
     def build_messages(self) -> list[dict[str, str]]:

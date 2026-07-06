@@ -37,6 +37,24 @@ llm-chat \
 
 Assets are loaded from the `roleplay/` directory by default.
 
+### Story Mode
+
+Generate one complete standalone story from `story/setting.md`, `story/facts.md`, and
+`story/system_prompt.txt`:
+
+```bash
+llm-chat story \
+  --llama-cpp-path ~/projects/llama.cpp \
+  --model bartowski/dolphin-2.9.4-llama3.1-8b-GGUF:Q4_K_M
+```
+
+Story mode streams the generated story to the terminal. It does not create
+`generated/story.md`. If you want to save a copy, redirect stdout with your shell:
+
+```bash
+llm-chat story --llama-cpp-path ~/projects/llama.cpp --model my-model > story.md
+```
+
 ### Memory (Character Long-Term Facts)
 
 Add persistent character facts to `roleplay/memories.md`:
@@ -221,7 +239,6 @@ mypy src
   - `generation_params.json`: story model generation settings
 - `generated/`: runtime output
   - `llama-server.log`: server logs
-  - `story.md`: default generated story output
   - `story-debug.log`: story verbose/debug trace when `llm-chat story --verbose` is used
   - `story-context-window-*.md`: story request context snapshots in verbose mode
   - `story-token-budget-*.md`: story context-window budget diagnostics in verbose mode

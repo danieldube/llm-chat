@@ -6,6 +6,8 @@ import json
 import os
 import tempfile
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -15,7 +17,6 @@ from llm_chat.cli import (
     DEFAULT_STORY_DEBUG_LOG_PATH,
     DEFAULT_STORY_FACTS_PATH,
     DEFAULT_STORY_GENERATION_PARAMS_PATH,
-    DEFAULT_STORY_OUTPUT_PATH,
     DEFAULT_STORY_SETTING_PATH,
     DEFAULT_STORY_SYSTEM_PROMPT_PATH,
     parse_args,
@@ -60,7 +61,7 @@ class StoryAssetsTests(unittest.TestCase):
         self.assertEqual(args.setting, DEFAULT_STORY_SETTING_PATH)
         self.assertEqual(args.facts, DEFAULT_STORY_FACTS_PATH)
         self.assertEqual(args.generation_params, DEFAULT_STORY_GENERATION_PARAMS_PATH)
-        self.assertEqual(args.story_output, DEFAULT_STORY_OUTPUT_PATH)
+        self.assertFalse(hasattr(args, "story_output"))
         self.assertEqual(args.story_debug_log_file, DEFAULT_STORY_DEBUG_LOG_PATH)
 
     def test_load_story_assets_uses_builtin_system_prompt_when_not_provided(self) -> None:
@@ -147,7 +148,6 @@ class StoryGeneratorTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp_dir:
             root = Path(tmp_dir)
             debug_log = root / "story-debug.log"
-            output = root / "story.md"
             generator = StoryGenerator(
                 self.assets,
                 self.settings,
@@ -155,19 +155,21 @@ class StoryGeneratorTests(unittest.TestCase):
                 _TokenCounter(message_tokens=30),
                 ctx_size=200,
                 reserved_tokens=25,
-                output_path=output,
                 verbose=True,
                 debug_log_path=debug_log,
             )
+            stdout = StringIO()
 
-            result = generator.generate()
+            with redirect_stdout(stdout):
+                result = generator.generate()
 
             self.assertEqual(result, "Once upon a generated time.")
+            self.assertEqual(stdout.getvalue(), "Once upon a generated time.\n")
             trace = debug_log.read_text(encoding="utf-8")
             self.assertIn("starting with step story.generate.total", trace)
             self.assertIn("Story request envelope:", trace)
             self.assertIn("Story generation timing:", trace)
-            self.assertIn("Story output written:", trace)
+            self.assertIn("Story output streamed to terminal:", trace)
 
             context_snapshot = root / "story-context-window-0001.md"
             budget_snapshot = root / "story-token-budget-0001.md"
@@ -190,7 +192,7 @@ class StoryGeneratorTests(unittest.TestCase):
 
 
 class StoryCliEndToEndTests(unittest.TestCase):
-    def test_story_mode_uses_default_story_artifacts_and_output_path(self) -> None:
+    def test_story_mode_uses_default_story_artifacts_and_writes_to_stdout(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             root = Path(tmp_dir)
             story_dir = root / "story"
@@ -231,11 +233,13 @@ class StoryCliEndToEndTests(unittest.TestCase):
                 encoding="utf-8",
             )
             _StoryClient.last_payload = None
+            stdout = StringIO()
 
             old_cwd = Path.cwd()
             try:
                 os.chdir(root)
                 with (
+                    redirect_stdout(stdout),
                     patch(
                         "llm_chat.cli.SharedLlamaServerGuard.ensure_server_running",
                         return_value="reused",
@@ -263,9 +267,9 @@ class StoryCliEndToEndTests(unittest.TestCase):
             finally:
                 os.chdir(old_cwd)
 
-            output_path = root / DEFAULT_STORY_OUTPUT_PATH
             self.assertEqual(exit_code, 0)
-            self.assertEqual(output_path.read_text(encoding="utf-8"), "Once upon a generated time.")
+            self.assertEqual(stdout.getvalue(), "Once upon a generated time.\n")
+            self.assertFalse((root / "generated" / "story.md").exists())
             self.assertIsNotNone(_StoryClient.last_payload)
             assert _StoryClient.last_payload is not None
             rendered = "\n".join(
@@ -277,13 +281,12 @@ class StoryCliEndToEndTests(unittest.TestCase):
             self.assertEqual(_StoryClient.last_payload["temperature"], 0.6)
             self.assertEqual(_StoryClient.last_payload["top_p"], 0.7)
 
-    def test_story_mode_generates_output_file_without_chat_history(self) -> None:
+    def test_story_mode_writes_stdout_without_chat_history(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             root = Path(tmp_dir)
             generation = root / "generation_params.json"
             setting = root / "setting.md"
             facts = root / "facts.md"
-            output = root / "story.md"
             debug_log = root / "story-debug.log"
             history_dir = root / "chats"
             generation.write_text(
@@ -303,8 +306,10 @@ class StoryCliEndToEndTests(unittest.TestCase):
             setting.write_text("A city built on sleeping giants.", encoding="utf-8")
             facts.write_text("The mayor knows the giants are waking.", encoding="utf-8")
             _StoryClient.last_payload = None
+            stdout = StringIO()
 
             with (
+                redirect_stdout(stdout),
                 patch(
                     "llm_chat.cli.SharedLlamaServerGuard.ensure_server_running",
                     return_value="reused",
@@ -328,8 +333,6 @@ class StoryCliEndToEndTests(unittest.TestCase):
                         str(setting),
                         "--facts",
                         str(facts),
-                        "--story-output",
-                        str(output),
                         "--story-reserved-tokens",
                         "8",
                         "--verbose",
@@ -341,7 +344,8 @@ class StoryCliEndToEndTests(unittest.TestCase):
                 )
 
             self.assertEqual(exit_code, 0)
-            self.assertEqual(output.read_text(encoding="utf-8"), "Once upon a generated time.")
+            self.assertIn("Once upon a generated time.\n", stdout.getvalue())
+            self.assertFalse((root / "story.md").exists())
             trace = debug_log.read_text(encoding="utf-8")
             self.assertIn("Story request envelope:", trace)
             self.assertIn("Story generation timing:", trace)
