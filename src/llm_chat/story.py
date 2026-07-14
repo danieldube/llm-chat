@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -14,6 +15,9 @@ from llm_chat.timing import StepTimingLogger
 from llm_chat.token_counter import TokenCounter
 
 DEFAULT_STORY_RESERVED_TOKENS = 128
+DEFAULT_STORY_TARGET_USAGE_RATIO = 0.8
+DEFAULT_STORY_MAX_CONTINUATIONS: int | None = None
+CONTINUATION_ELIGIBLE_FINISH_REASONS = frozenset({"stop", "eos", "eos_token"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,6 +43,8 @@ class StoryGenerator:
         ctx_size: int,
         reserved_tokens: int = DEFAULT_STORY_RESERVED_TOKENS,
         max_tokens_override: int | None = None,
+        target_usage_ratio: float = DEFAULT_STORY_TARGET_USAGE_RATIO,
+        max_continuations: int | None = DEFAULT_STORY_MAX_CONTINUATIONS,
         slot_id: int | None = None,
         verbose: bool = False,
         debug_log_path: Path | None = None,
@@ -47,6 +53,12 @@ class StoryGenerator:
             raise ValueError(f"ctx_size must be a positive integer, got {ctx_size}")
         if reserved_tokens <= 0:
             raise ValueError(f"reserved_tokens must be a positive integer, got {reserved_tokens}")
+        if target_usage_ratio <= 0 or target_usage_ratio > 1:
+            raise ValueError(
+                "target_usage_ratio must be > 0 and <= 1, " f"got {target_usage_ratio}"
+            )
+        if max_continuations is not None and max_continuations < 0:
+            raise ValueError(f"max_continuations must be >= 0, got {max_continuations}")
         self._assets = assets
         self._generation_settings = generation_settings
         self._client = client
@@ -54,6 +66,8 @@ class StoryGenerator:
         self._ctx_size = ctx_size
         self._reserved_tokens = reserved_tokens
         self._max_tokens_override = max_tokens_override
+        self._target_usage_ratio = target_usage_ratio
+        self._max_continuations = max_continuations
         self._verbose = verbose
         self._debug_log_path = debug_log_path
         self._step_timing = StepTimingLogger(self._debug, enabled=self._verbose)
@@ -66,6 +80,14 @@ class StoryGenerator:
         with self._step_timing.step("story.generate.total"):
             with self._step_timing.step("story.generate.prompt_assembly"):
                 messages = self.build_messages()
+
+            with self._step_timing.step("story.generate.budget_hint"):
+                # First pass estimates available generation room so we can
+                # add explicit length guidance.
+                provisional_budget = self.compute_budget(messages)
+                messages = self.build_messages(
+                    generation_tokens_hint=provisional_budget.generation_tokens,
+                )
 
             with self._step_timing.step("story.generate.budget"):
                 budget = self.compute_budget(messages)
@@ -81,10 +103,10 @@ class StoryGenerator:
                 self._debug_request_envelope(messages, budget, payload)
 
             with self._step_timing.step("story.generate.completion"):
-                return self._generate_from_payload(payload)
+                return self._generate_from_payload(payload, budget)
 
-    def _generate_from_payload(self, payload: dict[str, object]) -> str:
-        """Execute the story request, stream the resulting text to stdout, and return it."""
+    def _generate_from_payload(self, payload: dict[str, object], budget: StoryBudget) -> str:
+        """Execute one or more story requests, stream text to stdout, and return final story."""
         self._debug("Story generation started")
         generation_started_at = perf_counter()
         first_chunk_at: float | None = None
@@ -104,28 +126,179 @@ class StoryGenerator:
         if result.used_fallback and result.text:
             print(result.text, end="", flush=True)
             chunks_started = True
-        if chunks_started and not result.text.endswith("\n"):
+
+        full_story = result.text
+        final_finish_reason = result.finish_reason
+        used_fallback = result.used_fallback
+        fallback_seconds = result.fallback_seconds
+        continuation_count = 0
+
+        while self._max_continuations is None or continuation_count < self._max_continuations:
+            generated_tokens_est = (
+                self._token_counter.count_text_tokens(full_story) if full_story else 0
+            )
+            expected_min_tokens = max(1, int(budget.generation_tokens * self._target_usage_ratio))
+            if generated_tokens_est >= expected_min_tokens:
+                break
+            if final_finish_reason not in CONTINUATION_ELIGIBLE_FINISH_REASONS:
+                break
+
+            remaining_tokens = max(0, budget.generation_tokens - generated_tokens_est)
+            continuation_payload = self._build_continuation_payload(
+                story_so_far=full_story,
+                remaining_tokens=remaining_tokens,
+            )
+            if continuation_payload is None:
+                break
+
+            continuation_count += 1
+            self._debug(
+                "Story continuation started: "
+                f"attempt={continuation_count}, generated_tokens_est={generated_tokens_est}, "
+                f"expected_min_tokens={expected_min_tokens}, finish_reason={final_finish_reason}"
+            )
+            continuation_result = self._completion_engine.complete_streaming(
+                continuation_payload,
+                on_delta=write_stdout,
+            )
+            chunk_count = max(chunk_count, continuation_result.streamed_chunk_count)
+            if continuation_result.used_fallback and continuation_result.text:
+                print(continuation_result.text, end="", flush=True)
+                chunks_started = True
+
+            full_story += continuation_result.text
+            final_finish_reason = continuation_result.finish_reason
+            used_fallback = used_fallback or continuation_result.used_fallback
+            if continuation_result.fallback_seconds is not None:
+                fallback_seconds = (fallback_seconds or 0.0) + continuation_result.fallback_seconds
+
+        if chunks_started and full_story and not full_story.endswith("\n"):
             print()
         self._log_generation_timing(
-            reply=result.text,
+            reply=full_story,
             generation_started_at=generation_started_at,
             first_chunk_at=first_chunk_at,
             generation_finished_at=perf_counter(),
             chunk_count=chunk_count,
-            used_fallback=result.used_fallback,
-            fallback_seconds=result.fallback_seconds,
-            finish_reason=result.finish_reason,
+            used_fallback=used_fallback,
+            fallback_seconds=fallback_seconds,
+            finish_reason=final_finish_reason,
         )
-        self._debug(f"Story output streamed to terminal: chars={len(result.text)}")
-        return result.text
+        self._debug(f"Story output streamed to terminal: chars={len(full_story)}")
+        self._warn_if_context_underused(
+            reply=full_story,
+            budget=budget,
+            finish_reason=final_finish_reason,
+        )
+        return full_story
 
-    def build_messages(self) -> list[dict[str, str]]:
+    def _warn_if_context_underused(
+        self,
+        *,
+        reply: str,
+        budget: StoryBudget,
+        finish_reason: str | None,
+    ) -> None:
+        """Warn when generation ends far below the expected budget usage target."""
+        if finish_reason == "length":
+            return
+        reply_tokens_est = self._token_counter.count_text_tokens(reply) if reply else 0
+        expected_min_tokens = max(1, int(budget.generation_tokens * self._target_usage_ratio))
+        if reply_tokens_est >= expected_min_tokens:
+            return
+        print(
+            (
+                "warning: story generation ended before using most of the available context "
+                f"window (estimated {reply_tokens_est}/{budget.generation_tokens} tokens)."
+            ),
+            file=sys.stderr,
+        )
+        print(
+            "hint: re-run the app to retry the story generation with a fuller output.",
+            file=sys.stderr,
+        )
+
+    def _continuation_messages(self, story_so_far: str) -> list[dict[str, str]]:
+        """Build continuation request messages that preserve and extend the current draft."""
+        return [
+            {"role": "system", "content": self._assets.system_prompt.strip()},
+            {
+                "role": "user",
+                "content": (
+                    "Continue the exact same story from the current endpoint. "
+                    "Do not restart, recap, or add section headers. "
+                    "Keep continuity with all established facts and details."
+                ),
+            },
+            {"role": "assistant", "content": story_so_far},
+            {
+                "role": "user",
+                "content": (
+                    "Continue immediately from the final sentence and keep writing until the "
+                    "remaining conflict is fully resolved. Output only story prose."
+                ),
+            },
+        ]
+
+    def _build_continuation_payload(
+        self,
+        *,
+        story_so_far: str,
+        remaining_tokens: int,
+    ) -> dict[str, object] | None:
+        """Build a continuation payload sized to remaining story budget."""
+        if remaining_tokens <= 0:
+            return None
+        messages = self._continuation_messages(story_so_far)
+        prompt_tokens = self._token_counter.count_message_tokens(
+            messages,
+            add_generation_prompt=True,
+        )
+        available_generation_tokens = self._ctx_size - prompt_tokens - self._reserved_tokens
+        if available_generation_tokens <= 0:
+            self._debug(
+                "Skipping continuation: continuation prompt leaves no generation room "
+                f"(ctx_size={self._ctx_size}, prompt_tokens={prompt_tokens}, "
+                f"reserved_tokens={self._reserved_tokens})"
+            )
+            return None
+
+        continuation_max_tokens = min(remaining_tokens, available_generation_tokens)
+        payload = self._completion_engine.build_payload(
+            messages,
+            stream=True,
+            max_tokens=continuation_max_tokens,
+        )
+        self._debug(
+            "Story continuation envelope: "
+            f"prompt_tokens={prompt_tokens}, remaining_tokens={remaining_tokens}, "
+            f"continuation_max_tokens={continuation_max_tokens}"
+        )
+        return payload
+
+    def build_messages(
+        self,
+        *,
+        generation_tokens_hint: int | None = None,
+    ) -> list[dict[str, str]]:
         """Build the complete one-shot story prompt."""
+        length_contract = ""
+        if generation_tokens_hint is not None:
+            minimum_tokens = max(1, int(generation_tokens_hint * self._target_usage_ratio))
+            minimum_words = max(120, int(minimum_tokens * 0.75))
+            length_contract = (
+                "## Length requirement\n"
+                "Use most of the available response budget for this single story.\n"
+                f"Write at least about {minimum_tokens} tokens (roughly {minimum_words} words).\n"
+                "Do not end early; continue until the core conflict is fully resolved.\n\n"
+            )
+
         user_prompt = (
             "Write one complete standalone story using the full available response budget.\n\n"
             "Do not ask follow-up questions. Do not wait for more instructions. "
             "Do not continue an existing story.\n"
             "Respect every provided fact. If facts constrain the setting, treat them as canon.\n\n"
+            f"{length_contract}"
             "## Setting\n"
             f"{self._assets.setting.strip()}\n\n"
             "## Facts that must be respected\n"

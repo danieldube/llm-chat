@@ -8,4 +8,5 @@
 - [0006 - Shared Runtime and Completion Engine for Multiple Workflows](0006-shared-runtime-and-completion-engine.md)
 - [0007 - One-Shot Story Generation Uses Remaining Context Window](0007-one-shot-story-generation-uses-remaining-context.md)
 - [0008 - Story Mode Streams Generated Text To The Terminal](0008-story-mode-streams-to-terminal.md)
+- [0009 - Story Mode Uses Budget-Aware Prompting and Continuations](0009-story-mode-uses-budget-aware-prompting-and-continuations.md)
 

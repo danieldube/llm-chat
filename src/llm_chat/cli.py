@@ -29,7 +29,12 @@ from llm_chat.server import (
     discover_server_slots,
     reserve_slot_for_session,
 )
-from llm_chat.story import DEFAULT_STORY_RESERVED_TOKENS, StoryGenerator
+from llm_chat.story import (
+    DEFAULT_STORY_MAX_CONTINUATIONS,
+    DEFAULT_STORY_RESERVED_TOKENS,
+    DEFAULT_STORY_TARGET_USAGE_RATIO,
+    StoryGenerator,
+)
 from llm_chat.timing import StepTimingLogger
 from llm_chat.token_counter import LlamaCppTokenCounter
 
@@ -323,6 +328,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Optional maximum generated story tokens; default uses all available context",
     )
+    parser.add_argument(
+        "--story-min-usage-ratio",
+        type=ratio_float,
+        default=DEFAULT_STORY_TARGET_USAGE_RATIO,
+        help=(
+            "Expected fraction of story max tokens to use before warning "
+            f"(default: {DEFAULT_STORY_TARGET_USAGE_RATIO})"
+        ),
+    )
+    parser.add_argument(
+        "--story-max-continuations",
+        type=positive_int,
+        default=DEFAULT_STORY_MAX_CONTINUATIONS,
+        help=("Maximum continuation passes when story output ends early " "(default: unlimited)"),
+    )
     args = parser.parse_args(raw_args)
     args.mode = mode
     if args.generation_params is None:
@@ -535,6 +555,8 @@ def _run_story_mode(
             ctx_size=runtime.ctx_size,
             reserved_tokens=args.story_reserved_tokens,
             max_tokens_override=args.story_max_tokens,
+            target_usage_ratio=args.story_min_usage_ratio,
+            max_continuations=args.story_max_continuations,
             slot_id=runtime.slot_id,
             verbose=verbose,
             debug_log_path=debug_log_path,

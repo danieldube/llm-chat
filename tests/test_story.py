@@ -6,7 +6,7 @@ import json
 import os
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
 from typing import Any
@@ -63,6 +63,13 @@ class StoryAssetsTests(unittest.TestCase):
         self.assertEqual(args.generation_params, DEFAULT_STORY_GENERATION_PARAMS_PATH)
         self.assertFalse(hasattr(args, "story_output"))
         self.assertEqual(args.story_debug_log_file, DEFAULT_STORY_DEBUG_LOG_PATH)
+        self.assertEqual(args.story_min_usage_ratio, 0.8)
+        self.assertIsNone(args.story_max_continuations)
+
+    def test_parse_args_accepts_story_max_continuations(self) -> None:
+        args = parse_args(["story", "--story-max-continuations", "3"])
+
+        self.assertEqual(args.story_max_continuations, 3)
 
     def test_load_story_assets_uses_builtin_system_prompt_when_not_provided(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -144,6 +151,23 @@ class StoryGeneratorTests(unittest.TestCase):
         self.assertIn("## Setting", rendered)
         self.assertIn("## Facts that must be respected", rendered)
 
+    def test_story_prompt_can_include_budget_aware_length_contract(self) -> None:
+        generator = StoryGenerator(
+            self.assets,
+            self.settings,
+            _StoryClient(),
+            _TokenCounter(),
+            ctx_size=200,
+            reserved_tokens=10,
+        )
+
+        messages = generator.build_messages(generation_tokens_hint=300)
+        rendered = "\n".join(message["content"] for message in messages)
+
+        self.assertIn("## Length requirement", rendered)
+        self.assertIn("about 240 tokens", rendered)
+        self.assertIn("roughly 180 words", rendered)
+
     def test_verbose_story_generation_writes_debug_artifacts(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             root = Path(tmp_dir)
@@ -189,6 +213,68 @@ class StoryGeneratorTests(unittest.TestCase):
             self.assertIn("- prompt_tokens: 32", budget)
             self.assertIn("- reserved_tokens: 25", budget)
             self.assertIn("- final_generation_tokens: 143", budget)
+
+    def test_story_generation_warns_when_budget_usage_is_too_low(self) -> None:
+        generator = StoryGenerator(
+            self.assets,
+            self.settings,
+            _StoryClient(),
+            _TokenCounter(message_tokens=30),
+            ctx_size=200,
+            reserved_tokens=25,
+        )
+        stdout = StringIO()
+        stderr = StringIO()
+
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            result = generator.generate()
+
+        self.assertEqual(result, "Once upon a generated time.")
+        self.assertEqual(stdout.getvalue(), "Once upon a generated time.\n")
+        warning_output = stderr.getvalue()
+        self.assertIn(
+            "warning: story generation ended before using most of the available context window",
+            warning_output,
+        )
+        self.assertIn("hint: re-run the app", warning_output)
+
+    def test_story_generation_attempts_continuation_for_stop_finish_reason(self) -> None:
+        class _ContinuationClient:
+            def __init__(self) -> None:
+                self.last_stream_finish_reason = "stop"
+                self.calls = 0
+
+            def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any:
+                self.calls += 1
+                if self.calls == 1:
+                    yield "First arc. "
+                    return
+                if self.calls == 2:
+                    yield "Second arc. "
+                    return
+                yield "Final arc."
+
+            def post_json(self, path: str, payload: dict[str, Any]) -> Any:
+                raise AssertionError("non-stream fallback should not be used")
+
+        client = _ContinuationClient()
+        generator = StoryGenerator(
+            self.assets,
+            self.settings,
+            client,
+            _TokenCounter(message_tokens=30),
+            ctx_size=200,
+            reserved_tokens=25,
+            max_continuations=2,
+        )
+        stdout = StringIO()
+
+        with redirect_stdout(stdout):
+            result = generator.generate()
+
+        self.assertEqual(client.calls, 3)
+        self.assertEqual(result, "First arc.Second arc.Final arc.")
+        self.assertEqual(stdout.getvalue(), "First arc. Second arc. Final arc.\n")
 
 
 class StoryCliEndToEndTests(unittest.TestCase):

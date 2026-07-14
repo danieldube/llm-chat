@@ -55,6 +55,18 @@ Story mode streams the generated story to the terminal. It does not create
 llm-chat story --llama-cpp-path ~/projects/llama.cpp --model my-model > story.md
 ```
 
+Story length and context-usage controls:
+
+```bash
+llm-chat story --story-max-tokens 3000          # Optional hard cap for story output
+llm-chat story --story-min-usage-ratio 0.8      # Warn if final output uses less than 80%
+llm-chat story --story-max-continuations 2       # Cap follow-up continuation passes
+```
+
+- By default, story mode continues automatically when the model stops early.
+- Default continuation behavior is unlimited (`--story-max-continuations` unset).
+- If output still underuses the budget after continuations, a warning suggests re-running.
+
 ### Memory (Character Long-Term Facts)
 
 Add persistent character facts to `roleplay/memories.md`:
