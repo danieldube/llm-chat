@@ -157,6 +157,13 @@ class StoryGenerator:
                 f"attempt={continuation_count}, generated_tokens_est={generated_tokens_est}, "
                 f"expected_min_tokens={expected_min_tokens}, finish_reason={final_finish_reason}"
             )
+
+            continuation_separator = self._continuation_paragraph_break(full_story)
+            if continuation_separator:
+                print(continuation_separator, end="", flush=True)
+                chunks_started = True
+                full_story += continuation_separator
+
             continuation_result = self._completion_engine.complete_streaming(
                 continuation_payload,
                 on_delta=write_stdout,
@@ -275,6 +282,16 @@ class StoryGenerator:
             f"continuation_max_tokens={continuation_max_tokens}"
         )
         return payload
+
+    def _continuation_paragraph_break(self, story_so_far: str) -> str:
+        """Return separator needed to start continuation in a new paragraph."""
+        if not story_so_far:
+            return ""
+        if story_so_far.endswith("\n\n"):
+            return ""
+        if story_so_far.endswith("\n"):
+            return "\n"
+        return "\n\n"
 
     def build_messages(
         self,

@@ -247,10 +247,10 @@ class StoryGeneratorTests(unittest.TestCase):
             def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any:
                 self.calls += 1
                 if self.calls == 1:
-                    yield "First arc. "
+                    yield "First arc."
                     return
                 if self.calls == 2:
-                    yield "Second arc. "
+                    yield "Second arc."
                     return
                 yield "Final arc."
 
@@ -273,8 +273,8 @@ class StoryGeneratorTests(unittest.TestCase):
             result = generator.generate()
 
         self.assertEqual(client.calls, 3)
-        self.assertEqual(result, "First arc.Second arc.Final arc.")
-        self.assertEqual(stdout.getvalue(), "First arc. Second arc. Final arc.\n")
+        self.assertEqual(result, "First arc.\n\nSecond arc.\n\nFinal arc.")
+        self.assertEqual(stdout.getvalue(), "First arc.\n\nSecond arc.\n\nFinal arc.\n")
 
 
 class StoryCliEndToEndTests(unittest.TestCase):
