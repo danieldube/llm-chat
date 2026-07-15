@@ -37,6 +37,12 @@ from llm_chat.story import (
 )
 from llm_chat.timing import StepTimingLogger
 from llm_chat.token_counter import LlamaCppTokenCounter
+from llm_chat.workflows import (
+    ChatModeWorkflow,
+    StoryModeWorkflow,
+    WorkflowContext,
+    WorkflowDependencies,
+)
 
 # Default configuration
 DEFAULT_HOST = "127.0.0.1"
@@ -505,6 +511,19 @@ def _build_llm_runtime(
     )
 
 
+def _build_workflow_dependencies() -> WorkflowDependencies:
+    """Package CLI-owned concrete dependencies for workflow services."""
+    return WorkflowDependencies(
+        build_runtime=_build_llm_runtime,
+        chat_session_cls=ChatSession,
+        history_repo_cls=ChatHistoryRepository,
+        memory_repo_cls=MemoryRepository,
+        parse_memory_markdown=parse_memory_markdown,
+        story_generator_cls=StoryGenerator,
+        sleep=time.sleep,
+    )
+
+
 def _run_story_mode(
     args: argparse.Namespace,
     *,
@@ -534,49 +553,49 @@ def _run_story_mode(
         log_step(f"Loading generation settings from {args.generation_params}")
         generation_settings = GenerationSettings.from_json_file(args.generation_params)
 
-    runtime: LlmRuntime | None = None
-    try:
-        runtime = _build_llm_runtime(
-            args,
-            generation_settings,
-            context_max_tokens=args.context_max_tokens,
-            slot_lock_dir=args.chat_history_dir / "_slot-locks",
-            step_timing=step_timing,
-            log_step=log_step,
-            debug_log=debug_log,
-            verbose=verbose,
-        )
+    workflow = StoryModeWorkflow(_build_workflow_dependencies())
+    context = WorkflowContext(
+        args=args,
+        generation_settings=generation_settings,
+        verbose=verbose,
+        step_timing=step_timing,
+        log_step=log_step,
+        debug_log=debug_log,
+        debug_log_path=debug_log_path,
+    )
+    return workflow.run(story_assets, context)
 
-        generator = StoryGenerator(
-            story_assets,
-            generation_settings,
-            runtime.client,
-            runtime.token_counter,
-            ctx_size=runtime.ctx_size,
-            reserved_tokens=args.story_reserved_tokens,
-            max_tokens_override=args.story_max_tokens,
-            target_usage_ratio=args.story_min_usage_ratio,
-            max_continuations=args.story_max_continuations,
-            slot_id=runtime.slot_id,
-            verbose=verbose,
-            debug_log_path=debug_log_path,
-        )
 
-        if verbose:
-            print(f"llama-server ready at {runtime.server_options.base_url}")
-            print(f"server status: {runtime.server_status} llama-server")
-            print(f"log file: {runtime.server_options.log_path}")
-            print(f"ctx size: {runtime.ctx_size}")
-            if runtime.slot_id is not None:
-                print(f"slot: {runtime.slot_id}")
-            if debug_log_path is not None:
-                print(f"story debug log: {debug_log_path}")
+def _run_chat_mode(
+    args: argparse.Namespace,
+    *,
+    verbose: bool,
+    step_timing: StepTimingLogger,
+    log_step: Callable[[str], None],
+    debug_log: Callable[[str], None],
+    debug_log_path: Path | None,
+) -> int:
+    """Run interactive chat mode."""
+    with step_timing.step("startup.load_roleplay_assets"):
+        log_step(f"Loading system prompt from {args.system_prompt}")
+        log_step(f"Loading character profile from {args.character_profile}")
+        assets = load_roleplay_assets(args.system_prompt, args.character_profile)
 
-        generator.generate()
-        return 0
-    finally:
-        if runtime is not None and runtime.slot_reservation is not None:
-            runtime.slot_reservation.release()
+    with step_timing.step("startup.load_generation_settings"):
+        log_step(f"Loading generation settings from {args.generation_params}")
+        generation_settings = GenerationSettings.from_json_file(args.generation_params)
+
+    workflow = ChatModeWorkflow(_build_workflow_dependencies())
+    context = WorkflowContext(
+        args=args,
+        generation_settings=generation_settings,
+        verbose=verbose,
+        step_timing=step_timing,
+        log_step=log_step,
+        debug_log=debug_log,
+        debug_log_path=debug_log_path,
+    )
+    return workflow.run(assets, context)
 
 
 def run(argv: list[str] | None = None) -> int:
@@ -615,139 +634,14 @@ def run(argv: list[str] | None = None) -> int:
             debug_log=debug_log,
             debug_log_path=debug_log_path,
         )
-
-    chat_debug_log_path = debug_log_path
-
-    with step_timing.step("startup.load_roleplay_assets"):
-        log_step(f"Loading system prompt from {args.system_prompt}")
-        assets = load_roleplay_assets(args.system_prompt, args.character_profile)
-
-    with step_timing.step("startup.load_generation_settings"):
-        log_step(f"Loading generation settings from {args.generation_params}")
-        generation_settings = GenerationSettings.from_json_file(args.generation_params)
-
-    # Load memories only when explicitly enabled.
-    memory_repo: MemoryRepository | None = None
-    if args.enable_memory and args.memories.exists():
-        with step_timing.step("startup.load_memories"):
-            log_step(f"Loading memories from {args.memories}")
-            try:
-                memories_content = args.memories.read_text(encoding="utf-8")
-                memory_records = parse_memory_markdown(memories_content)
-                memory_repo = MemoryRepository(args.memory_db_path, verbose=verbose)
-                memory_repo.initialize()
-                added_count = memory_repo.insert_new_memories(memory_records)
-                log_step(
-                    "Memory database ready: "
-                    f"{added_count} new memories added ({len(memory_records)} total in file)"
-                )
-            except ChatCliError:
-                raise
-            except Exception as error:
-                raise ChatCliError(
-                    f"Failed to load memories from {args.memories}: {error}",
-                    hints=[
-                        f"Check that {args.memories} is readable",
-                        "Ensure the file is valid UTF-8 encoded text",
-                        "Try checking the file for special character encoding issues",
-                    ],
-                ) from error
-    elif args.enable_memory and verbose:
-        log_step(f"No memories file found at {args.memories} (optional)")
-    elif verbose:
-        log_step("Memory feature disabled (use --enable-memory to turn it on)")
-
-    history_repo = ChatHistoryRepository(args.chat_history_dir)
-    selected_chat_id = args.chat_id
-    if args.list_chats:
-        chats = history_repo.list_chats(assets.character_name)
-        if not chats:
-            print(f"No saved chats for {assets.character_name}.")
-            print("Start a chat first to create one.")
-        else:
-            print(f"Saved chats for {assets.character_name}:")
-            for chat in chats:
-                print(
-                    f"- {chat.chat_id} ({chat.message_count} messages, updated {chat.updated_at})"
-                )
-        return 0
-
-    if selected_chat_id == "latest":
-        selected_chat_id = history_repo.latest_chat_id(assets.character_name)
-        if selected_chat_id is None:
-            selected_chat_id = history_repo.create_chat(assets.character_name)
-    elif selected_chat_id == "new":
-        selected_chat_id = history_repo.create_chat(assets.character_name)
-
-    chat_lock = history_repo.acquire_chat_lock(assets.character_name, selected_chat_id)
-    session: ChatSession | None = None
-    slot_reservation: SlotReservationHandle | None = None
-    try:
-        with step_timing.step("startup.load_chat_history"):
-            chat_state = history_repo.load_chat_state(assets.character_name, selected_chat_id)
-            initial_messages = chat_state.messages
-            initial_summary = chat_state.conversation_summary
-
-        runtime = _build_llm_runtime(
-            args,
-            generation_settings,
-            context_max_tokens=args.context_max_tokens,
-            slot_lock_dir=args.chat_history_dir / "_slot-locks",
-            step_timing=step_timing,
-            log_step=log_step,
-            debug_log=debug_log,
-            verbose=verbose,
-        )
-        slot_reservation = runtime.slot_reservation
-
-        if verbose and chat_debug_log_path is not None:
-            log_step(f"Writing chat/memory debug trace to {chat_debug_log_path}")
-
-        session = ChatSession(
-            assets,
-            generation_settings,
-            runtime.client,
-            memory_repo=memory_repo,
-            memory_top_k=args.memory_top_k,
-            memory_max_tokens=args.memory_max_tokens,
-            debug_log_path=chat_debug_log_path,
-            history_repo=history_repo,
-            chat_id=selected_chat_id,
-            initial_messages=initial_messages,
-            initial_summary=initial_summary,
-            chat_lock=chat_lock,
-            context_max_tokens=runtime.context_max_tokens,
-            context_reduction_threshold_ratio=args.context_reduction_threshold_ratio,
-            context_keep_recent_messages=args.context_keep_recent_messages,
-            slot_id=runtime.slot_id,
-            verbose=verbose,
-            token_counter=runtime.token_counter,
-        )
-
-        print(f"llama-server ready at {runtime.server_options.base_url}")
-        if runtime.server_status == "reused":
-            print("server status: reused existing compatible llama-server")
-        else:
-            print("server status: started a new llama-server process")
-        print(f"log file: {runtime.server_options.log_path}")
-        print(f"character: {assets.character_name}")
-        print(f"chat: {selected_chat_id}")
-        if chat_debug_log_path is not None:
-            print(f"chat debug log: {chat_debug_log_path}")
-        if runtime.slot_id is not None:
-            print(f"slot: {runtime.slot_id}")
-        if memory_repo is not None:
-            memory_count = memory_repo.count_memories()
-            print(f"memories: {memory_count} loaded")
-        time.sleep(1.0)
-        session.run()
-        return 0
-    finally:
-        if slot_reservation is not None:
-            slot_reservation.release()
-        # If startup fails before ChatSession enters its own lifecycle, release lock here.
-        if session is None:
-            chat_lock.release()
+    return _run_chat_mode(
+        args,
+        verbose=verbose,
+        step_timing=step_timing,
+        log_step=log_step,
+        debug_log=debug_log,
+        debug_log_path=debug_log_path,
+    )
 
 
 def entrypoint() -> int:

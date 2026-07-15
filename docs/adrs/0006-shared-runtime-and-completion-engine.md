@@ -13,7 +13,7 @@ Introduce shared runtime and completion layers while keeping chat and story beha
 
 - `llm_chat.runtime.LlmRuntime` is the shared bundle produced after server startup/discovery. It contains server options, server status, managed client, token counter, slot reservation, selected slot id, detected context size, and resolved prompt budget.
 - `llm_chat.completion.CompletionEngine` centralizes OpenAI-compatible chat-completion payload options, stop-sequence filtering, non-stream fallback parsing, and completion metadata.
-- `llm_chat.chat.ChatSession` remains responsible for interactive character chat: terminal loop, commands, history persistence, memory retrieval, rolling summaries, and chat context reduction.
+- `llm_chat.chat.ChatSession` coordinates interactive character chat, while `llm_chat.chat_services.ChatPersistenceService` handles history/rendering and `llm_chat.chat_services.ChatConversationService` handles memory retrieval, rolling summaries, context reduction, and reply generation.
 - `llm_chat.story.StoryGenerator` is responsible for one-shot story generation: complete prompt assembly, full-context generation budget calculation, generation, and output writing.
 - `llm_chat.cli.run()` dispatches between the default chat mode and story mode. The existing no-subcommand invocation remains chat mode for compatibility; `llm-chat story ...` runs one-shot generation.
 
@@ -28,7 +28,7 @@ Positive:
 Negative:
 
 - The CLI has more orchestration paths.
-- `ChatSession` still contains chat-specific streaming UI code so existing terminal behavior remains stable; not all output concerns moved into `CompletionEngine` in one step.
+- `ChatSession` now acts as a thin coordinator, but chat-specific streaming UI still lives alongside the session wiring for terminal behavior stability.
 
 ## Validation
 Tests cover:
@@ -38,4 +38,3 @@ Tests cover:
 - one-shot story prompt construction without chat memory/history;
 - full-context story budget calculation;
 - artificial end-to-end story CLI generation using fake server/client/token-counter dependencies.
-

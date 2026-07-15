@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import string
 import sys
-import threading
 import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Protocol
 
 from llm_chat.assets import GenerationSettings, RoleplayAssets
+from llm_chat.chat_services import ChatConversationService, ChatPersistenceService, _ThinkingSpinner
 from llm_chat.completion import DEFAULT_STOP_SEQUENCES, CompletionEngine
 from llm_chat.context import (
     ContextReducer,
@@ -95,16 +95,18 @@ class ChatSession:
         )
         self._verbose = verbose
         self._step_timing = StepTimingLogger(self._debug, enabled=self._verbose)
+        self._conversation = ChatConversationService(self, spinner_cls=_ThinkingSpinner)
         self._context_snapshot_index = 0
         self._context_reduction_index = 0
         self._token_count_index = 0
         self._message_token_estimate_cache: dict[tuple[str, str], int] = {}
+        self._persistence = ChatPersistenceService(self)
 
     def run(self) -> None:
         """Run interactive chat loop."""
         needs_full_render = True
         try:
-            self.validate_startup_context_budget()
+            self._conversation.validate_startup_context_budget()
             while True:
                 if needs_full_render:
                     self._render()
@@ -168,7 +170,7 @@ class ChatSession:
                 self._messages.append({"role": "user", "content": user_input})
                 self._debug(f"User turn: {user_input}")
                 print()
-                assistant_reply = self._request_reply()
+                assistant_reply = self._conversation.request_reply()
                 self._messages.append({"role": "assistant", "content": assistant_reply})
                 self._persist_history()
                 self._debug(f"Assistant reply: {assistant_reply}")
@@ -178,30 +180,7 @@ class ChatSession:
 
     def _request_reply(self) -> str:
         """Request reply from model with optional memory context."""
-        with self._step_timing.step("request_reply.total"):
-            with self._step_timing.step("request_reply.memory_context"):
-                system_message = self._build_system_message_with_memory()
-
-            with self._step_timing.step("request_reply.context_assembly"):
-                history_messages, payload = self._build_generation_payload(system_message)
-
-            with self._step_timing.step("request_reply.primary_generation"):
-                reply, finish_reason = self._stream_reply(payload)
-
-            reply, finish_reason = self._continue_reply_if_needed(
-                system_message=system_message,
-                history_messages=history_messages,
-                reply=reply,
-                finish_reason=finish_reason,
-            )
-
-            if finish_reason == "length":
-                self._debug(
-                    "Assistant reply may still be truncated after continuation attempts; "
-                    f"max_tokens={self._generation_settings.max_tokens}"
-                )
-
-            return reply
+        return self._conversation.request_reply()
 
     def _build_system_message_with_memory(self) -> str:
         """Build system prompt augmented with relevant memory snippets."""
@@ -499,47 +478,7 @@ class ChatSession:
 
     def validate_startup_context_budget(self) -> None:
         """Fail fast when required context state cannot fit into configured context budget."""
-        if self._context_max_tokens is None:
-            return
-
-        keep_count = min(self._context_keep_recent_messages, len(self._messages))
-        required_recent_turns = list(self._messages[-keep_count:])
-        summary_text = self._conversation_summary.strip() or "(summary pending)"
-        snapshot = self._build_token_budget_snapshot(
-            system_message=self._assets.combined_system_message,
-            request_history=required_recent_turns,
-            summary_text=summary_text,
-        )
-        decision = self._token_budget_policy.evaluate(snapshot)
-        self._log_token_budget_decision(
-            phase="startup_preflight",
-            snapshot=snapshot,
-            decision=decision,
-        )
-
-        required_tokens = snapshot.total_tokens
-        self._debug(
-            "Startup context budget preflight: "
-            f"required_tokens={required_tokens}, max_tokens={self._context_max_tokens}, "
-            f"required_recent_messages={len(required_recent_turns)}"
-        )
-        if required_tokens <= self._context_max_tokens:
-            return
-
-        raise ChatCliError(
-            "Configured context window is too small for required chat state at startup",
-            hints=[
-                (
-                    "Increase --context-max-tokens to at least "
-                    f"{required_tokens} (current: {self._context_max_tokens})"
-                ),
-                (
-                    "Or lower --context-keep-recent-messages to reduce required recent turns "
-                    f"(current: {self._context_keep_recent_messages})"
-                ),
-                "Or shorten roleplay/system_prompt.txt and roleplay/character_profile.txt",
-            ],
-        )
+        return self._conversation.validate_startup_context_budget()
 
     def _debug_context_assembly(
         self,
@@ -732,60 +671,7 @@ class ChatSession:
 
     def _force_summarize_history(self) -> None:
         """Immediately compress in-memory history, independent of context budget checks."""
-        if not self._messages:
-            print("Conversation is empty; nothing to summarize.")
-            return
-
-        old_message_count = len(self._messages)
-        old_summary = self._conversation_summary
-        reduction_spinner = _ThinkingSpinner("Context> compressing")
-        if reduction_spinner.enabled:
-            reduction_spinner.start()
-        try:
-            new_summary, reduced_history = self._context_reducer.reduce(
-                system_prompt=self._assets.combined_system_message,
-                character_profile=self._assets.character_profile,
-                prior_conversation_summary=old_summary,
-                chat_history=self._messages,
-                summarizer_or_context_limit=self._summarize_context_with_llm,
-            )
-        finally:
-            if reduction_spinner.enabled:
-                reduction_spinner.stop(clear_line=True)
-
-        if len(reduced_history) == old_message_count and new_summary.strip() == old_summary.strip():
-            print("No summarization performed: history already within keep-recent window.")
-            return
-
-        summary_text = new_summary.strip()
-        if not summary_text:
-            raise ChatCliError(
-                "Context summary is required but was empty after manual summarization",
-                hints=[
-                    "Retry /summarize; summary generation may have produced empty output",
-                    (
-                        "Lower --context-keep-recent-messages so more history can be summarized "
-                        f"(current: {self._context_keep_recent_messages})"
-                    ),
-                    "If --verbose is enabled, inspect generated/context-reduction-*.md for details",
-                ],
-            )
-
-        self._conversation_summary = summary_text
-        self._messages = list(reduced_history)
-        self._persist_history()
-        dropped_messages = max(0, old_message_count - len(reduced_history))
-        self._debug(
-            "Manual context compression applied: "
-            f"dropped_messages={dropped_messages}, kept_messages={len(reduced_history)}, "
-            f"summary_updated={summary_text != old_summary.strip()}"
-        )
-        print(
-            "History summarized: "
-            "dropped "
-            f"{dropped_messages} older messages, "
-            f"kept {len(reduced_history)} recent messages."
-        )
+        return self._conversation.force_summarize_history()
 
     def _ensure_system_prompt_fits_context_window(
         self, *, available_tokens_after_system: int, system_tokens: int
@@ -1340,166 +1226,26 @@ class ChatSession:
             handle.write(f"[{timestamp}] {message}\n")
 
     def _render(self) -> None:
-        """Render current chat state to terminal."""
-        clear_terminal()
-        print(f"Character: {self._assets.character_name}")
-        if self._chat_id:
-            print(f"Chat: {self._chat_id}")
-        print("Commands: /, /reset, /summarize, /chats, /newchat, /switch <chat-id>, /quit")
-        print()
-        if not self._messages:
-            print("Conversation is empty.")
-            print()
-            return
-
-        for message in self._messages:
-            speaker = "You" if message["role"] == "user" else self._assets.character_name
-            print(f"{speaker}:")
-            print(message["content"])
-            print()
+        return self._persistence.render()
 
     def _regenerate_last_reply(self) -> None:
-        """Drop the latest assistant message and generate a replacement reply."""
-        if not self._messages or self._messages[-1].get("role") != "assistant":
-            print("Nothing to regenerate yet. Send a message first.")
-            return
+        return self._regenerate_last_reply_impl()
 
-        previous_reply = self._messages.pop()
-        self._debug("Regenerating last assistant reply")
-        print()
-        try:
-            assistant_reply = self._request_reply()
-        except ChatCliError:
-            # Keep transcript stable if regeneration fails.
-            self._messages.append(previous_reply)
-            raise
-        self._messages.append({"role": "assistant", "content": assistant_reply})
-        self._persist_history()
-        self._debug(f"Assistant reply regenerated: {assistant_reply}")
-        print()
+    def _regenerate_last_reply_impl(self) -> None:
+        """Drop the latest assistant message and generate a replacement reply."""
+        return self._conversation.regenerate_last_reply()
 
     def _print_chats(self) -> None:
-        """Print persisted chats for the active character."""
-        if self._history_repo is None:
-            print("No chat history repository configured.")
-            return
-
-        chats = self._history_repo.list_chats(self._assets.character_name)
-        if not chats:
-            print("No saved chats yet. Use /newchat to create one.")
-            return
-
-        print("Saved chats:")
-        for chat in chats:
-            marker = "*" if chat.chat_id == self._chat_id else " "
-            print(
-                f" {marker} {chat.chat_id} ({chat.message_count} messages, "
-                f"updated {chat.updated_at})"
-            )
+        return self._persistence.print_chats()
 
     def _start_new_chat(self) -> None:
-        """Create and switch to a new chat."""
-        if self._history_repo is None:
-            self._messages = []
-            return
-        next_chat_id = self._history_repo.create_chat(self._assets.character_name)
-        next_lock = self._history_repo.acquire_chat_lock(self._assets.character_name, next_chat_id)
-        previous_lock = self._chat_lock
-        self._chat_id = next_chat_id
-        self._chat_lock = next_lock
-        self._messages = []
-        self._conversation_summary = ""
-        if previous_lock is not None:
-            previous_lock.release()
-        print(f"Switched to new chat: {self._chat_id}")
+        return self._persistence.start_new_chat()
 
     def _switch_chat(self, chat_id: str) -> None:
-        """Switch to an existing chat id."""
-        if self._history_repo is None:
-            raise ChatCliError(
-                "Cannot switch chats: history repository is not configured",
-                hints=[
-                    "Start CLI with default generated directory settings",
-                    "Ensure the generated/chat-history directory is writable",
-                ],
-            )
-        if chat_id == self._chat_id:
-            print(f"Already in chat: {chat_id}")
-            return
-
-        next_lock = self._history_repo.acquire_chat_lock(self._assets.character_name, chat_id)
-        try:
-            state = self._history_repo.load_chat_state(self._assets.character_name, chat_id)
-        except Exception:
-            next_lock.release()
-            raise
-
-        previous_lock = self._chat_lock
-        self._chat_id = chat_id
-        self._chat_lock = next_lock
-        self._messages = state.messages
-        self._conversation_summary = state.conversation_summary
-        if previous_lock is not None:
-            previous_lock.release()
-        print(f"Switched to chat: {chat_id}")
+        return self._persistence.switch_chat(chat_id)
 
     def _persist_history(self) -> None:
-        """Persist current chat transcript if persistence is configured."""
-        if self._history_repo is None or self._chat_id is None:
-            return
-        self._history_repo.save_chat(
-            self._assets.character_name,
-            self._chat_id,
-            self._messages,
-            self._conversation_summary,
-        )
+        return self._persistence.persist_history()
 
     def _release_chat_lock(self) -> None:
-        """Release the currently held chat lock if present."""
-        if self._chat_lock is None:
-            return
-        self._chat_lock.release()
-        self._chat_lock = None
-
-
-def clear_terminal() -> None:
-    """Clear terminal if both stdin and stdout are TTY."""
-    if sys.stdin.isatty() and sys.stdout.isatty():
-        print("\033[2J\033[H", end="")
-
-
-class _ThinkingSpinner:
-    """Minimal spinner animation shown while waiting for the first streamed token."""
-
-    def __init__(self, prefix: str, interval_seconds: float = 0.1) -> None:
-        self._prefix = prefix
-        self._interval_seconds = interval_seconds
-        self._stop_event = threading.Event()
-        self._thread: threading.Thread | None = None
-        self.enabled = sys.stdout.isatty()
-
-    def start(self) -> None:
-        if not self.enabled:
-            return
-        self._stop_event.clear()
-        self._thread = threading.Thread(target=self._spin, daemon=True)
-        self._thread.start()
-
-    def stop(self, clear_line: bool = False) -> None:
-        if not self.enabled:
-            return
-        self._stop_event.set()
-        if self._thread is not None:
-            self._thread.join(timeout=1.0)
-            self._thread = None
-        if clear_line:
-            print("\r\033[2K", end="", flush=True)
-
-    def _spin(self) -> None:
-        frames = "|/-\\"
-        index = 0
-        while not self._stop_event.is_set():
-            frame = frames[index % len(frames)]
-            print(f"\r{self._prefix} {frame}", end="", flush=True)
-            index += 1
-            time.sleep(self._interval_seconds)
+        return self._persistence.release_chat_lock()
