@@ -6,6 +6,7 @@ import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, TypedDict, cast
 
 from llm_chat.errors import ChatCliError
 
@@ -15,6 +16,16 @@ Write complete, coherent standalone stories. Use vivid prose, respect all suppli
 and do not ask the user follow-up questions. The story should have a beginning, middle,
 and ending unless the requested format explicitly says otherwise.
 """
+
+REQUIRED_GENERATION_KEYS = (
+    "temperature",
+    "top_p",
+    "min_p",
+    "repeat_penalty",
+    "presence_penalty",
+    "frequency_penalty",
+    "max_tokens",
+)
 
 
 @dataclass(frozen=True)
@@ -48,7 +59,7 @@ class StoryAssets:
 
 
 @dataclass(frozen=True)
-class GenerationSettings:
+class GenerationSettings:  # pylint: disable=too-many-instance-attributes
     """Model generation parameters."""
 
     temperature: float
@@ -62,81 +73,9 @@ class GenerationSettings:
     @classmethod
     def from_json_file(cls, path: Path) -> GenerationSettings:
         """Load generation settings from JSON file."""
-        try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-        except FileNotFoundError as error:
-            raise ChatCliError(
-                f"Required file not found: {path}",
-                hints=[
-                    f"Create a generation parameters file at {path}",
-                    "Use --generation-params to specify a different path",
-                    "See roleplay/generation_params.json for an example",
-                ],
-            ) from error
-        except json.JSONDecodeError as error:
-            error_msg = (
-                f"Invalid JSON in generation parameter file: {path}\n"
-                f"Error: {error.msg} at line {error.lineno}, column {error.colno}"
-            )
-            raise ChatCliError(
-                error_msg,
-                hints=[
-                    "Check the file for syntax errors (missing commas, quotes, etc.)",
-                    "Ensure all keys are properly quoted strings",
-                    "Try using a JSON validator tool online",
-                ],
-            ) from error
-
-        if not isinstance(payload, dict):
-            raise ChatCliError(
-                "Generation parameter file must contain a JSON object (dict), "
-                "not a list or primitive",
-                hints=[
-                    "The top level should be wrapped in curly braces: { ... }",
-                    "See roleplay/generation_params.json for correct format",
-                ],
-            )
-
-        required_keys = (
-            "temperature",
-            "top_p",
-            "min_p",
-            "repeat_penalty",
-            "presence_penalty",
-            "frequency_penalty",
-            "max_tokens",
-        )
-        missing_keys = [key for key in required_keys if key not in payload]
-        if missing_keys:
-            missing = ", ".join(missing_keys)
-            raise ChatCliError(
-                f"Missing generation setting(s): {missing}",
-                hints=[
-                    f"All required keys must be present: {', '.join(required_keys)}",
-                    "See roleplay/generation_params.json for an example",
-                    "Use --generation-params to specify a different file",
-                ],
-            )
-
-        max_tokens = int(payload["max_tokens"])
-        if max_tokens <= 0:
-            raise ChatCliError(
-                f"max_tokens must be a positive integer, got {max_tokens}",
-                hints=[
-                    "Set max_tokens to a value > 0 (e.g., 200, 500, 1000)",
-                    "Larger values allow longer responses but increase inference time",
-                ],
-            )
-
-        return cls(
-            temperature=float(payload["temperature"]),
-            top_p=float(payload["top_p"]),
-            min_p=float(payload["min_p"]),
-            repeat_penalty=float(payload["repeat_penalty"]),
-            presence_penalty=float(payload["presence_penalty"]),
-            frequency_penalty=float(payload["frequency_penalty"]),
-            max_tokens=max_tokens,
-        )
+        payload = _read_generation_payload(path)
+        _validate_generation_keys(payload)
+        return cls(**_generation_values(payload))
 
     def to_request_options(self) -> dict[str, float | int]:
         """Convert to model request options."""
@@ -200,3 +139,85 @@ def read_required_text(path: Path) -> str:
         )
 
     return text
+
+
+def _read_generation_payload(path: Path) -> dict[str, object]:
+    payload = _read_generation_json(path)
+    if not isinstance(payload, dict):
+        raise ChatCliError(
+            "Generation parameter file must contain a JSON object (dict), not a list or primitive",
+            hints=[
+                "The top level should be wrapped in curly braces: { ... }",
+                "See roleplay/generation_params.json for correct format",
+            ],
+        )
+    return payload
+
+
+def _read_generation_json(path: Path) -> Any:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError as error:
+        raise ChatCliError(
+            f"Required file not found: {path}",
+            hints=[
+                f"Create a generation parameters file at {path}",
+                "Use --generation-params to specify a different path",
+                "See roleplay/generation_params.json for an example",
+            ],
+        ) from error
+    except json.JSONDecodeError as error:
+        raise ChatCliError(
+            f"Invalid JSON in generation parameter file: {path}\n"
+            f"Error: {error.msg} at line {error.lineno}, column {error.colno}",
+            hints=[
+                "Check the file for syntax errors (missing commas, quotes, etc.)",
+                "Ensure all keys are properly quoted strings",
+                "Try using a JSON validator tool online",
+            ],
+        ) from error
+
+
+def _validate_generation_keys(payload: dict[str, object]) -> None:
+    missing_keys = [key for key in REQUIRED_GENERATION_KEYS if key not in payload]
+    if not missing_keys:
+        return
+    raise ChatCliError(
+        f"Missing generation setting(s): {', '.join(missing_keys)}",
+        hints=[
+            f"All required keys must be present: {', '.join(REQUIRED_GENERATION_KEYS)}",
+            "See roleplay/generation_params.json for an example",
+            "Use --generation-params to specify a different file",
+        ],
+    )
+
+
+class _GenerationValues(TypedDict):
+    temperature: float
+    top_p: float
+    min_p: float
+    repeat_penalty: float
+    presence_penalty: float
+    frequency_penalty: float
+    max_tokens: int
+
+
+def _generation_values(payload: dict[str, object]) -> _GenerationValues:
+    max_tokens = int(cast(Any, payload["max_tokens"]))
+    if max_tokens <= 0:
+        raise ChatCliError(
+            f"max_tokens must be a positive integer, got {max_tokens}",
+            hints=[
+                "Set max_tokens to a value > 0 (e.g., 200, 500, 1000)",
+                "Larger values allow longer responses but increase inference time",
+            ],
+        )
+    return {
+        "temperature": float(cast(Any, payload["temperature"])),
+        "top_p": float(cast(Any, payload["top_p"])),
+        "min_p": float(cast(Any, payload["min_p"])),
+        "repeat_penalty": float(cast(Any, payload["repeat_penalty"])),
+        "presence_penalty": float(cast(Any, payload["presence_penalty"])),
+        "frequency_penalty": float(cast(Any, payload["frequency_penalty"])),
+        "max_tokens": max_tokens,
+    }

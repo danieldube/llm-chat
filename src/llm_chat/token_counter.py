@@ -9,7 +9,7 @@ from typing import Any, Protocol
 from llm_chat.errors import ChatCliError
 
 
-class TokenizationClient(Protocol):
+class TokenizationClient(Protocol):  # pylint: disable=too-few-public-methods
     """Minimal client methods required for token counting requests."""
 
     def post_json(self, path: str, payload: dict[str, Any]) -> Any: ...
@@ -52,20 +52,19 @@ class LlamaCppTokenCounter:
         cache_key = self._messages_cache_key(messages, add_generation_prompt)
         if cache_key in self._messages_cache:
             return self._messages_cache[cache_key]
-
-        payload = {
-            "messages": messages,
-            "add_generation_prompt": add_generation_prompt,
-        }
-        response = self._client.post_json("/apply-template", payload)
-        rendered_prompt = self._extract_rendered_prompt(response)
-        token_count = self.count_text_tokens(rendered_prompt)
+        token_count = self._request_message_tokens(messages, add_generation_prompt)
         self._messages_cache[cache_key] = token_count
         return token_count
 
-    def _messages_cache_key(
+    def _request_message_tokens(
         self, messages: list[dict[str, str]], add_generation_prompt: bool
-    ) -> str:
+    ) -> int:
+        payload = {"messages": messages, "add_generation_prompt": add_generation_prompt}
+        response = self._client.post_json("/apply-template", payload)
+        return self.count_text_tokens(self._extract_rendered_prompt(response))
+
+    @staticmethod
+    def _messages_cache_key(messages: list[dict[str, str]], add_generation_prompt: bool) -> str:
         raw = json.dumps(
             {
                 "messages": messages,
@@ -76,60 +75,58 @@ class LlamaCppTokenCounter:
         )
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
-    def _extract_rendered_prompt(self, response: Any) -> str:
+    @staticmethod
+    def _extract_rendered_prompt(response: Any) -> str:
         if isinstance(response, str):
             return response
-        if not isinstance(response, dict):
-            raise self._invalid_response_error(
-                endpoint="/apply-template",
-                response=response,
-                expectation="a JSON object with rendered prompt text",
-            )
-
-        for key in ("prompt", "content", "text", "rendered"):
-            value = response.get(key)
-            if isinstance(value, str):
-                return value
-
-        raise self._invalid_response_error(
+        value = _first_value_of_type(response, ("prompt", "content", "text", "rendered"), str)
+        if isinstance(value, str):
+            return value
+        raise _invalid_response_error(
             endpoint="/apply-template",
             response=response,
             expectation="a prompt string under one of: prompt/content/text/rendered",
         )
 
-    def _extract_token_count(self, response: Any) -> int:
+    @staticmethod
+    def _extract_token_count(response: Any) -> int:
         if isinstance(response, list):
             return len(response)
-        if not isinstance(response, dict):
-            raise self._invalid_response_error(
-                endpoint="/tokenize",
-                response=response,
-                expectation="a JSON object with token ids",
-            )
-
-        for key in ("tokens", "ids"):
-            value = response.get(key)
-            if isinstance(value, list):
-                return len(value)
-
-        n_tokens = response.get("n_tokens")
-        if isinstance(n_tokens, int) and n_tokens >= 0:
-            return n_tokens
-
-        raise self._invalid_response_error(
+        if isinstance(response, dict):
+            return _extract_dict_token_count(response)
+        raise _invalid_response_error(
             endpoint="/tokenize",
             response=response,
             expectation="a token list under tokens/ids or integer n_tokens",
         )
 
-    def _invalid_response_error(
-        self, *, endpoint: str, response: Any, expectation: str
-    ) -> ChatCliError:
-        return ChatCliError(
-            f"{endpoint} returned an unexpected response format: {response}",
-            hints=[
-                f"Expected {expectation}",
-                "Check that llama-server supports this endpoint format",
-                "See logs: generated/llama-server.log",
-            ],
-        )
+
+def _first_value_of_type(response: Any, keys: tuple[str, ...], value_type: type[Any]) -> Any | None:
+    if not isinstance(response, dict):
+        return None
+    return next((response[key] for key in keys if isinstance(response.get(key), value_type)), None)
+
+
+def _extract_dict_token_count(response: dict[str, Any]) -> int:
+    tokens = _first_value_of_type(response, ("tokens", "ids"), list)
+    if isinstance(tokens, list):
+        return len(tokens)
+    n_tokens = response.get("n_tokens")
+    if isinstance(n_tokens, int) and n_tokens >= 0:
+        return n_tokens
+    raise _invalid_response_error(
+        endpoint="/tokenize",
+        response=response,
+        expectation="a token list under tokens/ids or integer n_tokens",
+    )
+
+
+def _invalid_response_error(*, endpoint: str, response: Any, expectation: str) -> ChatCliError:
+    return ChatCliError(
+        f"{endpoint} returned an unexpected response format: {response}",
+        hints=[
+            f"Expected {expectation}",
+            "Check that llama-server supports this endpoint format",
+            "See logs: generated/llama-server.log",
+        ],
+    )
