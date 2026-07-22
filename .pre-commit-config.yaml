@@ -7,9 +7,17 @@ repos:
       - id: ruff-format
   - repo: local
     hooks:
+      - id: pylint
+        name: pylint
+        entry: pylint src tests chat_cli.py
+        language: system
+        pass_filenames: false
+        types: [python]
+        files: ^(src/|tests/|chat_cli\.py$)
+  - repo: local
+    hooks:
       - id: mypy
         name: mypy
         entry: mypy src
         language: system
         pass_filenames: false
-

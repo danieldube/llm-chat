@@ -14,7 +14,7 @@ from llm_chat.history import ChatHistoryRepository
 from llm_chat.memory import MemoryRecord, MemoryRepository
 from llm_chat.runtime import LlmRuntime
 from llm_chat.server import SlotReservationHandle
-from llm_chat.story import StoryGenerator
+from llm_chat.story import StoryGenerator, StoryGeneratorOptions
 from llm_chat.timing import StepTimingLogger
 
 BuildRuntime = Callable[..., LlmRuntime]
@@ -260,14 +260,16 @@ class StoryModeWorkflow:
             context.generation_settings,
             runtime.client,
             runtime.token_counter,
-            ctx_size=runtime.ctx_size,
-            reserved_tokens=args.story_reserved_tokens,
-            max_tokens_override=args.story_max_tokens,
-            target_usage_ratio=args.story_min_usage_ratio,
-            max_continuations=args.story_max_continuations,
-            slot_id=runtime.slot_id,
-            verbose=context.verbose,
-            debug_log_path=context.debug_log_path,
+            options=StoryGeneratorOptions(
+                ctx_size=runtime.ctx_size,
+                reserved_tokens=args.story_reserved_tokens,
+                max_tokens_override=args.story_max_tokens,
+                target_usage_ratio=args.story_min_usage_ratio,
+                max_continuations=args.story_max_continuations,
+                slot_id=runtime.slot_id,
+                verbose=context.verbose,
+                debug_log_path=context.debug_log_path,
+            ),
         )
 
         if context.verbose:

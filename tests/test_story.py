@@ -24,7 +24,7 @@ from llm_chat.cli import (
 )
 from llm_chat.errors import ChatCliError
 from llm_chat.server import SlotInventory
-from llm_chat.story import StoryGenerator
+from llm_chat.story import StoryGenerator, StoryGeneratorOptions
 
 
 class _TokenCounter:
@@ -109,8 +109,7 @@ class StoryGeneratorTests(unittest.TestCase):
             self.settings,
             _StoryClient(),
             _TokenCounter(message_tokens=30),
-            ctx_size=200,
-            reserved_tokens=25,
+            options=StoryGeneratorOptions(ctx_size=200, reserved_tokens=25),
         )
 
         budget = generator.compute_budget(generator.build_messages())
@@ -124,8 +123,7 @@ class StoryGeneratorTests(unittest.TestCase):
             self.settings,
             _StoryClient(),
             _TokenCounter(message_tokens=100),
-            ctx_size=110,
-            reserved_tokens=10,
+            options=StoryGeneratorOptions(ctx_size=110, reserved_tokens=10),
         )
 
         with self.assertRaises(ChatCliError) as ctx:
@@ -140,8 +138,7 @@ class StoryGeneratorTests(unittest.TestCase):
             self.settings,
             _StoryClient(),
             _TokenCounter(),
-            ctx_size=200,
-            reserved_tokens=10,
+            options=StoryGeneratorOptions(ctx_size=200, reserved_tokens=10),
         )
 
         messages = generator.build_messages()
@@ -157,8 +154,7 @@ class StoryGeneratorTests(unittest.TestCase):
             self.settings,
             _StoryClient(),
             _TokenCounter(),
-            ctx_size=200,
-            reserved_tokens=10,
+            options=StoryGeneratorOptions(ctx_size=200, reserved_tokens=10),
         )
 
         messages = generator.build_messages(generation_tokens_hint=300)
@@ -177,10 +173,9 @@ class StoryGeneratorTests(unittest.TestCase):
                 self.settings,
                 _StoryClient(),
                 _TokenCounter(message_tokens=30),
-                ctx_size=200,
-                reserved_tokens=25,
-                verbose=True,
-                debug_log_path=debug_log,
+                options=StoryGeneratorOptions(
+                    ctx_size=200, reserved_tokens=25, verbose=True, debug_log_path=debug_log
+                ),
             )
             stdout = StringIO()
 
@@ -220,8 +215,7 @@ class StoryGeneratorTests(unittest.TestCase):
             self.settings,
             _StoryClient(),
             _TokenCounter(message_tokens=30),
-            ctx_size=200,
-            reserved_tokens=25,
+            options=StoryGeneratorOptions(ctx_size=200, reserved_tokens=25),
         )
         stdout = StringIO()
         stderr = StringIO()
@@ -263,9 +257,7 @@ class StoryGeneratorTests(unittest.TestCase):
             self.settings,
             client,
             _TokenCounter(message_tokens=30),
-            ctx_size=200,
-            reserved_tokens=25,
-            max_continuations=2,
+            options=StoryGeneratorOptions(ctx_size=200, reserved_tokens=25, max_continuations=2),
         )
         stdout = StringIO()
 

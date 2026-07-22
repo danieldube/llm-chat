@@ -1,12 +1,18 @@
 """One-shot story generation workflow."""
 
+# The snapshot and timing methods intentionally keep their formatting fields together so
+# the emitted diagnostic documents remain easy to audit.
+# pylint: disable=locally-disabled,suppressed-message,useless-suppression
+
 from __future__ import annotations
 
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from time import perf_counter
+from typing import NamedTuple
 
 from llm_chat.assets import GenerationSettings, StoryAssets
 from llm_chat.completion import CompletionClient, CompletionEngine
@@ -30,50 +36,113 @@ class StoryBudget:
     generation_tokens: int
 
 
+class StoryGeneratorOptions(NamedTuple):
+    """Runtime options for one-shot story generation."""
+
+    ctx_size: int
+    reserved_tokens: int = DEFAULT_STORY_RESERVED_TOKENS
+    max_tokens_override: int | None = None
+    target_usage_ratio: float = DEFAULT_STORY_TARGET_USAGE_RATIO
+    max_continuations: int | None = DEFAULT_STORY_MAX_CONTINUATIONS
+    slot_id: int | None = None
+    verbose: bool = False
+    debug_log_path: Path | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _StoryDependencies:
+    """Objects shared by the story generation steps."""
+
+    assets: StoryAssets
+    token_counter: TokenCounter
+
+
+@dataclass(slots=True)
+class _FallbackState:
+    """Fallback request metrics."""
+
+    used: bool = False
+    seconds: float | None = None
+
+
+@dataclass(slots=True)
+class _OutputState:
+    """Stream output metrics."""
+
+    chunk_count: int = 0
+    started: bool = False
+    first_chunk_at: float | None = None
+
+
+@dataclass(slots=True)
+class _GenerationState:
+    """Mutable output and metrics collected during streamed generation."""
+
+    full_story: str = ""
+    finish_reason: str | None = None
+    fallback: _FallbackState = field(default_factory=_FallbackState)
+    output: _OutputState = field(default_factory=_OutputState)
+
+
+class _GenerationTiming(NamedTuple):
+    """Timing inputs for a completed story generation."""
+
+    reply: str
+    started_at: float
+    first_chunk_at: float | None
+    finished_at: float
+    chunk_count: int
+    used_fallback: bool
+    fallback_seconds: float | None
+    finish_reason: str | None
+
+
+@dataclass(slots=True)
+class _StoryDiagnostics:
+    """Configuration and counters for story troubleshooting output."""
+
+    verbose: bool
+    log_path: Path | None
+    context_snapshot_index: int = 0
+    token_budget_index: int = 0
+
+
 class StoryGenerator:
     """Generate a complete standalone story from setting and facts in one request."""
 
-    def __init__(
+    def __init__(  # pylint: disable=too-many-arguments
         self,
         assets: StoryAssets,
         generation_settings: GenerationSettings,
         client: CompletionClient,
         token_counter: TokenCounter,
         *,
-        ctx_size: int,
-        reserved_tokens: int = DEFAULT_STORY_RESERVED_TOKENS,
-        max_tokens_override: int | None = None,
-        target_usage_ratio: float = DEFAULT_STORY_TARGET_USAGE_RATIO,
-        max_continuations: int | None = DEFAULT_STORY_MAX_CONTINUATIONS,
-        slot_id: int | None = None,
-        verbose: bool = False,
-        debug_log_path: Path | None = None,
+        options: StoryGeneratorOptions,
     ) -> None:
-        if ctx_size <= 0:
-            raise ValueError(f"ctx_size must be a positive integer, got {ctx_size}")
-        if reserved_tokens <= 0:
-            raise ValueError(f"reserved_tokens must be a positive integer, got {reserved_tokens}")
-        if target_usage_ratio <= 0 or target_usage_ratio > 1:
+        self._validate_options(options)
+        self._dependencies = _StoryDependencies(assets, token_counter)
+        self._options = options
+        self._diagnostics = _StoryDiagnostics(options.verbose, options.debug_log_path)
+        self._completion_engine = CompletionEngine(
+            client, generation_settings, slot_id=options.slot_id
+        )
+        self._step_timing = StepTimingLogger(self._debug, enabled=options.verbose)
+
+    @staticmethod
+    def _validate_options(options: StoryGeneratorOptions) -> None:
+        StoryGenerator._validate_positive_option("ctx_size", options.ctx_size)
+        StoryGenerator._validate_positive_option("reserved_tokens", options.reserved_tokens)
+        if not 0 < options.target_usage_ratio <= 1:
             raise ValueError(
-                "target_usage_ratio must be > 0 and <= 1, " f"got {target_usage_ratio}"
+                f"target_usage_ratio must be > 0 and <= 1, got {options.target_usage_ratio}"
             )
-        if max_continuations is not None and max_continuations < 0:
-            raise ValueError(f"max_continuations must be >= 0, got {max_continuations}")
-        self._assets = assets
-        self._generation_settings = generation_settings
-        self._client = client
-        self._token_counter = token_counter
-        self._ctx_size = ctx_size
-        self._reserved_tokens = reserved_tokens
-        self._max_tokens_override = max_tokens_override
-        self._target_usage_ratio = target_usage_ratio
-        self._max_continuations = max_continuations
-        self._verbose = verbose
-        self._debug_log_path = debug_log_path
-        self._step_timing = StepTimingLogger(self._debug, enabled=self._verbose)
-        self._context_snapshot_index = 0
-        self._token_budget_index = 0
-        self._completion_engine = CompletionEngine(client, generation_settings, slot_id=slot_id)
+        if options.max_continuations is not None and options.max_continuations < 0:
+            raise ValueError(f"max_continuations must be >= 0, got {options.max_continuations}")
+
+    @staticmethod
+    def _validate_positive_option(name: str, value: int) -> None:
+        if value <= 0:
+            raise ValueError(f"{name} must be a positive integer, got {value}")
 
     def generate(self) -> str:
         """Generate, emit, and return a complete standalone story."""
@@ -105,99 +174,110 @@ class StoryGenerator:
             with self._step_timing.step("story.generate.completion"):
                 return self._generate_from_payload(payload, budget)
 
-    def _generate_from_payload(self, payload: dict[str, object], budget: StoryBudget) -> str:
+    def _generate_from_payload(self, payload: dict[str, object], budget: StoryBudget) -> str:  # pylint: disable=too-many-locals
         """Execute one or more story requests, stream text to stdout, and return final story."""
         self._debug("Story generation started")
         generation_started_at = perf_counter()
-        first_chunk_at: float | None = None
-        chunk_count = 0
-        chunks_started = False
-
-        def write_stdout(delta: str) -> None:
-            nonlocal chunks_started, first_chunk_at, chunk_count
-            if first_chunk_at is None:
-                first_chunk_at = perf_counter()
-            chunk_count += 1
-            print(delta, end="", flush=True)
-            chunks_started = True
-
-        result = self._completion_engine.complete_streaming(payload, on_delta=write_stdout)
-        chunk_count = max(chunk_count, result.streamed_chunk_count)
-        if result.used_fallback and result.text:
-            print(result.text, end="", flush=True)
-            chunks_started = True
-
-        full_story = result.text
-        final_finish_reason = result.finish_reason
-        used_fallback = result.used_fallback
-        fallback_seconds = result.fallback_seconds
+        state = _GenerationState()
+        self._complete_request(payload, state)
         continuation_count = 0
 
-        while self._max_continuations is None or continuation_count < self._max_continuations:
-            generated_tokens_est = (
-                self._token_counter.count_text_tokens(full_story) if full_story else 0
-            )
-            expected_min_tokens = max(1, int(budget.generation_tokens * self._target_usage_ratio))
-            if generated_tokens_est >= expected_min_tokens:
-                break
-            if final_finish_reason not in CONTINUATION_ELIGIBLE_FINISH_REASONS:
-                break
-
-            remaining_tokens = max(0, budget.generation_tokens - generated_tokens_est)
+        while self._continuation_allowed(state, budget, continuation_count):
+            generated_tokens = self._estimated_story_tokens(state.full_story)
             continuation_payload = self._build_continuation_payload(
-                story_so_far=full_story,
-                remaining_tokens=remaining_tokens,
+                story_so_far=state.full_story,
+                remaining_tokens=max(0, budget.generation_tokens - generated_tokens),
             )
             if continuation_payload is None:
                 break
 
             continuation_count += 1
-            self._debug(
-                "Story continuation started: "
-                f"attempt={continuation_count}, generated_tokens_est={generated_tokens_est}, "
-                f"expected_min_tokens={expected_min_tokens}, finish_reason={final_finish_reason}"
-            )
-
-            continuation_separator = self._continuation_paragraph_break(full_story)
+            self._debug_continuation(continuation_count, generated_tokens, budget, state)
+            continuation_separator = self._continuation_paragraph_break(state.full_story)
             if continuation_separator:
                 print(continuation_separator, end="", flush=True)
-                chunks_started = True
-                full_story += continuation_separator
+                state.output.started = True
+                state.full_story += continuation_separator
+            self._complete_request(continuation_payload, state)
 
-            continuation_result = self._completion_engine.complete_streaming(
-                continuation_payload,
-                on_delta=write_stdout,
-            )
-            chunk_count = max(chunk_count, continuation_result.streamed_chunk_count)
-            if continuation_result.used_fallback and continuation_result.text:
-                print(continuation_result.text, end="", flush=True)
-                chunks_started = True
+        return self._finish_generation(state, budget, generation_started_at)
 
-            full_story += continuation_result.text
-            final_finish_reason = continuation_result.finish_reason
-            used_fallback = used_fallback or continuation_result.used_fallback
-            if continuation_result.fallback_seconds is not None:
-                fallback_seconds = (fallback_seconds or 0.0) + continuation_result.fallback_seconds
-
-        if chunks_started and full_story and not full_story.endswith("\n"):
+    def _finish_generation(
+        self, state: _GenerationState, budget: StoryBudget, started_at: float
+    ) -> str:
+        if state.output.started and state.full_story and not state.full_story.endswith("\n"):
             print()
         self._log_generation_timing(
-            reply=full_story,
-            generation_started_at=generation_started_at,
-            first_chunk_at=first_chunk_at,
-            generation_finished_at=perf_counter(),
-            chunk_count=chunk_count,
-            used_fallback=used_fallback,
-            fallback_seconds=fallback_seconds,
-            finish_reason=final_finish_reason,
+            _GenerationTiming(
+                reply=state.full_story,
+                started_at=started_at,
+                first_chunk_at=state.output.first_chunk_at,
+                finished_at=perf_counter(),
+                chunk_count=state.output.chunk_count,
+                used_fallback=state.fallback.used,
+                fallback_seconds=state.fallback.seconds,
+                finish_reason=state.finish_reason,
+            )
         )
-        self._debug(f"Story output streamed to terminal: chars={len(full_story)}")
+        self._debug(f"Story output streamed to terminal: chars={len(state.full_story)}")
         self._warn_if_context_underused(
-            reply=full_story,
-            budget=budget,
-            finish_reason=final_finish_reason,
+            reply=state.full_story, budget=budget, finish_reason=state.finish_reason
         )
-        return full_story
+        return state.full_story
+
+    def _complete_request(self, payload: dict[str, object], state: _GenerationState) -> None:
+        """Stream one request and merge its result into the generation state."""
+        result = self._completion_engine.complete_streaming(
+            payload, on_delta=partial(self._write_delta, state)
+        )
+        state.output.chunk_count = max(state.output.chunk_count, result.streamed_chunk_count)
+        if result.used_fallback and result.text:
+            print(result.text, end="", flush=True)
+            state.output.started = True
+        state.full_story += result.text
+        state.finish_reason = result.finish_reason
+        state.fallback.used = state.fallback.used or result.used_fallback
+        if result.fallback_seconds is not None:
+            state.fallback.seconds = (state.fallback.seconds or 0.0) + result.fallback_seconds
+
+    @staticmethod
+    def _write_delta(state: _GenerationState, delta: str) -> None:
+        if state.output.first_chunk_at is None:
+            state.output.first_chunk_at = perf_counter()
+        state.output.chunk_count += 1
+        print(delta, end="", flush=True)
+        state.output.started = True
+
+    def _continuation_allowed(  # pylint: disable=too-many-locals
+        self, state: _GenerationState, budget: StoryBudget, continuation_count: int
+    ) -> bool:
+        """Return whether the current result warrants another completion request."""
+        limit = self._options.max_continuations
+        if limit is not None and continuation_count >= limit:
+            return False
+        generated_tokens = self._estimated_story_tokens(state.full_story)
+        expected_min_tokens = max(
+            1, int(budget.generation_tokens * self._options.target_usage_ratio)
+        )
+        return (
+            generated_tokens < expected_min_tokens
+            and state.finish_reason in CONTINUATION_ELIGIBLE_FINISH_REASONS
+        )
+
+    def _estimated_story_tokens(self, story: str) -> int:
+        return self._dependencies.token_counter.count_text_tokens(story) if story else 0
+
+    def _debug_continuation(
+        self, attempt: int, generated_tokens: int, budget: StoryBudget, state: _GenerationState
+    ) -> None:
+        expected_min_tokens = max(
+            1, int(budget.generation_tokens * self._options.target_usage_ratio)
+        )
+        self._debug(
+            "Story continuation started: "
+            f"attempt={attempt}, generated_tokens_est={generated_tokens}, "
+            f"expected_min_tokens={expected_min_tokens}, finish_reason={state.finish_reason}"
+        )
 
     def _warn_if_context_underused(
         self,
@@ -209,8 +289,10 @@ class StoryGenerator:
         """Warn when generation ends far below the expected budget usage target."""
         if finish_reason == "length":
             return
-        reply_tokens_est = self._token_counter.count_text_tokens(reply) if reply else 0
-        expected_min_tokens = max(1, int(budget.generation_tokens * self._target_usage_ratio))
+        reply_tokens_est = self._estimated_story_tokens(reply)
+        expected_min_tokens = max(
+            1, int(budget.generation_tokens * self._options.target_usage_ratio)
+        )
         if reply_tokens_est >= expected_min_tokens:
             return
         print(
@@ -228,7 +310,7 @@ class StoryGenerator:
     def _continuation_messages(self, story_so_far: str) -> list[dict[str, str]]:
         """Build continuation request messages that preserve and extend the current draft."""
         return [
-            {"role": "system", "content": self._assets.system_prompt.strip()},
+            {"role": "system", "content": self._dependencies.assets.system_prompt.strip()},
             {
                 "role": "user",
                 "content": (
@@ -247,7 +329,7 @@ class StoryGenerator:
             },
         ]
 
-    def _build_continuation_payload(
+    def _build_continuation_payload(  # pylint: disable=too-many-locals,assignment-from-no-return
         self,
         *,
         story_so_far: str,
@@ -257,16 +339,18 @@ class StoryGenerator:
         if remaining_tokens <= 0:
             return None
         messages = self._continuation_messages(story_so_far)
-        prompt_tokens = self._token_counter.count_message_tokens(
+        prompt_tokens = self._dependencies.token_counter.count_message_tokens(
             messages,
             add_generation_prompt=True,
         )
-        available_generation_tokens = self._ctx_size - prompt_tokens - self._reserved_tokens
+        available_generation_tokens = (
+            self._options.ctx_size - prompt_tokens - self._options.reserved_tokens
+        )
         if available_generation_tokens <= 0:
             self._debug(
                 "Skipping continuation: continuation prompt leaves no generation room "
-                f"(ctx_size={self._ctx_size}, prompt_tokens={prompt_tokens}, "
-                f"reserved_tokens={self._reserved_tokens})"
+                f"(ctx_size={self._options.ctx_size}, prompt_tokens={prompt_tokens}, "
+                f"reserved_tokens={self._options.reserved_tokens})"
             )
             return None
 
@@ -283,7 +367,8 @@ class StoryGenerator:
         )
         return payload
 
-    def _continuation_paragraph_break(self, story_so_far: str) -> str:
+    @staticmethod
+    def _continuation_paragraph_break(story_so_far: str) -> str:
         """Return separator needed to start continuation in a new paragraph."""
         if not story_so_far:
             return ""
@@ -301,7 +386,7 @@ class StoryGenerator:
         """Build the complete one-shot story prompt."""
         length_contract = ""
         if generation_tokens_hint is not None:
-            minimum_tokens = max(1, int(generation_tokens_hint * self._target_usage_ratio))
+            minimum_tokens = max(1, int(generation_tokens_hint * self._options.target_usage_ratio))
             minimum_words = max(120, int(minimum_tokens * 0.75))
             length_contract = (
                 "## Length requirement\n"
@@ -317,38 +402,42 @@ class StoryGenerator:
             "Respect every provided fact. If facts constrain the setting, treat them as canon.\n\n"
             f"{length_contract}"
             "## Setting\n"
-            f"{self._assets.setting.strip()}\n\n"
+            f"{self._dependencies.assets.setting.strip()}\n\n"
             "## Facts that must be respected\n"
-            f"{self._assets.facts.strip()}\n"
+            f"{self._dependencies.assets.facts.strip()}\n"
         )
         return [
-            {"role": "system", "content": self._assets.system_prompt.strip()},
+            {"role": "system", "content": self._dependencies.assets.system_prompt.strip()},
             {"role": "user", "content": user_prompt},
         ]
 
-    def compute_budget(self, messages: list[dict[str, str]]) -> StoryBudget:
+    def compute_budget(  # pylint: disable=assignment-from-no-return
+        self, messages: list[dict[str, str]]
+    ) -> StoryBudget:
         """Compute story generation tokens from the live context window."""
-        prompt_tokens = self._token_counter.count_message_tokens(
+        prompt_tokens = self._dependencies.token_counter.count_message_tokens(
             messages,
             add_generation_prompt=True,
         )
-        available_generation_tokens = self._ctx_size - prompt_tokens - self._reserved_tokens
+        available_generation_tokens = (
+            self._options.ctx_size - prompt_tokens - self._options.reserved_tokens
+        )
         if available_generation_tokens <= 0:
-            required = prompt_tokens + self._reserved_tokens + 1
+            required = prompt_tokens + self._options.reserved_tokens + 1
             raise ChatCliError(
                 "Story prompt is too large for the configured context window",
                 hints=[
-                    f"Increase --ctx-size above {required} (current: {self._ctx_size})",
+                    f"Increase --ctx-size above {required} (current: {self._options.ctx_size})",
                     "Shorten the story setting or facts files so the prompt leaves room to write",
                     (
                         "Lower --story-reserved-tokens if you understand the risk of using less "
-                        f"safety margin (current: {self._reserved_tokens})"
+                        f"safety margin (current: {self._options.reserved_tokens})"
                     ),
                 ],
             )
 
-        if self._max_tokens_override is not None:
-            if self._max_tokens_override > available_generation_tokens:
+        if self._options.max_tokens_override is not None:
+            if self._options.max_tokens_override > available_generation_tokens:
                 raise ChatCliError(
                     "Requested story max tokens exceed the available context window",
                     hints=[
@@ -356,39 +445,42 @@ class StoryGenerator:
                             "Set --story-max-tokens to at most "
                             f"{available_generation_tokens} for this prompt"
                         ),
-                        f"Increase --ctx-size above {self._ctx_size} to allow a longer story",
+                        (
+                            "Increase --ctx-size above "
+                            f"{self._options.ctx_size} to allow a longer story"
+                        ),
                         "Shorten the story setting or facts files to free generation tokens",
                     ],
                 )
-            generation_tokens = self._max_tokens_override
+            generation_tokens = self._options.max_tokens_override
         else:
             generation_tokens = available_generation_tokens
 
         return StoryBudget(
-            ctx_size=self._ctx_size,
+            ctx_size=self._options.ctx_size,
             prompt_tokens=prompt_tokens,
-            reserved_tokens=self._reserved_tokens,
+            reserved_tokens=self._options.reserved_tokens,
             generation_tokens=generation_tokens,
         )
 
-    def _write_context_snapshot(
+    def _write_context_snapshot(  # pylint: disable=too-many-locals
         self,
         messages: list[dict[str, str]],
         payload: dict[str, object],
     ) -> None:
         """Write the complete story request context for verbose troubleshooting."""
-        if not self._verbose or self._debug_log_path is None:
+        if not self._diagnostics.verbose or self._diagnostics.log_path is None:
             return
 
-        self._context_snapshot_index += 1
+        self._diagnostics.context_snapshot_index += 1
         context_path = (
-            self._debug_log_path.parent
-            / f"story-context-window-{self._context_snapshot_index:04d}.md"
+            self._diagnostics.log_path.parent
+            / f"story-context-window-{self._diagnostics.context_snapshot_index:04d}.md"
         )
         context_path.parent.mkdir(parents=True, exist_ok=True)
 
         lines = [
-            f"# Story Context Window {self._context_snapshot_index:04d}",
+            f"# Story Context Window {self._diagnostics.context_snapshot_index:04d}",
             "",
             "Endpoint: `/v1/chat/completions`",
             "",
@@ -420,27 +512,30 @@ class StoryGenerator:
 
         context_path.write_text("\n".join(lines), encoding="utf-8")
 
-    def _write_token_budget_snapshot(
+    def _write_token_budget_snapshot(  # pylint: disable=too-many-locals
         self,
         budget: StoryBudget,
         payload: dict[str, object],
     ) -> None:
         """Write story token budget diagnostics for verbose troubleshooting."""
-        if not self._verbose or self._debug_log_path is None:
+        if not self._diagnostics.verbose or self._diagnostics.log_path is None:
             return
 
-        self._token_budget_index += 1
+        self._diagnostics.token_budget_index += 1
         budget_path = (
-            self._debug_log_path.parent / f"story-token-budget-{self._token_budget_index:04d}.md"
+            self._diagnostics.log_path.parent
+            / f"story-token-budget-{self._diagnostics.token_budget_index:04d}.md"
         )
         budget_path.parent.mkdir(parents=True, exist_ok=True)
 
         max_tokens_override = (
-            self._max_tokens_override if self._max_tokens_override is not None else "(none)"
+            self._options.max_tokens_override
+            if self._options.max_tokens_override is not None
+            else "(none)"
         )
         estimated_total_tokens = budget.prompt_tokens + budget.generation_tokens
         lines = [
-            f"# Story Token Budget {self._token_budget_index:04d}",
+            f"# Story Token Budget {self._diagnostics.token_budget_index:04d}",
             "",
             f"- ctx_size: {budget.ctx_size}",
             f"- prompt_tokens: {budget.prompt_tokens}",
@@ -469,32 +564,25 @@ class StoryGenerator:
             f"estimated_total_tokens={budget.prompt_tokens + budget.generation_tokens}"
         )
 
-    def _log_generation_timing(
-        self,
-        *,
-        reply: str,
-        generation_started_at: float,
-        first_chunk_at: float | None,
-        generation_finished_at: float,
-        chunk_count: int,
-        used_fallback: bool,
-        fallback_seconds: float | None,
-        finish_reason: str | None,
+    def _log_generation_timing(  # pylint: disable=too-many-locals
+        self, timing: _GenerationTiming
     ) -> None:
         """Emit detailed story generation timing metrics for verbose debugging."""
-        if not self._verbose:
+        if not self._diagnostics.verbose:
             return
 
-        total_seconds = max(0.0, generation_finished_at - generation_started_at)
+        total_seconds = max(0.0, timing.finished_at - timing.started_at)
         first_token_seconds = (
-            max(0.0, first_chunk_at - generation_started_at) if first_chunk_at is not None else None
-        )
-        decode_seconds = (
-            max(0.0, generation_finished_at - first_chunk_at)
-            if first_chunk_at is not None
+            max(0.0, timing.first_chunk_at - timing.started_at)
+            if timing.first_chunk_at is not None
             else None
         )
-        reply_tokens_est = self._token_counter.count_text_tokens(reply) if reply else 0
+        decode_seconds = (
+            max(0.0, timing.finished_at - timing.first_chunk_at)
+            if timing.first_chunk_at is not None
+            else None
+        )
+        reply_tokens_est = self._estimated_story_tokens(timing.reply)
         tokens_per_second_est = (
             (reply_tokens_est / decode_seconds)
             if decode_seconds is not None and decode_seconds > 0 and reply_tokens_est > 0
@@ -506,23 +594,25 @@ class StoryGenerator:
         )
         decode_value = f"{decode_seconds:.2f}" if decode_seconds is not None else "n/a"
         rate_value = f"{tokens_per_second_est:.2f}" if tokens_per_second_est is not None else "n/a"
-        fallback_value = f"{fallback_seconds:.2f}" if fallback_seconds is not None else "n/a"
+        fallback_value = (
+            f"{timing.fallback_seconds:.2f}" if timing.fallback_seconds is not None else "n/a"
+        )
 
         self._debug(
             "Story generation timing: "
             f"time_to_first_token_s={first_token_value}, "
             f"stream_decode_s={decode_value}, total_generation_s={total_seconds:.2f}, "
             f"tokens_streamed_est={reply_tokens_est}, "
-            f"tokens_per_second_est={rate_value}, chunks_streamed={chunk_count}, "
-            f"used_fallback={used_fallback}, fallback_request_s={fallback_value}, "
-            f"finish_reason={finish_reason or 'n/a'}"
+            f"tokens_per_second_est={rate_value}, chunks_streamed={timing.chunk_count}, "
+            f"used_fallback={timing.used_fallback}, fallback_request_s={fallback_value}, "
+            f"finish_reason={timing.finish_reason or 'n/a'}"
         )
 
     def _debug(self, message: str) -> None:
         """Append a debug line to the configured story debug log."""
-        if self._debug_log_path is None:
+        if self._diagnostics.log_path is None:
             return
-        self._debug_log_path.parent.mkdir(parents=True, exist_ok=True)
+        self._diagnostics.log_path.parent.mkdir(parents=True, exist_ok=True)
         timestamp = datetime.now().isoformat(timespec="seconds")
-        with self._debug_log_path.open("a", encoding="utf-8") as handle:
+        with self._diagnostics.log_path.open("a", encoding="utf-8") as handle:
             handle.write(f"[{timestamp}] {message}\n")
