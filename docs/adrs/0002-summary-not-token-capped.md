@@ -15,6 +15,10 @@ The application no longer exposes `--summary-max-tokens`.
 
 When generating the rolling summary, `llm-chat` uses the full summary returned by the model response instead of applying a separate max-token cap for summary generation.
 
+Summary requests still inherit the general generation options from `generation_params.json`,
+including its `max_tokens` value. The decision is specifically that summary generation has
+no second, summary-only cap and that returned summary text is not truncated afterward.
+
 If required state does not fit in `--context-max-tokens`, the existing fail-fast behavior remains in effect.
 
 ## Consequences
