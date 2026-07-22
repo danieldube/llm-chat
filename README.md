@@ -230,7 +230,7 @@ mypy src
 - Ensure all quality checks pass before requesting review
 - See `AGENTS.md` for error handling patterns and architecture
 - Memory feature architecture:
-  - Core: `src/llm_chat/chat_services.py` for chat-memory/context orchestration and `src/llm_chat/cli.py` for composition
+  - Core: `src/llm_chat/chat.py` for chat-memory/context orchestration and `src/llm_chat/cli.py` for composition
   - Tests: `tests/test_cli.py` and `tests/test_chat.py` cover CLI wiring, chat orchestration, and memory flow
   - Future phases: semantic retrieval, reranking, auto-summarization, contradiction detection
   - Can be extended without modifying existing chat logic
@@ -259,5 +259,4 @@ mypy src
 ## License
 
 MIT
-
 

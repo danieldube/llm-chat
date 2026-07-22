@@ -1,5 +1,11 @@
 """Tests for chat session streaming output behavior."""
 
+# These are white-box state-machine tests: private state assertions avoid widening the
+# production API, and local doubles keep each streaming scenario self-contained.
+# pylint: disable=protected-access,too-complex,too-many-lines,too-many-locals
+# pylint: disable=too-many-public-methods,too-many-statements,too-many-try-statements
+# pylint: disable=no-self-use,duplicate-code
+
 from __future__ import annotations
 
 import io
@@ -267,7 +273,9 @@ class ChatStreamingTests(unittest.TestCase):
                 self._replies = iter(["First", "Second"])
 
             def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any:
-                yield next(self._replies)
+                reply = next(self._replies, None)
+                if reply is not None:
+                    yield reply
 
             def post_json(self, path: str, payload: dict[str, Any]) -> Any:
                 return {"choices": [{"message": {"content": "unused"}}]}
@@ -349,7 +357,7 @@ class ChatStreamingTests(unittest.TestCase):
                 raise AssertionError("post_json fallback should not run for streamed output")
 
         class FakeSpinner:
-            last_instance: FakeSpinner | None = None
+            last_instance = None
 
             def __init__(self, prefix: str, interval_seconds: float = 0.1) -> None:
                 self.prefix = prefix
@@ -415,8 +423,11 @@ class ChatStreamingTests(unittest.TestCase):
             reply = session._request_reply()
 
         self.assertEqual(reply, "Trimmed")
-        self.assertIsNotNone(MockClient.last_payload)
-        sent_messages = MockClient.last_payload["messages"]
+        payload = MockClient.last_payload
+        self.assertIsInstance(payload, dict)
+        assert isinstance(payload, dict)
+        sent_messages = payload.get("messages")
+        assert isinstance(sent_messages, list)
         self.assertGreaterEqual(len(sent_messages), 2)
         self.assertTrue(
             any(
@@ -870,10 +881,13 @@ class ChatSwitchingTests(unittest.TestCase):
                 token_counter=self.token_counter,
             )
 
-            with redirect_stdout(io.StringIO()):
-                session._switch_chat(second_chat_id)
+            try:
+                with redirect_stdout(io.StringIO()):
+                    session._switch_chat(second_chat_id)
 
-            self.assertEqual(session._conversation_summary, second_summary)
+                self.assertEqual(session._conversation_summary, second_summary)
+            finally:
+                session._release_chat_lock()
 
     def test_restart_reuses_persisted_summary(self) -> None:
         class MockClient(HttpJsonClient):
@@ -1238,7 +1252,7 @@ class ChatSessionHelperTests(unittest.TestCase):
                 }
 
         class FakeSpinner:
-            last_instance: FakeSpinner | None = None
+            last_instance = None
 
             def __init__(self, prefix: str, interval_seconds: float = 0.1) -> None:
                 self.prefix = prefix
@@ -1305,7 +1319,7 @@ class ChatSessionHelperTests(unittest.TestCase):
         )
         session._messages = [
             {
-                "role": "user" if index % 2 == 0 else "assistant",
+                "role": "user" if not index % 2 else "assistant",
                 "content": f"message-{index}-" + ("detail " * 10),
             }
             for index in range(30)

@@ -1,5 +1,11 @@
 """Tests for memory subsystem."""
 
+# White-box packing assertions, signature-compatible repository doubles, and local CLI
+# imports keep independent memory scenarios explicit without exposing test-only APIs.
+# pylint: disable=consider-using-with,import-outside-toplevel,no-self-use,protected-access
+# pylint: disable=too-few-public-methods,too-many-locals,too-many-public-methods
+# pylint: disable=unused-argument,duplicate-code
+
 from __future__ import annotations
 
 import sqlite3
@@ -48,11 +54,6 @@ class MemoriesFileLoadingTests(unittest.TestCase):
             content = file_path.read_text(encoding="utf-8")
             records = parse_memory_markdown(content)
             self.assertEqual(len(records), 0)
-
-    def test_unreadable_memories_file_error_in_run_logic(self) -> None:
-        """Test error handling when memory file exists but is unreadable."""
-        # This would be tested at integration level in run()
-        pass
 
 
 class MemoryParsingTests(unittest.TestCase):

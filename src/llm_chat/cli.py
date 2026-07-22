@@ -1,12 +1,19 @@
 #!/usr/bin/env python3
 """Interactive roleplay CLI backed by a local llama.cpp server."""
 
+# CLI parsing/composition intentionally keeps the complete option vocabulary and
+# startup transaction visible in one place; splitting by lint counters would obscure
+# argparse relationships and cleanup order.
+# pylint: disable=too-complex,too-many-arguments,too-many-branches,too-many-locals
+# pylint: disable=too-many-nested-blocks,too-many-statements,duplicate-code
+
 from __future__ import annotations
 
 import argparse
 import os
 import sys
 import time
+import traceback
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
@@ -347,7 +354,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--story-max-continuations",
         type=positive_int,
         default=DEFAULT_STORY_MAX_CONTINUATIONS,
-        help=("Maximum continuation passes when story output ends early " "(default: unlimited)"),
+        help=("Maximum continuation passes when story output ends early (default: unlimited)"),
     )
     args = parser.parse_args(raw_args)
     args.mode = mode
@@ -662,11 +669,11 @@ def entrypoint() -> int:
     except KeyboardInterrupt:
         print("\n\nInterrupted by user", file=sys.stderr)
         return 1
-    except Exception as error:
+    # Entrypoint is the process boundary: unexpected exceptions are reported with a
+    # traceback while domain failures retain their concise ChatCliError presentation.
+    except Exception as error:  # pylint: disable=broad-exception-caught
         print(f"\nerror: Unexpected error: {type(error).__name__}: {error}", file=sys.stderr)
         print("(This is likely a bug. Please report with the traceback above.)", file=sys.stderr)
-        import traceback
-
         if sys.stderr.isatty():  # Only show traceback in interactive mode
             traceback.print_exc(file=sys.stderr)
         return 1

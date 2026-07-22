@@ -13,7 +13,7 @@ Introduce shared runtime and completion layers while keeping chat and story beha
 
 - `llm_chat.runtime.LlmRuntime` is the shared bundle produced after server startup/discovery. It contains server options, server status, managed client, token counter, slot reservation, selected slot id, detected context size, and resolved prompt budget.
 - `llm_chat.completion.CompletionEngine` centralizes OpenAI-compatible chat-completion payload options, stop-sequence filtering, non-stream fallback parsing, and completion metadata.
-- `llm_chat.chat.ChatSession` coordinates interactive character chat, while `llm_chat.chat_services.ChatPersistenceService` handles history/rendering and `llm_chat.chat_services.ChatConversationService` handles memory retrieval, rolling summaries, context reduction, and reply generation.
+- `llm_chat.chat.ChatSession` owns interactive chat orchestration, including history, memory retrieval, rolling summaries, context reduction, and reply generation.
 - `llm_chat.story.StoryGenerator` is responsible for one-shot story generation: complete prompt assembly, full-context generation budget calculation, generation, and output writing.
 - `llm_chat.cli.run()` dispatches between the default chat mode and story mode. The existing no-subcommand invocation remains chat mode for compatibility; `llm-chat story ...` runs one-shot generation.
 

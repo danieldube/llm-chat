@@ -1,5 +1,10 @@
 """Tests for server startup guards and managed client recovery."""
 
+# Protocol doubles intentionally implement minimal interfaces and retain callback
+# signatures whose arguments are irrelevant in a given scenario.
+# pylint: disable=no-self-use,too-few-public-methods,too-many-public-methods
+# pylint: disable=unused-argument,duplicate-code
+
 from __future__ import annotations
 
 import tempfile

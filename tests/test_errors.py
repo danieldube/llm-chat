@@ -1,5 +1,8 @@
 """Tests for error handling."""
 
+# Similar error fixtures intentionally document consistent presentation contracts.
+# pylint: disable=duplicate-code
+
 from __future__ import annotations
 
 import unittest

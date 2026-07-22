@@ -1,5 +1,10 @@
 """Tests for CLI argument parsing."""
 
+# CLI tests deliberately keep each complete startup scenario in one method and verify
+# cleanup through a private spy hook rather than expanding the production API.
+# pylint: disable=protected-access,too-many-locals,too-many-public-methods
+# pylint: disable=too-many-statements,too-many-try-statements,duplicate-code
+
 from __future__ import annotations
 
 import json

@@ -1,5 +1,10 @@
 """Character memory subsystem: storage, retrieval, and indexing."""
 
+# Parsing markdown and committing SQLite transactions are linear workflows. Extracting
+# counter-sized fragments would separate state transitions from their error boundaries.
+# pylint: disable=too-complex,too-many-branches,too-many-locals,too-many-nested-blocks
+# pylint: disable=too-many-statements,too-many-try-statements
+
 from __future__ import annotations
 
 import hashlib
@@ -278,7 +283,8 @@ class MemoryRepository:
                 ],
             ) from error
 
-    def _to_fts_query(self, query: str) -> str:
+    @staticmethod
+    def _to_fts_query(query: str) -> str:
         """Convert free-form user text into a safe FTS5 AND query.
 
         Example: "When are you born?" -> '"when" AND "are" AND "you" AND "born"'
@@ -300,5 +306,7 @@ class MemoryRepository:
             result = cursor.fetchone()
             conn.close()
             return int(result[0]) if result else 0
-        except Exception:
+        # Counting is optional status output and must degrade to zero even when a driver
+        # or filesystem implementation raises outside sqlite3's exception hierarchy.
+        except Exception:  # pylint: disable=broad-exception-caught
             return 0

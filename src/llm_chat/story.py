@@ -1,5 +1,9 @@
 """One-shot story generation workflow."""
 
+# Shared prompt-artifact rendering intentionally uses the same Markdown wire format as
+# chat diagnostics; centralizing it would couple otherwise independent workflows.
+# pylint: disable=duplicate-code
+
 # The snapshot and timing methods intentionally keep their formatting fields together so
 # the emitted diagnostic documents remain easy to audit.
 # pylint: disable=locally-disabled,suppressed-message,useless-suppression

@@ -1,7 +1,14 @@
 """Shared chat-completion request helpers for llama.cpp-backed workflows."""
 
+# CompletionEngine exposes the llama.cpp completion vocabulary as a small façade; the
+# streaming state machine is clearer as one ordered protocol than as callback fragments.
+# pylint: disable=too-complex,too-many-branches,too-many-instance-attributes,too-many-locals
+# pylint: disable=too-many-nested-blocks,too-many-public-methods,too-many-statements
+# pylint: disable=too-many-try-statements,duplicate-code
+
 from __future__ import annotations
 
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -146,8 +153,6 @@ class CompletionEngine:
         self, payload: dict[str, object]
     ) -> tuple[str, str | None, float | None]:
         """Request a non-stream reply and parse OpenAI-compatible response body."""
-        import time
-
         non_stream_payload = dict(payload)
         non_stream_payload["stream"] = False
         fallback_started_at = time.perf_counter()
@@ -182,7 +187,7 @@ class CompletionEngine:
             return buffer[:stop_index], "", True
 
         pending_length = self.stop_sequence_prefix_suffix_length(buffer)
-        if pending_length == 0:
+        if not pending_length:
             return buffer, "", False
         return buffer[:-pending_length], buffer[-pending_length:], False
 

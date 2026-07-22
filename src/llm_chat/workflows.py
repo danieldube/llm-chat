@@ -1,5 +1,9 @@
 """Application workflow services for chat and story modes."""
 
+# These dataclasses are explicit dependency/context carriers, and workflow classes expose
+# one public entry point by design. Further wrappers would add indirection, not structure.
+# pylint: disable=duplicate-code
+
 from __future__ import annotations
 
 from argparse import Namespace

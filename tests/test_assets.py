@@ -1,5 +1,8 @@
 """Tests for roleplay assets and generation settings."""
 
+# Imports inside error-path tests make each dependency under test explicit.
+# pylint: disable=import-outside-toplevel,duplicate-code
+
 from __future__ import annotations
 
 import json

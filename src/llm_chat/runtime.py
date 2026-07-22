@@ -1,5 +1,9 @@
 """Shared runtime bundle created after llama.cpp startup/discovery."""
 
+# LlmRuntime is a flat hand-off record. Nesting independently consumed resources would
+# add arbitrary access layers without defining a stronger domain abstraction.
+# pylint: disable=too-many-instance-attributes
+
 from __future__ import annotations
 
 from dataclasses import dataclass

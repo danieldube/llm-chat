@@ -1,5 +1,8 @@
 """Tests for context reduction utilities."""
 
+# Complete budget fixtures make the arithmetic auditable at the assertion site.
+# pylint: disable=too-many-locals,duplicate-code
+
 from __future__ import annotations
 
 import unittest

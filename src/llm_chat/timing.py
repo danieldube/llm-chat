@@ -1,5 +1,8 @@
 """Timing helpers for structured step-level debug traces."""
 
+# This context-manager adapter has one purposeful public operation.
+# pylint: disable=too-few-public-methods
+
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator

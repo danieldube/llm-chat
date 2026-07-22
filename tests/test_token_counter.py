@@ -1,5 +1,9 @@
 """Tests for llama.cpp-backed exact token counting."""
 
+# The HTTP handler must use BaseHTTPRequestHandler's do_POST name, while white-box chat
+# assertions and complete request fixtures are clearer than public test-only hooks.
+# pylint: disable=invalid-name,protected-access,too-many-locals,no-self-use,duplicate-code
+
 from __future__ import annotations
 
 import io
@@ -58,7 +62,11 @@ class _LlamaTokenHandler(BaseHTTPRequestHandler):
         self.send_response(404)
         self.end_headers()
 
-    def log_message(self, format: str, *args: object) -> None:  # noqa: A003
+    # BaseHTTPRequestHandler names this parameter ``format``; matching the override
+    # contract is clearer than renaming it and triggering an incompatible-signature error.
+    def log_message(  # pylint: disable=redefined-builtin
+        self, format: str, *args: object
+    ) -> None:
         del format, args
 
     def _send_json(self, payload: dict[str, Any]) -> None:
