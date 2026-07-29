@@ -14,7 +14,7 @@ A Python CLI for local roleplay chat sessions powered by `llama.cpp` and OpenAI-
 
 ## Requirements
 
-- Python `3.12`
+- Python `3.12` through `3.14`
 - A local `llama.cpp` checkout with `llama-server` built at:
   - `build/bin/llama-server`
 
@@ -259,4 +259,3 @@ mypy src
 ## License
 
 MIT
-
