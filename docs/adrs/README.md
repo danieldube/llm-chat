@@ -10,3 +10,6 @@
 - [0008 - Story Mode Streams Generated Text To The Terminal](0008-story-mode-streams-to-terminal.md)
 - [0009 - Story Mode Uses Budget-Aware Prompting and Continuations](0009-story-mode-uses-budget-aware-prompting-and-continuations.md)
 - [0010 - Chat Orchestration Remains Cohesive](0010-chat-orchestration-remains-cohesive.md)
+- [0011 - Chat Replies Use Private Strategy Planning](0011-chat-replies-use-private-strategy-planning.md)
+- [0012 - Private Thinking Uses a Dedicated llama.cpp Slot](0012-private-thinking-uses-a-dedicated-llama-slot.md)
+- [0013 - Dynamic Prompt State Is Appended For KV Prefix Reuse](0013-dynamic-prompt-state-is-appended-for-kv-prefix-reuse.md)

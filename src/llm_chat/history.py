@@ -12,7 +12,7 @@ import json
 import os
 import re
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO, Any
@@ -35,6 +35,8 @@ class ChatState:
 
     messages: list[dict[str, str]]
     conversation_summary: str
+    strategy_ledger: list[str] = field(default_factory=list)
+    strategy_summary: str = ""
 
 
 @dataclass
@@ -133,12 +135,14 @@ class ChatHistoryRepository:
                 ],
             ) from error
 
-    def save_chat(
+    def save_chat(  # pylint: disable=too-many-arguments,too-many-positional-arguments
         self,
         character_name: str,
         chat_id: str,
         messages: list[dict[str, str]],
         conversation_summary: str = "",
+        strategy_ledger: list[str] | None = None,
+        strategy_summary: str = "",
     ) -> None:
         """Persist chat transcript and rolling summary to disk."""
         if not _is_valid_chat_id(chat_id):
@@ -156,6 +160,8 @@ class ChatHistoryRepository:
             "updated_at": _utc_now_iso(),
             "messages": messages,
             "conversation_summary": conversation_summary,
+            "strategy_ledger": strategy_ledger or [],
+            "strategy_summary": strategy_summary,
         }
 
         try:
@@ -229,9 +235,32 @@ class ChatHistoryRepository:
                 ],
             )
 
+        strategy_ledger = payload.get("strategy_ledger", [])
+        if not isinstance(strategy_ledger, list) or not all(
+            isinstance(item, str) for item in strategy_ledger
+        ):
+            raise ChatCliError(
+                f"Invalid strategy_ledger in {path}",
+                hints=[
+                    "Expected strategy_ledger to be a list of strings",
+                    "Fix the file or remove it to recreate chat state automatically",
+                ],
+            )
+        strategy_summary = payload.get("strategy_summary", "")
+        if not isinstance(strategy_summary, str):
+            raise ChatCliError(
+                f"Invalid strategy_summary in {path}",
+                hints=[
+                    "Expected strategy_summary to be a string",
+                    "Fix the file or remove it to recreate chat state automatically",
+                ],
+            )
+
         return ChatState(
             messages=[message for message in messages if isinstance(message, dict)],
             conversation_summary=conversation_summary,
+            strategy_ledger=strategy_ledger,
+            strategy_summary=strategy_summary,
         )
 
     def list_chats(self, character_name: str) -> list[ChatSummary]:

@@ -41,6 +41,7 @@ class ServerOptions:
     threads_batch: int
     startup_timeout_seconds: float
     log_path: Path
+    parallel_slots: int = 1
 
     @property
     def base_url(self) -> str:
@@ -168,6 +169,33 @@ def reserve_slot_for_session(
             "Start llama-server with more slots if parallel chats are required",
         ],
     )
+
+
+def reserve_slots_for_session(
+    slot_inventory: SlotInventory, lock_dir: Path, count: int
+) -> list[SlotReservationHandle]:
+    """Atomically reserve distinct free slots, releasing partial reservations on failure."""
+    reservations: list[SlotReservationHandle] = []
+    try:
+        for _ in range(count):
+            # Reuse the inventory but exclude locks obtained in this call.
+            remaining = SlotInventory(
+                True,
+                [
+                    slot
+                    for slot in slot_inventory.slots
+                    if slot.slot_id not in {h.slot_id for h in reservations}
+                ],
+            )
+            handle = reserve_slot_for_session(remaining, lock_dir)
+            if handle is None:
+                raise ChatCliError("llama-server slot reservation is unavailable")
+            reservations.append(handle)
+        return reservations
+    except Exception:
+        for handle in reservations:
+            handle.release()
+        raise
 
 
 def _parse_slot_inventory(payload: Any) -> list[SlotInfo]:
@@ -1010,6 +1038,8 @@ class LlamaServerProcess:
             str(options.port),
             "--ctx-size",
             str(options.ctx_size),
+            "--parallel",
+            str(options.parallel_slots),
             "--threads",
             str(options.threads),
             "--threads-batch",

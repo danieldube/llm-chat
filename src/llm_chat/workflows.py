@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple, TypeVar
 
-from llm_chat.assets import GenerationSettings, RoleplayAssets, StoryAssets
+from llm_chat.assets import GenerationSettings, RoleplayAssets, StoryAssets, read_required_text
 from llm_chat.chat import ChatSession
 from llm_chat.errors import ChatCliError
 from llm_chat.history import ChatHistoryRepository, ChatLockHandle
@@ -20,6 +20,7 @@ from llm_chat.memory import MemoryRecord, MemoryRepository
 from llm_chat.runtime import LlmRuntime
 from llm_chat.server import SlotReservationHandle
 from llm_chat.story import StoryGenerator, StoryGeneratorOptions
+from llm_chat.thinking import ThinkingPlanner
 from llm_chat.timing import StepTimingLogger
 
 BuildRuntime = Callable[..., LlmRuntime]
@@ -90,7 +91,7 @@ class ChatModeWorkflow:  # pylint: disable=too-few-public-methods
     def __init__(self, deps: WorkflowDependencies) -> None:
         self._deps = deps
 
-    def run(  # pylint: disable=too-many-locals,too-many-try-statements
+    def run(  # pylint: disable=too-many-locals
         self, assets: RoleplayAssets, context: WorkflowContext
     ) -> int:
         args = context.args
@@ -109,10 +110,8 @@ class ChatModeWorkflow:  # pylint: disable=too-few-public-methods
         )
 
         chat_lock = history_repo.acquire_chat_lock(assets.character_name, selected_chat_id)
-        runtime: LlmRuntime | None = None
-        slot_reservation: SlotReservationHandle | None = None
-        try:
-            request = _ChatRequest(
+        return self._run_locked_chat(
+            _ChatRequest(
                 assets,
                 context,
                 history_repo,
@@ -120,14 +119,28 @@ class ChatModeWorkflow:  # pylint: disable=too-few-public-methods
                 memory_repo,
                 chat_lock,
             )
+        )
+
+    def _run_locked_chat(  # pylint: disable=too-many-locals,too-many-try-statements
+        self, request: _ChatRequest
+    ) -> int:
+        """Run a chat while ensuring both slot reservations and its chat lock are released."""
+        chat_lock = request.chat_lock
+        runtime: LlmRuntime | None = None
+        slot_reservation: SlotReservationHandle | None = None
+        thinking_slot_reservation: SlotReservationHandle | None = None
+        try:
             state = self._prepare_chat(request)
             runtime = state.runtime
             slot_reservation = runtime.slot_reservation
-            self._run_chat_session(state, context)
+            thinking_slot_reservation = runtime.thinking_slot_reservation
+            self._run_chat_session(state, request.context)
             return 0
         finally:
             if slot_reservation is not None:
                 slot_reservation.release()
+            if thinking_slot_reservation is not None:
+                thinking_slot_reservation.release()
             chat_lock.release()
 
     def _load_memories(  # pylint: disable=too-complex,too-many-locals
@@ -193,6 +206,38 @@ class ChatModeWorkflow:  # pylint: disable=too-few-public-methods
         with context.step_timing.step("startup.load_chat_history"):
             chat_state = history_repo.load_chat_state(assets.character_name, chat_id)
         runtime = self._build_runtime(context)
+        planner = None
+        if not args.disable_thinking:
+            if runtime.thinking_slot_id is None:
+                raise ChatCliError(
+                    "Private thinking requires a dedicated llama-server slot",
+                    hints=[
+                        "Start llama-server with two slots",
+                        "Upgrade llama.cpp for /slots",
+                        "Use --disable-thinking",
+                    ],
+                )
+            thinking_prompt = read_required_text(args.thinking_prompt)
+            planner = ThinkingPlanner(
+                runtime.client,
+                context.generation_settings,
+                slot_id=runtime.thinking_slot_id,
+                prompt=thinking_prompt,
+                max_tokens=args.thinking_max_tokens or context.generation_settings.max_tokens,
+                context_max_tokens=args.thinking_context_max_tokens
+                or max(
+                    1,
+                    runtime.per_slot_ctx_size
+                    - min(240, args.thinking_max_tokens or context.generation_settings.max_tokens),
+                ),
+                keep_recent_messages=args.thinking_keep_recent_messages,
+                token_counter=runtime.token_counter,
+                verbose=context.verbose,
+                debug_dir=context.debug_log_path.parent if context.debug_log_path else None,
+                status=print
+                if context.verbose
+                else lambda message: print(message) if "failed" in message else None,
+            )
         if context.verbose and context.debug_log_path is not None:
             context.log_step(f"Writing chat/memory debug trace to {context.debug_log_path}")
         session = self._deps.chat_session_cls(
@@ -214,6 +259,9 @@ class ChatModeWorkflow:  # pylint: disable=too-few-public-methods
             slot_id=runtime.slot_id,
             verbose=context.verbose,
             token_counter=runtime.token_counter,
+            thinking_planner=planner,
+            initial_strategy_ledger=chat_state.strategy_ledger,
+            initial_strategy_summary=chat_state.strategy_summary,
         )
         return _ChatSessionState(session, assets, chat_id, runtime, memory_repo)
 

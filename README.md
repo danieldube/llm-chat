@@ -201,6 +201,18 @@ llm-chat --enable-memory
 
 ## Development
 
+## Private thinking
+
+Chat mode privately plans each reply by generating three immediate strategies, comparing
+them, and sending only a short selected instruction to the visible reply request. The
+planning text is never printed or persisted beyond compact strategy memory. It is on by
+default for chat and requires two available llama.cpp slots; use `--disable-thinking` to
+restore direct replies. Configure it with `--thinking-prompt`,
+`--thinking-context-max-tokens`, `--thinking-keep-recent-messages`, and
+`--thinking-max-tokens`. With `--verbose`, progress stages and private
+`generated/thinking-*.md` artifacts are produced. Strategy memory is reduced separately
+from conversation memory.
+
 Install with dev extras:
 
 ```bash

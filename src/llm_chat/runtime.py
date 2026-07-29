@@ -25,3 +25,6 @@ class LlmRuntime:
     slot_reservation: SlotReservationHandle | None
     ctx_size: int
     context_max_tokens: int
+    per_slot_ctx_size: int = 0
+    thinking_slot_id: int | None = None
+    thinking_slot_reservation: SlotReservationHandle | None = None

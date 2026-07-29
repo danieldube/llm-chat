@@ -35,6 +35,7 @@ from llm_chat.server import (
     discover_remote_default_model,
     discover_server_slots,
     reserve_slot_for_session,
+    reserve_slots_for_session,
 )
 from llm_chat.story import (
     DEFAULT_STORY_MAX_CONTINUATIONS,
@@ -78,6 +79,7 @@ DEFAULT_MEMORY_MAX_TOKENS = 800
 DEFAULT_CONTEXT_MAX_TOKENS = 3500
 DEFAULT_CONTEXT_KEEP_RECENT_MESSAGES = 8
 DEFAULT_CONTEXT_REDUCTION_THRESHOLD_RATIO = 1.0
+DEFAULT_THINKING_PROMPT_PATH = Path("roleplay/thinking_prompt.txt")
 
 
 class CliHelpFormatter(argparse.HelpFormatter):
@@ -303,6 +305,35 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Enable verbose output for debugging (shows startup steps and full error details)",
     )
     parser.add_argument(
+        "--disable-thinking",
+        action="store_true",
+        help="Use direct replies without private strategy planning",
+    )
+    parser.add_argument(
+        "--thinking-prompt",
+        type=Path,
+        default=DEFAULT_THINKING_PROMPT_PATH,
+        help=f"Private strategy prompt (default: {DEFAULT_THINKING_PROMPT_PATH})",
+    )
+    parser.add_argument(
+        "--thinking-context-max-tokens",
+        type=positive_int,
+        default=None,
+        help="Token budget for private strategy planning",
+    )
+    parser.add_argument(
+        "--thinking-keep-recent-messages",
+        type=positive_int,
+        default=DEFAULT_CONTEXT_KEEP_RECENT_MESSAGES,
+        help="Recent condensed strategies to retain",
+    )
+    parser.add_argument(
+        "--thinking-max-tokens",
+        type=positive_int,
+        default=None,
+        help="Maximum tokens for each thinking stage",
+    )
+    parser.add_argument(
         "--story-system-prompt",
         type=Path,
         default=DEFAULT_STORY_SYSTEM_PROMPT_PATH,
@@ -382,7 +413,9 @@ def _build_llm_runtime(
     with step_timing.step("startup.configure_server"):
         is_remote_host = args.host.startswith("http://") or args.host.startswith("https://")
         model = args.model
-        ctx_size = args.ctx_size if args.ctx_size is not None else DEFAULT_CTX_SIZE
+        thinking_enabled = args.mode == "chat" and not args.disable_thinking
+        per_slot_ctx_size = args.ctx_size if args.ctx_size is not None else DEFAULT_CTX_SIZE
+        ctx_size = per_slot_ctx_size * (2 if thinking_enabled and not is_remote_host else 1)
 
         if args.model is None:
             discovery_options = ServerOptions(
@@ -426,6 +459,7 @@ def _build_llm_runtime(
             threads_batch=args.threads_batch,
             startup_timeout_seconds=args.startup_timeout,
             log_path=args.log_file,
+            parallel_slots=2 if thinking_enabled and not is_remote_host else 1,
         )
 
     with step_timing.step("startup.ensure_server_running"):
@@ -483,6 +517,7 @@ def _build_llm_runtime(
 
     slot_reservation: SlotReservationHandle | None = None
     selected_slot_id: int | None = None
+    thinking_reservation: SlotReservationHandle | None = None
     with step_timing.step("startup.select_slot"):
         slot_inventory = discover_server_slots(base_client)
         used_ids = slot_inventory.used_slot_ids
@@ -493,9 +528,23 @@ def _build_llm_runtime(
             f"used_slots={len(used_ids)}, free_slots={len(free_ids)}, "
             f"used_ids={used_ids}, free_ids={free_ids}"
         )
+        if thinking_enabled and not slot_inventory.supported:
+            raise ChatCliError(
+                "Private thinking requires llama-server /slots support",
+                hints=[
+                    "Upgrade llama.cpp",
+                    "Start llama-server with two slots",
+                    "Use --disable-thinking",
+                ],
+            )
         if not slot_inventory.supported:
             reason = slot_inventory.reason or "unknown reason"
             log_step(f"llama-server slot pinning unavailable: {reason}")
+        elif thinking_enabled:
+            dual_reservations = reserve_slots_for_session(slot_inventory, slot_lock_dir, 2)
+            slot_reservation = dual_reservations[0]
+            thinking_reservation = dual_reservations[1]
+            selected_slot_id = slot_reservation.slot_id
         else:
             slot_reservation = reserve_slot_for_session(slot_inventory, slot_lock_dir)
             assert slot_reservation is not None
@@ -515,6 +564,9 @@ def _build_llm_runtime(
         slot_reservation=slot_reservation,
         ctx_size=ctx_size,
         context_max_tokens=resolved_context_max_tokens,
+        per_slot_ctx_size=per_slot_ctx_size,
+        thinking_slot_id=thinking_reservation.slot_id if thinking_reservation else None,
+        thinking_slot_reservation=thinking_reservation,
     )
 
 

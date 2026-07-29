@@ -29,6 +29,7 @@ from llm_chat.context import (
 from llm_chat.errors import ChatCliError
 from llm_chat.history import ChatHistoryRepository, ChatLockHandle
 from llm_chat.memory import MemoryRepository
+from llm_chat.thinking import ThinkingPlanner
 from llm_chat.timing import StepTimingLogger
 from llm_chat.token_counter import LlamaCppTokenCounter, TokenCounter
 
@@ -73,6 +74,9 @@ class ChatSession:
         slot_id: int | None = None,
         verbose: bool = False,
         token_counter: TokenCounter | None = None,
+        thinking_planner: ThinkingPlanner | None = None,
+        initial_strategy_ledger: list[str] | None = None,
+        initial_strategy_summary: str = "",
     ) -> None:
         self._assets = assets
         self._generation_settings = generation_settings
@@ -107,6 +111,10 @@ class ChatSession:
         self._context_reduction_index = 0
         self._token_count_index = 0
         self._message_token_estimate_cache: dict[tuple[str, str], int] = {}
+        self._thinking_planner = thinking_planner
+        self._strategy_ledger = list(initial_strategy_ledger or [])
+        self._strategy_summary = initial_strategy_summary.strip()
+        self._last_strategy = ""
 
     def run(self) -> None:
         """Run interactive chat loop."""
@@ -150,6 +158,8 @@ class ChatSession:
                 if user_input == "/reset":
                     self._messages.clear()
                     self._conversation_summary = ""
+                    self._strategy_ledger = []
+                    self._strategy_summary = ""
                     self._persist_history()
                     needs_full_render = True
                     continue
@@ -178,6 +188,8 @@ class ChatSession:
                 print()
                 assistant_reply = self._request_reply()
                 self._messages.append({"role": "assistant", "content": assistant_reply})
+                if self._thinking_planner is not None:
+                    self._strategy_ledger.append(self._last_strategy)
                 self._persist_history()
                 self._debug(f"Assistant reply: {assistant_reply}")
                 print()
@@ -191,7 +203,20 @@ class ChatSession:
                 system_message = self._build_system_message_with_memory()
 
             with self._step_timing.step("request_reply.context_assembly"):
-                history_messages, payload = self._build_generation_payload(system_message)
+                history_messages = self._build_request_messages(system_message)
+                if self._thinking_planner is not None:
+                    result = self._thinking_planner.plan(
+                        system_message=system_message,
+                        messages=history_messages,
+                        strategy_ledger=self._strategy_ledger,
+                        strategy_summary=self._strategy_summary,
+                    )
+                    self._strategy_ledger = list(result.strategy_ledger)
+                    self._strategy_summary = result.strategy_summary
+                    self._last_strategy = result.strategy
+                history_messages, payload = self._build_generation_payload(
+                    system_message, history_messages
+                )
 
             with self._step_timing.step("request_reply.primary_generation"):
                 reply, finish_reason = self._stream_reply(payload)
@@ -254,10 +279,19 @@ class ChatSession:
         )
 
     def _build_generation_payload(
-        self, system_message: str
+        self, system_message: str, history_messages: list[dict[str, str]] | None = None
     ) -> tuple[list[dict[str, str]], dict[str, object]]:
         """Assemble request messages and generation payload."""
-        history_messages = self._build_request_messages(system_message)
+        history_messages = (
+            history_messages
+            if history_messages is not None
+            else self._build_request_messages(system_message)
+        )
+        if self._thinking_planner is not None:
+            history_messages = [
+                *history_messages,
+                {"role": "system", "content": f"PRIVATE RESPONSE GUIDANCE: {self._last_strategy}"},
+            ]
         full_prompt_messages = [{"role": "system", "content": system_message}, *history_messages]
         self._print_request_context(full_prompt_messages)
         self._debug_request_envelope(full_prompt_messages, history_messages)
@@ -1379,6 +1413,9 @@ class ChatSession:
             return
 
         previous_reply = self._messages.pop()
+        prior_ledger, prior_summary = list(self._strategy_ledger), self._strategy_summary
+        if self._thinking_planner is not None and self._strategy_ledger:
+            self._strategy_ledger.pop()
         self._debug("Regenerating last assistant reply")
         print()
         try:
@@ -1386,8 +1423,11 @@ class ChatSession:
         except ChatCliError:
             # Keep transcript stable if regeneration fails.
             self._messages.append(previous_reply)
+            self._strategy_ledger, self._strategy_summary = prior_ledger, prior_summary
             raise
         self._messages.append({"role": "assistant", "content": assistant_reply})
+        if self._thinking_planner is not None:
+            self._strategy_ledger.append(self._last_strategy)
         self._persist_history()
         self._debug(f"Assistant reply regenerated: {assistant_reply}")
         print()
@@ -1415,6 +1455,8 @@ class ChatSession:
         """Create and switch to a new chat."""
         if self._history_repo is None:
             self._messages = []
+            self._strategy_ledger = []
+            self._strategy_summary = ""
             return
         next_chat_id = self._history_repo.create_chat(self._assets.character_name)
         next_lock = self._history_repo.acquire_chat_lock(self._assets.character_name, next_chat_id)
@@ -1423,6 +1465,8 @@ class ChatSession:
         self._chat_lock = next_lock
         self._messages = []
         self._conversation_summary = ""
+        self._strategy_ledger = []
+        self._strategy_summary = ""
         if previous_lock is not None:
             previous_lock.release()
         print(f"Switched to new chat: {self._chat_id}")
@@ -1453,6 +1497,8 @@ class ChatSession:
         self._chat_lock = next_lock
         self._messages = state.messages
         self._conversation_summary = state.conversation_summary
+        self._strategy_ledger = list(state.strategy_ledger)
+        self._strategy_summary = state.strategy_summary
         if previous_lock is not None:
             previous_lock.release()
         print(f"Switched to chat: {chat_id}")
@@ -1466,6 +1512,8 @@ class ChatSession:
             self._chat_id,
             self._messages,
             self._conversation_summary,
+            self._strategy_ledger,
+            self._strategy_summary,
         )
 
     def _release_chat_lock(self) -> None:
