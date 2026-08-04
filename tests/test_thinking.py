@@ -1,0 +1,260 @@
+"""Tests that private strategy planning never accepts truncated responses."""
+
+# These are deliberately white-box planner transaction tests: private state and
+# validation helpers are exercised directly without widening the production API.
+# pylint: disable=protected-access,too-few-public-methods,too-many-locals
+# pylint: disable=too-many-public-methods,no-self-use
+
+from __future__ import annotations
+
+import unittest
+from typing import Any
+
+from llm_chat.assets import GenerationSettings
+from llm_chat.errors import ChatCliError
+from llm_chat.thinking import MAX_THINKING_CONTINUATION_SEGMENTS, ThinkingPlanner
+
+
+class _TokenCounter:
+    def count_message_tokens(
+        self, messages: list[dict[str, str]], *, add_generation_prompt: bool
+    ) -> int:
+        return len(messages) * 10 + (1 if add_generation_prompt else 0)
+
+
+class _Client:
+    def __init__(self, responses: list[dict[str, Any]]) -> None:
+        self.responses = responses
+        self.payloads: list[dict[str, Any]] = []
+
+    def post_json(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+        self.assert_path(path)
+        self.payloads.append(payload)
+        return self.responses.pop(0)
+
+    @staticmethod
+    def assert_path(path: str) -> None:
+        if path != "/v1/chat/completions":
+            raise AssertionError(path)
+
+
+def _planner(client: _Client) -> ThinkingPlanner:
+    return ThinkingPlanner(
+        client,
+        GenerationSettings(0.7, 0.9, 0.05, 1.1, 0.0, 0.0, 240),
+        slot_id=1,
+        prompt="Plan concisely.",
+        max_tokens=240,
+        context_max_tokens=1_000,
+        keep_recent_messages=2,
+        token_counter=_TokenCounter(),
+        verbose=False,
+        debug_dir=None,
+        status=lambda _: None,
+    )
+
+
+class ThinkingPlannerCompletionTests(unittest.TestCase):
+    def test_plan_preserves_context_budget_error_without_an_unchanged_retry(self) -> None:
+        client = _Client([])
+        planner = _planner(client)
+        planner._context_max_tokens = 1
+        statuses: list[str] = []
+        planner._status = statuses.append
+
+        with self.assertRaisesRegex(ChatCliError, "does not leave enough room"):
+            planner.plan(
+                system_message="Character settings.",
+                messages=[{"role": "user", "content": "Help."}],
+                strategy_ledger=[],
+            )
+
+        self.assertEqual(client.payloads, [])
+        self.assertNotIn("Thinking> planner output was incomplete; retrying once", statuses)
+
+    def test_comparison_validation_rejects_an_incomplete_third_strategy(self) -> None:
+        comparison = """Strategy 1: Fits the character.
+Strategy 2: Uses a useful scene detail.
+Strategy 3: ⚠
+Selected strategy: 2"""
+
+        with self.assertRaisesRegex(ValueError, "one compact line each"):
+            _planner(_Client([]))._require_complete_comparison(comparison)
+
+    def test_comparison_validation_accepts_all_strategies_and_a_selection(self) -> None:
+        comparison = """Strategy 1: Fits the character.
+Strategy 2: Uses a useful scene detail.
+Strategy 3: Is too vague for the immediate reply.
+Selected strategy: 2"""
+
+        _planner(_Client([]))._require_complete_comparison(comparison)
+
+    def test_comparison_validation_accepts_selected_strategy_with_label(self) -> None:
+        comparison = """Strategy 1: Fits the character.
+Strategy 2: Uses a useful scene detail.
+Strategy 3: Is too vague for the immediate reply.
+Selected strategy: Strategy 2"""
+
+        _planner(_Client([]))._require_complete_comparison(comparison)
+
+    def test_comparison_validation_accepts_compact_lines_without_punctuation(self) -> None:
+        comparison = """Strategy 1: Mira decides to act immediately
+Strategy 2: Mira keeps control while asking about the timeline
+Strategy 3: Mira asks one final clarifying question
+Selected strategy: Strategy 2"""
+
+        _planner(_Client([]))._require_complete_comparison(comparison)
+
+    def test_comparison_validation_rejects_multiple_sentences_for_one_strategy(self) -> None:
+        comparison = """Strategy 1: Fits the character. It is also relevant.
+Strategy 2: Uses a useful scene detail.
+Strategy 3: Is too vague for the immediate reply.
+Selected strategy: 2"""
+
+        with self.assertRaisesRegex(ValueError, "one compact line each"):
+            _planner(_Client([]))._require_complete_comparison(comparison)
+
+    def test_plan_retries_only_an_invalid_comparison_with_feedback(self) -> None:
+        candidates = """1. Ask for the address.
+2. Check the timeline.
+3. Call the police."""
+        invalid_comparison = """Strategy 1: Acts quickly.
+Strategy 2: Preserves agency.
+Selected strategy: 2"""
+        valid_comparison = """Strategy 1: Acts quickly
+Strategy 2: Preserves agency
+Strategy 3: Escalates appropriately
+Selected strategy: 2"""
+        client = _Client(
+            [
+                {"choices": [{"message": {"content": candidates}, "finish_reason": "stop"}]},
+                {
+                    "choices": [
+                        {
+                            "message": {"content": invalid_comparison},
+                            "finish_reason": "stop",
+                        }
+                    ]
+                },
+                {
+                    "choices": [
+                        {
+                            "message": {"content": valid_comparison},
+                            "finish_reason": "stop",
+                        }
+                    ]
+                },
+                {
+                    "choices": [
+                        {
+                            "message": {"content": "Use the timeline strategy."},
+                            "finish_reason": "stop",
+                        }
+                    ]
+                },
+            ]
+        )
+        planner = _planner(client)
+        statuses: list[str] = []
+        planner._status = statuses.append
+
+        result = planner.plan(
+            system_message="Character settings.",
+            messages=[{"role": "user", "content": "Help."}],
+            strategy_ledger=[],
+        )
+
+        self.assertEqual(result.strategy, "Use the timeline strategy.")
+        self.assertEqual(len(client.payloads), 4)
+        retry_messages = client.payloads[2]["messages"]
+        self.assertEqual(retry_messages[-2]["content"], invalid_comparison)
+        self.assertIn("previous comparison was rejected", retry_messages[-1]["content"])
+        self.assertEqual(statuses.count("Thinking> generating strategies"), 1)
+        self.assertIn(
+            "Thinking> comparison format was invalid; retrying comparison once",
+            statuses,
+        )
+
+    def test_plan_reports_the_validation_reason_after_comparison_retry(self) -> None:
+        candidates = "1. Ask for the address.\n2. Check the timeline.\n3. Call the police."
+        invalid_comparison = "Strategy 1: Acts quickly.\nSelected strategy: 1"
+        client = _Client(
+            [
+                {"choices": [{"message": {"content": candidates}, "finish_reason": "stop"}]},
+                *[
+                    {
+                        "choices": [
+                            {
+                                "message": {"content": invalid_comparison},
+                                "finish_reason": "stop",
+                            }
+                        ]
+                    }
+                    for _ in range(2)
+                ],
+            ]
+        )
+
+        with self.assertRaises(ChatCliError) as raised:
+            _planner(client).plan(
+                system_message="Character settings.",
+                messages=[{"role": "user", "content": "Help."}],
+                strategy_ledger=[],
+            )
+
+        self.assertIn("Private thinking comparison failed after retry", raised.exception.message)
+        self.assertIn("one compact line each", raised.exception.message)
+        self.assertNotIn("thinking-context-max-tokens", str(raised.exception))
+
+    def test_candidate_validation_rejects_strategy_over_three_lines(self) -> None:
+        candidates = """1. First line.
+Second line.
+Third line.
+Fourth line.
+2. Second strategy.
+3. Third strategy."""
+
+        with self.assertRaisesRegex(ValueError, "three-line limit"):
+            _planner(_Client([]))._require_complete_candidates(candidates)
+
+    def test_call_continues_a_length_limited_planning_response(self) -> None:
+        client = _Client(
+            [
+                {
+                    "choices": [
+                        {
+                            "message": {"content": "Strategy 3: investigate"},
+                            "finish_reason": "length",
+                        }
+                    ]
+                },
+                {
+                    "choices": [
+                        {
+                            "message": {"content": " the envelope first."},
+                            "finish_reason": "stop",
+                        }
+                    ]
+                },
+            ]
+        )
+
+        result = _planner(client)._call([{"role": "user", "content": "Generate strategies"}], 240)
+
+        self.assertEqual(result, "Strategy 3: investigate the envelope first.")
+        self.assertEqual(len(client.payloads), 2)
+        continuation = client.payloads[1]["messages"]
+        self.assertEqual(continuation[-2]["role"], "assistant")
+        self.assertIn("Strategy 3", continuation[-2]["content"])
+        self.assertIn("Continue exactly", continuation[-1]["content"])
+
+    def test_call_rejects_a_planning_response_that_remains_cut_off(self) -> None:
+        client = _Client(
+            [
+                {"choices": [{"message": {"content": "unfinished"}, "finish_reason": "length"}]}
+                for _ in range(MAX_THINKING_CONTINUATION_SEGMENTS)
+            ]
+        )
+
+        with self.assertRaisesRegex(ChatCliError, "cut off before completion"):
+            _planner(client)._call([{"role": "user", "content": "Generate strategies"}], 240)

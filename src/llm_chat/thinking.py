@@ -4,11 +4,13 @@
 # Keeping that state together makes slot-pinned, append-only requests auditable; splitting
 # it solely to satisfy the project's intentionally tiny generic lint thresholds obscures it.
 # pylint: disable=too-complex,too-few-public-methods,too-many-arguments
+# pylint: disable=too-many-branches,too-many-nested-blocks
 # pylint: disable=too-many-instance-attributes,too-many-locals,too-many-positional-arguments
 # pylint: disable=too-many-statements,too-many-try-statements,no-self-use
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,6 +19,11 @@ from typing import Any
 from llm_chat.assets import GenerationSettings
 from llm_chat.errors import ChatCliError
 from llm_chat.token_counter import TokenCounter
+
+# Each planning stage is deliberately small, but models can still reach its output
+# limit.  Keep enough room for a few continuations and reject an unfinished plan
+# rather than feeding a partial strategy into the visible-reply prompt.
+MAX_THINKING_CONTINUATION_SEGMENTS = 3
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,8 +66,14 @@ class ThinkingPlanner:
         strategy_ledger: list[str],
         strategy_summary: str = "",
     ) -> ThinkingResult:
+        candidates = ""
+        previous_comparison = ""
+        comparison_feedback = ""
         for attempt in range(2):
             self._attempt += 1
+            comparison = ""
+            strategy = ""
+            stage = "context reduction"
             try:
                 ledger, summary = self._reduce(
                     strategy_ledger, strategy_summary, system_message, messages
@@ -71,26 +84,55 @@ class ThinkingPlanner:
                     *messages,
                     {"role": "system", "content": self._memory(summary, ledger)},
                 ]
-                self._status("Thinking> generating strategies")
-                candidate_task = "Generate exactly three plausible immediate response strategies."
-                candidate_task += " Number them 1-3."
-                candidates = self._call(
-                    base + [{"role": "user", "content": candidate_task}], min(240, self._max_tokens)
+                candidate_task = (
+                    "Generate exactly three plausible immediate response strategies. "
+                    "Use exactly this format with no introduction or conclusion:\n"
+                    "1. <strategy, at most three non-empty lines>\n"
+                    "2. <strategy, at most three non-empty lines>\n"
+                    "3. <strategy, at most three non-empty lines>"
                 )
+                if not candidates:
+                    stage = "candidate generation"
+                    self._status("Thinking> generating strategies")
+                    candidates = self._call(
+                        base + [{"role": "user", "content": candidate_task}],
+                        min(240, self._max_tokens),
+                    )
+                    self._require_complete_candidates(candidates)
+
+                stage = "comparison"
                 self._status("Thinking> comparing strategies")
                 comparison_task = (
                     "Compare these for character consistency, user-agency compliance, "
-                    + "and relevance; select one."
+                    "and relevance. Use exactly this compact format:\n"
+                    "Strategy 1: <one compact line; terminal punctuation optional>\n"
+                    "Strategy 2: <one compact line; terminal punctuation optional>\n"
+                    "Strategy 3: <one compact line; terminal punctuation optional>\n"
+                    "Selected strategy: <1, 2, or 3>"
                 )
-                comparison = self._call(
-                    base
-                    + [
-                        {"role": "user", "content": candidate_task},
-                        {"role": "assistant", "content": candidates},
-                        {"role": "user", "content": comparison_task},
-                    ],
-                    min(180, self._max_tokens),
-                )
+                comparison_messages = base + [
+                    {"role": "user", "content": candidate_task},
+                    {"role": "assistant", "content": candidates},
+                    {"role": "user", "content": comparison_task},
+                ]
+                if previous_comparison:
+                    comparison_messages.extend(
+                        [
+                            {"role": "assistant", "content": previous_comparison},
+                            {
+                                "role": "user",
+                                "content": (
+                                    "The previous comparison was rejected because: "
+                                    f"{comparison_feedback}. Rewrite only the comparison in "
+                                    "the exact requested format."
+                                ),
+                            },
+                        ]
+                    )
+                comparison = self._call(comparison_messages, min(180, self._max_tokens))
+                self._require_complete_comparison(comparison)
+
+                stage = "strategy condensation"
                 self._status("Thinking> condensing selected strategy")
                 strategy = self._call(
                     base
@@ -113,22 +155,49 @@ class ThinkingPlanner:
                 return ThinkingResult(
                     strategy=strategy, strategy_summary=summary, strategy_ledger=tuple(ledger)
                 )
-            except (ChatCliError, ValueError) as error:
+            except ChatCliError as error:
                 self._artifact(
                     attempt + 1,
                     [{"role": "system", "content": system_message}, *messages],
+                    candidates=candidates,
+                    comparison=comparison,
+                    strategy=strategy,
                     failure=str(error),
                 )
+                # A context-budget or continuation failure will be identical on
+                # an unchanged retry.  Preserve its actionable diagnostics rather
+                # than masking it with the generic retry error.
+                raise
+            except ValueError as error:
+                artifact_path = self._artifact(
+                    attempt + 1,
+                    [{"role": "system", "content": system_message}, *messages],
+                    candidates=candidates,
+                    comparison=comparison,
+                    strategy=strategy,
+                    failure=str(error),
+                )
+                if stage == "candidate generation":
+                    candidates = ""
+                elif stage == "comparison":
+                    previous_comparison = comparison
+                    comparison_feedback = str(error)
                 if attempt:
                     raise ChatCliError(
-                        "Private thinking planning failed after retry",
+                        f"Private thinking {stage} failed after retry: {error}",
                         hints=[
-                            "Try again with a shorter prompt",
-                            "Increase --thinking-context-max-tokens",
+                            "Try a model that reliably follows the requested numbered format",
+                            "Inspect the thinking artifact for the rejected planner output",
                             "Use --disable-thinking to use direct replies",
                         ],
+                        log_path=artifact_path,
                     ) from error
-                self._status("Thinking> planning failed; retrying once")
+                if stage == "comparison":
+                    self._status(
+                        "Thinking> comparison format was invalid; retrying comparison once"
+                    )
+                else:
+                    self._status(f"Thinking> {stage} output was invalid; retrying once")
         raise AssertionError("unreachable")
 
     def _reduce(
@@ -162,11 +231,50 @@ class ThinkingPlanner:
         )
 
     def _call(self, messages: list[dict[str, str]], max_tokens: int) -> str:
+        """Return a finished planning response, requesting continuations when needed."""
+        response_messages = list(messages)
+        response_parts: list[str] = []
+        for segment_number in range(1, MAX_THINKING_CONTINUATION_SEGMENTS + 1):
+            value, finish_reason = self._request(response_messages, max_tokens)
+            response_parts.append(value)
+            if finish_reason != "length":
+                return self._join_segments(response_parts)
+
+            if segment_number == MAX_THINKING_CONTINUATION_SEGMENTS:
+                raise ChatCliError(
+                    "Private thinking response was cut off before completion",
+                    hints=[
+                        "Increase --thinking-max-tokens to give each planning stage more room",
+                        "Increase --thinking-context-max-tokens to leave room for continuations",
+                        "Shorten the thinking prompt or roleplay assets",
+                    ],
+                )
+
+            self._status(
+                "Thinking> continuing planning response "
+                f"{segment_number}/{MAX_THINKING_CONTINUATION_SEGMENTS - 1}"
+            )
+            response_messages.extend(
+                [
+                    {"role": "assistant", "content": self._join_segments(response_parts)},
+                    {
+                        "role": "user",
+                        "content": (
+                            "Continue exactly where your previous response stopped. "
+                            "Do not repeat any prior text; finish the requested answer."
+                        ),
+                    },
+                ]
+            )
+        raise AssertionError("unreachable")
+
+    def _request(self, messages: list[dict[str, str]], max_tokens: int) -> tuple[str, str | None]:
         count = self._counter.count_message_tokens(messages, add_generation_prompt=True)
-        if count > self._context_max_tokens:
+        required = count + max_tokens
+        if required > self._context_max_tokens:
             raise ChatCliError(
-                "Thinking request context is too large for its configured budget "
-                f"({count}/{self._context_max_tokens} tokens)",
+                "Thinking request does not leave enough room for a complete response "
+                f"({count} prompt + {max_tokens} response > {self._context_max_tokens} tokens)",
                 hints=[
                     "increase --thinking-context-max-tokens",
                     "lower --thinking-keep-recent-messages",
@@ -193,7 +301,47 @@ class ThinkingPlanner:
             raise ValueError("planner returned malformed response") from error
         if not isinstance(value, str) or not (value := value.strip()):
             raise ValueError("planner returned empty response")
-        return value
+        choice = response["choices"][0]
+        finish_reason = choice.get("finish_reason") if isinstance(choice, dict) else None
+        return value, finish_reason if isinstance(finish_reason, str) else None
+
+    @staticmethod
+    def _join_segments(segments: list[str]) -> str:
+        """Join continuation segments without running words together."""
+        return " ".join(segment.strip() for segment in segments if segment.strip())
+
+    @staticmethod
+    def _require_complete_candidates(candidates: str) -> None:
+        """Reject missing or overly long candidate strategies."""
+        normalized = candidates.replace("**", "")
+        markers = list(re.finditer(r"(?m)^\s*([123])[.)]\s+\S", normalized))
+        found = {int(marker.group(1)) for marker in markers}
+        if found != {1, 2, 3} or len(markers) != 3:
+            raise ValueError("planner did not return three complete numbered strategies")
+        for index, marker in enumerate(markers):
+            end = markers[index + 1].start() if index + 1 < len(markers) else len(normalized)
+            lines = [line for line in normalized[marker.start() : end].splitlines() if line.strip()]
+            if len(lines) > 3:
+                raise ValueError("planner strategy exceeds the three-line limit")
+
+    @staticmethod
+    def _require_complete_comparison(comparison: str) -> None:
+        """Reject structurally incomplete or clearly multi-sentence comparisons."""
+        normalized = comparison.replace("**", "")
+        entries = list(re.finditer(r"(?im)^\s*strategy\s+([123])\s*:\s*(\S.+)$", normalized))
+        compared = {int(entry.group(1)) for entry in entries}
+        selected = re.search(
+            r"(?im)^\s*selected strategy\s*:\s*(?:strategy\s*)?[123]\b", normalized
+        )
+        is_compact = all(
+            len(re.findall(r"[.!?](?:\s|$)", entry.group(2).strip())) <= 1 for entry in entries
+        )
+        has_all_entries = compared == {1, 2, 3} and len(entries) == 3
+        if not has_all_entries or selected is None or not is_compact:
+            raise ValueError(
+                "planner comparison must use one compact line each for strategies 1, 2, and 3 "
+                "and select one explicitly; terminal punctuation is optional"
+            )
 
     def _artifact(
         self,
@@ -203,19 +351,21 @@ class ThinkingPlanner:
         comparison: str = "",
         strategy: str = "",
         failure: str = "",
-    ) -> None:
+    ) -> Path | None:
         if not self._verbose or self._debug_dir is None:
-            return
+            return None
         self._debug_dir.mkdir(parents=True, exist_ok=True)
         text = (
             f"# Thinking attempt {attempt}\n\n- slot: {self._slot_id}\n\n"
             f"## Base context\n\n```\n{base}\n```\n"
         )
-        if failure:
-            text += f"\n## Failure\n\n{failure}\n"
-        else:
+        if candidates or comparison or strategy:
             text += (
                 f"\n## Candidates\n\n{candidates}\n\n## Comparison\n\n{comparison}\n\n"
                 f"## Condensed strategy\n\n{strategy}\n"
             )
-        (self._debug_dir / f"thinking-{self._attempt:04d}.md").write_text(text, encoding="utf-8")
+        if failure:
+            text += f"\n## Failure\n\n{failure}\n"
+        artifact_path = self._debug_dir / f"thinking-{self._attempt:04d}.md"
+        artifact_path.write_text(text, encoding="utf-8")
+        return artifact_path

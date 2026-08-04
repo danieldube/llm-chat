@@ -142,7 +142,7 @@ llm-chat --context-keep-recent-messages 8         # Required recent turns to pre
 llm-chat --context-reduction-threshold-ratio 0.85 # Start reducing before hard limit
 ```
 
-- If `--ctx-size` is omitted, `llm-chat` discovers the live server context window (`n_ctx` from `/props`) for both local and remote endpoints.
+- If `--ctx-size` is omitted, `llm-chat` discovers the live server per-slot context window (`n_ctx` from `/props`) for both local and remote endpoints. The discovered value also configures private-thinking requests when a compatible server is reused.
 - Local mode still starts `llama-server` when needed; after readiness checks, context-window discovery follows the same path as remote mode.
 - If `--context-max-tokens` is omitted, it is derived from the detected context window.
 - Use `--ctx-size` to override auto-discovery explicitly.
@@ -211,7 +211,9 @@ restore direct replies. Configure it with `--thinking-prompt`,
 `--thinking-context-max-tokens`, `--thinking-keep-recent-messages`, and
 `--thinking-max-tokens`. With `--verbose`, progress stages and private
 `generated/thinking-*.md` artifacts are produced. Strategy memory is reduced separately
-from conversation memory.
+from conversation memory. A `continuing planning response` status means the model reached
+the stage output limit and the CLI is automatically requesting the next segment; it is not
+an application error.
 
 Install with dev extras:
 

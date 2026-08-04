@@ -575,6 +575,29 @@ class ChatStreamingTests(unittest.TestCase):
             "before ending with the final point.",
         )
 
+    def test_request_reply_rejects_output_that_remains_length_limited(self) -> None:
+        class MockClient(HttpJsonClient):
+            def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any:
+                self._last_stream_finish_reason = "length"
+                yield "unfinished"
+
+            def post_json(self, path: str, payload: dict[str, Any]) -> Any:
+                raise AssertionError("post_json fallback should not run in this test")
+
+        session = ChatSession(
+            self.assets,
+            self.settings,
+            MockClient("http://localhost:8080"),
+            token_counter=self.token_counter,
+        )
+        session._messages.append({"role": "user", "content": "Tell me everything"})
+
+        with (
+            redirect_stdout(io.StringIO()),
+            self.assertRaisesRegex(ChatCliError, "cut off before completion"),
+        ):
+            session._request_reply()
+
     def test_verbose_mode_does_not_print_context_window_to_stderr(self) -> None:
         class MockClient(HttpJsonClient):
             def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any:

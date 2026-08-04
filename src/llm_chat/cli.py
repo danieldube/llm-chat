@@ -15,7 +15,6 @@ import sys
 import time
 import traceback
 from collections.abc import Callable
-from dataclasses import replace
 from pathlib import Path
 
 from llm_chat.assets import GenerationSettings, load_roleplay_assets, load_story_assets
@@ -501,8 +500,10 @@ def _build_llm_runtime(
             else:
                 log_step(f"Server context window detected: ctx_size={detected_ctx_size}")
             ctx_size = detected_ctx_size
-            server_options = replace(server_options, ctx_size=ctx_size)
-            server_guard = SharedLlamaServerGuard(server_options, generation_settings)
+            # llama.cpp's /props n_ctx is the context available to one server
+            # slot.  Keep the thinking slot aligned with a reused server rather
+            # than retaining the pre-discovery default.
+            per_slot_ctx_size = detected_ctx_size
 
         resolved_context_max_tokens = context_max_tokens
         if resolved_context_max_tokens is None:

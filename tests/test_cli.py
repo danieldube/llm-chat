@@ -370,6 +370,7 @@ class CliValidationTests(unittest.TestCase):
                         str(history_dir),
                         "--chat-id",
                         "new",
+                        "--disable-thinking",
                         "--verbose",
                         "--chat-debug-log-file",
                         str(debug_log),
@@ -447,6 +448,7 @@ class CliValidationTests(unittest.TestCase):
                         str(history_dir),
                         "--chat-id",
                         "new",
+                        "--disable-thinking",
                     ]
                 )
 
@@ -455,6 +457,79 @@ class CliValidationTests(unittest.TestCase):
             ctx_discovery.assert_called_once()
             session_kwargs = chat_session_cls.call_args.kwargs
             self.assertEqual(session_kwargs["context_max_tokens"], 7000)
+
+    def test_remote_context_discovery_updates_the_thinking_slot_budget(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            system_prompt = root / "system_prompt.txt"
+            profile = root / "character_profile.txt"
+            generation = root / "generation_params.json"
+            thinking_prompt = root / "thinking_prompt.txt"
+            history_dir = root / "chats"
+
+            system_prompt.write_text("You are helpful", encoding="utf-8")
+            profile.write_text("Name: Alice\nRole: Assistant", encoding="utf-8")
+            thinking_prompt.write_text("Plan a reply.", encoding="utf-8")
+            generation.write_text(
+                json.dumps(
+                    {
+                        "temperature": 0.8,
+                        "top_p": 0.9,
+                        "min_p": 0.05,
+                        "repeat_penalty": 1.1,
+                        "presence_penalty": 0.0,
+                        "frequency_penalty": 0.0,
+                        "max_tokens": 128,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            slot_inventory = SlotInventory(
+                supported=True,
+                slots=[SlotInfo(slot_id=0, in_use=False), SlotInfo(slot_id=1, in_use=False)],
+            )
+
+            with (
+                patch(
+                    "llm_chat.cli.discover_remote_default_model",
+                    return_value="/workspace/models/only.gguf",
+                ),
+                patch("llm_chat.cli.discover_remote_context_size", return_value=8192),
+                patch(
+                    "llm_chat.cli.SharedLlamaServerGuard.ensure_server_running",
+                    return_value="reused",
+                ),
+                patch("llm_chat.cli.discover_server_slots", return_value=slot_inventory),
+                patch("llm_chat.cli.ChatSession", autospec=True) as chat_session_cls,
+                patch("llm_chat.workflows.ThinkingPlanner", autospec=True) as planner_cls,
+                patch("llm_chat.cli.time.sleep", return_value=None),
+            ):
+                chat_session_cls.return_value.run.return_value = None
+                exit_code = run(
+                    [
+                        "--host",
+                        "https://example.com",
+                        "--port",
+                        "8000",
+                        "--llama-cpp-path",
+                        str(root / "missing-llama-cpp"),
+                        "--system-prompt",
+                        str(system_prompt),
+                        "--character-profile",
+                        str(profile),
+                        "--generation-params",
+                        str(generation),
+                        "--thinking-prompt",
+                        str(thinking_prompt),
+                        "--chat-history-dir",
+                        str(history_dir),
+                        "--chat-id",
+                        "new",
+                    ]
+                )
+
+            self.assertEqual(exit_code, 0)
+            self.assertEqual(planner_cls.call_args.kwargs["context_max_tokens"], 8192)
 
     def test_remote_mode_skips_auto_discovery_when_model_and_ctx_are_overridden(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -512,6 +587,7 @@ class CliValidationTests(unittest.TestCase):
                         str(history_dir),
                         "--chat-id",
                         "new",
+                        "--disable-thinking",
                     ]
                 )
 
@@ -581,6 +657,7 @@ class CliValidationTests(unittest.TestCase):
                         str(history_dir),
                         "--chat-id",
                         "new",
+                        "--disable-thinking",
                     ]
                 )
 
@@ -763,6 +840,7 @@ class CliValidationTests(unittest.TestCase):
                         str(history_dir),
                         "--chat-id",
                         "new",
+                        "--disable-thinking",
                     ]
                 )
 

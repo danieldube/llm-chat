@@ -49,6 +49,7 @@ SWITCH_CHAT_COMMAND = "/switch"
 SUMMARIZE_COMMAND = "/summarize"
 REGENERATE_LAST_COMMAND = "/"
 CHAT_COMPLETION_STOP_SEQUENCES = DEFAULT_STOP_SEQUENCES
+MAX_CHAT_CONTINUATION_SEGMENTS = 8
 
 
 class ChatSession:
@@ -228,12 +229,6 @@ class ChatSession:
                 finish_reason=finish_reason,
             )
 
-            if finish_reason == "length":
-                self._debug(
-                    "Assistant reply may still be truncated after continuation attempts; "
-                    f"max_tokens={self._generation_settings.max_tokens}"
-                )
-
             return reply
 
     def _build_system_message_with_memory(self) -> str:
@@ -394,12 +389,11 @@ class ChatSession:
     ) -> tuple[str, str | None]:
         """Request continuation segments when generation ended due to token limit."""
         continuation_count = 0
-        max_continuations = 2
-        while finish_reason == "length" and continuation_count < max_continuations:
+        while finish_reason == "length" and continuation_count < MAX_CHAT_CONTINUATION_SEGMENTS:
             continuation_count += 1
             self._debug(
                 "Assistant response hit max_tokens; requesting continuation "
-                f"segment {continuation_count}/{max_continuations}"
+                f"segment {continuation_count}/{MAX_CHAT_CONTINUATION_SEGMENTS}"
             )
             continuation_payload = self._build_continuation_payload(
                 system_message=system_message,
@@ -413,6 +407,15 @@ class ChatSession:
             if not continuation_reply:
                 break
             reply = self._append_reply_segment(reply, continuation_reply)
+        if finish_reason == "length":
+            raise ChatCliError(
+                "Assistant response was cut off before completion",
+                hints=[
+                    "Increase max_tokens in generation_params.json",
+                    "Shorten the prompt or reduce --context-keep-recent-messages",
+                    "Try the request again if the model is producing unusually long output",
+                ],
+            )
         return reply, finish_reason
 
     def _build_continuation_payload(
