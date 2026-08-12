@@ -224,7 +224,7 @@ class ChatSession:
                 print()
                 assistant_reply = self._request_reply()
                 self._messages.append({"role": "assistant", "content": assistant_reply})
-                if self._thinking_planner is not None:
+                if self._last_strategy:
                     self._strategy_ledger.append(self._last_strategy)
                 self._persist_history()
                 self._debug(f"Assistant reply: {assistant_reply}")
@@ -301,7 +301,11 @@ class ChatSession:
         if errors and apply:
             maintenance_error = errors[0]
             if isinstance(maintenance_error, ChatCliError):
-                raise maintenance_error
+                self._debug(
+                    "Background private-thinking maintenance skipped: "
+                    f"{maintenance_error.message}"
+                )
+                return
             raise ChatCliError(
                 f"Background chat maintenance failed: {maintenance_error}",
                 hints=[
@@ -359,6 +363,8 @@ class ChatSession:
 
             with self._step_timing.step("request_reply.context_assembly"):
                 history_messages = self._build_request_messages(system_message)
+                used_thinking = False
+                self._last_strategy = ""
                 if self._thinking_planner is not None:
                     try:
                         result = self._thinking_planner.plan(
@@ -367,17 +373,24 @@ class ChatSession:
                             strategy_ledger=self._strategy_ledger,
                             strategy_summary=self._strategy_summary,
                         )
+                    except ChatCliError as error:
+                        # Planning is an optional quality enhancement. A malformed
+                        # or length-limited private response must never prevent the
+                        # user from receiving the ordinary visible reply.
+                        self._debug(f"Private thinking skipped for this turn: {error.message}")
+                    else:
+                        self._strategy_ledger = list(result.strategy_ledger)
+                        self._strategy_summary = result.strategy_summary
+                        self._last_strategy = result.strategy
+                        used_thinking = True
                     finally:
                         self._status_bar.clear("Thinking")
-                    self._strategy_ledger = list(result.strategy_ledger)
-                    self._strategy_summary = result.strategy_summary
-                    self._last_strategy = result.strategy
                 history_messages, payload = self._build_generation_payload(
                     system_message, history_messages
                 )
 
             with self._step_timing.step("request_reply.primary_generation"):
-                buffered_reply = self._thinking_planner is not None
+                buffered_reply = used_thinking
                 reply, finish_reason = self._stream_reply(payload, render=not buffered_reply)
 
             reply, finish_reason = self._continue_reply_if_needed(
@@ -449,7 +462,7 @@ class ChatSession:
             if history_messages is not None
             else self._build_request_messages(system_message)
         )
-        if self._thinking_planner is not None:
+        if self._last_strategy:
             history_messages = [
                 *history_messages,
                 {"role": "system", "content": f"PRIVATE RESPONSE GUIDANCE: {self._last_strategy}"},
@@ -1661,7 +1674,7 @@ class ChatSession:
             self._strategy_ledger, self._strategy_summary = prior_ledger, prior_summary
             raise
         self._messages.append({"role": "assistant", "content": assistant_reply})
-        if self._thinking_planner is not None:
+        if self._last_strategy:
             self._strategy_ledger.append(self._last_strategy)
         self._persist_history()
         self._debug(f"Assistant reply regenerated: {assistant_reply}")

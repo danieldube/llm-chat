@@ -15,3 +15,4 @@
 - [0013 - Dynamic Prompt State Is Appended For KV Prefix Reuse](0013-dynamic-prompt-state-is-appended-for-kv-prefix-reuse.md)
 - [0014 - Background Maintenance And A Single Chat Status Bar](0014-background-maintenance-and-chat-status-bar.md)
 - [0015 - Private Thinking Reserves Stage Output Capacity](0015-private-thinking-reserves-stage-output-capacity.md)
+- [0016 - Private Thinking Preserves A Quality Reserve](0016-private-thinking-preserves-a-quality-reserve.md)

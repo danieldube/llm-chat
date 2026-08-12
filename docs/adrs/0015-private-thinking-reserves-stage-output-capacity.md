@@ -1,6 +1,6 @@
 # ADR 0015: Private Thinking Reserves Stage Output Capacity
 
-- Status: Accepted
+- Status: Superseded by [ADR 0016](0016-private-thinking-preserves-a-quality-reserve.md)
 - Date: 2026-08-12
 - Supplements: [ADR 0011](0011-chat-replies-use-private-strategy-planning.md) and
   [ADR 0012](0012-private-thinking-uses-a-dedicated-llama-slot.md)
@@ -33,7 +33,8 @@ still satisfies that stage's useful minimum; it cannot make a stage request larg
 sending each request, the planner counts the exact
 rendered prompt and requires room for that stage's minimum output. It may reduce the target
 to the measured remaining capacity only when the minimum remains available; otherwise it
-fails before making an unusable request and reports the exact required context size.
+does not make an unusable request. The planner always uses the detected per-slot server
+context window; there is no separate private-thinking context-budget setting.
 
 The diagnostic names the failing stage and distinguishes chat-history reduction from
 strategy-ledger reduction. Verbose thinking artifacts record configured, target, minimum,
@@ -45,17 +46,20 @@ Positive:
 
 - The condensation stage always has enough room for a useful private instruction.
 - Later append-only stages no longer reserve the full visible-reply output allowance.
-- Operators receive an actionable capacity requirement instead of a late zero-token error.
+- Verbose diagnostics record an actionable capacity requirement instead of a late zero-token
+  error.
 - The planner remains compatible with smaller context windows by reducing a stage only to
   its documented useful minimum.
+- A private planning failure is isolated to the planner: the visible reply for that turn falls
+  back to direct generation, and the following turn can try private planning again.
 
 Negative:
 
 - Private planning is intentionally capped below a large `--thinking-max-tokens` setting;
   that option is now an upper bound rather than a per-stage target.
-- A pathological combination of roleplay assets, retained chat turns, and strategy memory
-  still fails explicitly; it must be reduced or given a larger context window rather than
-  silently dropping required state.
+- A pathological combination of roleplay assets, retained chat turns, and strategy memory may
+  skip private planning for a turn. The diagnostic artifact identifies the stage and capacity;
+  chat context is never silently dropped at the planner boundary.
 
 ## Alternatives Considered
 

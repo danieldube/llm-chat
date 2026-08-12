@@ -315,12 +315,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help=f"Private strategy prompt (default: {DEFAULT_THINKING_PROMPT_PATH})",
     )
     parser.add_argument(
-        "--thinking-context-max-tokens",
-        type=positive_int,
-        default=None,
-        help="Token budget for private strategy planning",
-    )
-    parser.add_argument(
         "--thinking-keep-recent-messages",
         type=positive_int,
         default=DEFAULT_CONTEXT_KEEP_RECENT_MESSAGES,

@@ -209,18 +209,37 @@ them, and sending only a short selected instruction to the visible reply request
 planning text is never printed or persisted beyond compact strategy memory. It is on by
 default for chat and requires two available llama.cpp slots; use `--disable-thinking` to
 restore direct replies. Configure it with `--thinking-prompt`,
-`--thinking-context-max-tokens`, `--thinking-keep-recent-messages`, and
-`--thinking-max-tokens`. Private `generated/thinking-*.md` artifacts are produced with
+`--thinking-keep-recent-messages`, and `--thinking-max-tokens`. It automatically uses the
+server's per-slot context window. If a private planning request is malformed or runs out of
+room, that turn falls back to a direct reply instead of ending the chat. Private
+`generated/thinking-*.md` artifacts are produced with
 `--verbose`. Strategy memory is reduced separately from conversation memory and, when both
 need compression, both reserved slots work in parallel while input remains editable.
 
 Thinking output is budgeted by stage: candidate generation and comparison target 256 tokens,
 strategy-memory reduction targets 256 tokens, and the final condensed instruction targets 96
-tokens. Each request reserves a smaller stage-specific minimum before it is sent; a planner
-request therefore fails clearly instead of asking the server for a zero- or one-token response.
-`--thinking-max-tokens` is an upper bound for these targets and must still be large enough for
-the stage's documented minimum. With `--verbose`, each thinking artifact records the measured
-prompt, target, minimum reserved output, and effective request limit.
+tokens. `--thinking-max-tokens` is an upper bound for these targets and must still be large
+enough for the stage's documented minimum. Each request counts its actual prompt against the
+server's per-slot context window, then reserves the stage minimum before it is sent. There is
+no separate thinking-context setting to tune.
+
+Private planning also preserves a quality reserve: its prompt may use at most 55% of the
+per-slot context window, leaving at least 45% free for reasoning and completion. Before
+candidate generation, the planner projects the largest request (the final condensation stage,
+including candidate and comparison output allowances) and removes the oldest planning history
+until that ceiling is met. The latest message is always retained. Private strategy memory is
+separately limited to 15% of the slot; oversized memory is re-condensed to unresolved
+constraints and anti-repetition guidance. If the required current context still cannot meet
+these limits, private thinking safely falls back to a direct reply for that turn.
+
+With `--verbose`, `generated/thinking-*.md` records the measured prompt, configured upper
+bound, stage target, minimum reservation, effective request limit, server context size, and
+the projected planning-context ceiling.
+For example, an `effective_output=256` value with a larger configured limit is expected: 256
+is the candidate/comparison stage target. If a stage is repeatedly cut off or cannot reserve its
+minimum output, the artifact records the failure and chat produces a direct reply for that turn.
+The next turn tries private thinking again. Planner-only history may be reduced under the quality
+policy, but visible conversation state is never dropped to make a planner request fit.
 
 The planner receives the character settings and behavioral constraints, but not the
 visible reply's `Action`/`Response` template. This prevents the private task from
@@ -236,7 +255,9 @@ background updates do not interrupt typed text. If Enter is pressed before maint
 finishes, the status remains visible while chat waits briefly at the next-turn consistency
 barrier. Redirected/non-TTY output omits transient status and ANSI control sequences. A
 `continuing planning response` status means the model reached the stage output limit and
-the CLI is automatically requesting the next segment; it is not an application error.
+the CLI is automatically requesting the next segment; it is not an application error. If the
+planner still cannot finish after its continuation attempts, the status clears and the visible
+reply is generated directly.
 
 Install with dev extras:
 

@@ -29,13 +29,6 @@ SleepFn = Callable[[float], None]
 ResultT = TypeVar("ResultT")
 
 
-def _resolve_thinking_context_max_tokens(
-    configured_max_tokens: int | None, per_slot_ctx_size: int
-) -> int:
-    """Use the slot capacity; each planner request checks its own output room."""
-    return configured_max_tokens or max(1, per_slot_ctx_size)
-
-
 class _ChatBanner(NamedTuple):
     """Values displayed when an interactive chat is ready."""
 
@@ -233,13 +226,11 @@ class ChatModeWorkflow:  # pylint: disable=too-few-public-methods
                 slot_id=runtime.thinking_slot_id,
                 prompt=thinking_prompt,
                 max_tokens=args.thinking_max_tokens or context.generation_settings.max_tokens,
-                # _request() validates every individual request, including each
-                # continuation, against this limit.  Reserving all continuation
-                # outputs here as well double-counts that space and rejects
-                # otherwise valid final planning stages.
-                context_max_tokens=_resolve_thinking_context_max_tokens(
-                    args.thinking_context_max_tokens, runtime.per_slot_ctx_size
-                ),
+                # The private planner shares the server's per-slot context window.
+                # Every request measures its own available completion room, so a
+                # second manually tuned planner budget would only make that less
+                # reliable.
+                context_max_tokens=max(1, runtime.per_slot_ctx_size),
                 keep_recent_messages=args.thinking_keep_recent_messages,
                 token_counter=runtime.token_counter,
                 verbose=context.verbose,

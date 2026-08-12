@@ -4,7 +4,7 @@
 # production API, and local doubles keep each streaming scenario self-contained.
 # pylint: disable=protected-access,too-complex,too-many-lines,too-many-locals
 # pylint: disable=too-many-public-methods,too-many-statements,too-many-try-statements
-# pylint: disable=no-self-use,duplicate-code
+# pylint: disable=no-self-use,duplicate-code,too-few-public-methods
 
 from __future__ import annotations
 
@@ -101,6 +101,40 @@ class ChatStreamingTests(unittest.TestCase):
 
         self.assertEqual(reply, "Hello world")
         self.assertIn("Alice> Hello world", stream.getvalue())
+
+    def test_request_reply_uses_direct_reply_when_private_planning_fails(self) -> None:
+        class _FailingPlanner:
+            def plan(self, **_kwargs: Any) -> Any:
+                raise ChatCliError("Private thinking candidate generation response was cut off")
+
+        class MockClient(HttpJsonClient):
+            def __init__(self) -> None:
+                super().__init__("http://localhost:8080")
+                self.payload: dict[str, Any] | None = None
+
+            def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any:
+                self.payload = payload
+                yield "A direct reply."
+
+        client = MockClient()
+        session = ChatSession(
+            self.assets,
+            self.settings,
+            client,
+            token_counter=self.token_counter,
+            thinking_planner=_FailingPlanner(),
+        )
+        session._messages.append({"role": "user", "content": "Hi"})
+
+        with redirect_stdout(io.StringIO()):
+            reply = session._request_reply()
+
+        self.assertEqual(reply, "A direct reply.")
+        self.assertIsNotNone(client.payload)
+        messages = client.payload["messages"] if client.payload is not None else []
+        self.assertFalse(
+            any("PRIVATE RESPONSE GUIDANCE" in message["content"] for message in messages)
+        )
 
     def test_thinking_reply_validation_rejects_trailing_rule_commentary(self) -> None:
         reply = """Action: I close the file.

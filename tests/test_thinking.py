@@ -24,6 +24,15 @@ class _TokenCounter:
         return len(messages) * 10 + (1 if add_generation_prompt else 0)
 
 
+class _ContentTokenCounter:
+    def count_message_tokens(
+        self, messages: list[dict[str, str]], *, add_generation_prompt: bool
+    ) -> int:
+        return sum(len(message["content"].split()) + 1 for message in messages) + int(
+            add_generation_prompt
+        )
+
+
 class _Client:
     def __init__(self, responses: list[dict[str, Any]]) -> None:
         self.responses = responses
@@ -47,7 +56,7 @@ def _planner(client: _Client) -> ThinkingPlanner:
         slot_id=1,
         prompt="Plan concisely.",
         max_tokens=240,
-        context_max_tokens=1_000,
+        context_max_tokens=2_000,
         keep_recent_messages=2,
         token_counter=_TokenCounter(),
         verbose=False,
@@ -146,7 +155,7 @@ Name: Mira"""
         statuses: list[str] = []
         planner._status = statuses.append
 
-        with self.assertRaisesRegex(ChatCliError, "cannot reserve a useful response"):
+        with self.assertRaisesRegex(ChatCliError, "cannot preserve its quality reserve"):
             planner.plan(
                 system_message="Character settings.",
                 messages=[{"role": "user", "content": "Help."}],
@@ -297,7 +306,7 @@ Selected strategy: 2"""
 
         self.assertIn("Private thinking comparison failed after retry", raised.exception.message)
         self.assertIn("Benefit/Trade-off", raised.exception.message)
-        self.assertNotIn("thinking-context-max-tokens", str(raised.exception))
+        self.assertNotIn("configured budget", str(raised.exception))
 
     def test_candidate_validation_rejects_strategy_over_three_lines(self) -> None:
         candidates = """1. First line.
@@ -375,6 +384,107 @@ Fourth line.
             [payload["max_tokens"] for payload in client.payloads],
             [256, 256, 96],
         )
+
+    def test_plan_discards_oldest_history_to_preserve_quality_reserve(self) -> None:
+        candidates = "1. Ask.\n2. Listen.\n3. Wait."
+        comparison = (
+            "Strategy 1: Benefit: Direct; Trade-off: Abrupt\n"
+            "Strategy 2: Benefit: Patient; Trade-off: Slow\n"
+            "Strategy 3: Benefit: Passive; Trade-off: Stalled\nSelected strategy: 2"
+        )
+        client = _Client(
+            [
+                {"choices": [{"message": {"content": candidates}, "finish_reason": "stop"}]},
+                {"choices": [{"message": {"content": comparison}, "finish_reason": "stop"}]},
+                {
+                    "choices": [
+                        {"message": {"content": "Listen before replying."}, "finish_reason": "stop"}
+                    ]
+                },
+            ]
+        )
+        planner = _planner(client)
+        messages = [{"role": "user", "content": f"old message {index}"} for index in range(60)] + [
+            {"role": "user", "content": "latest message"}
+        ]
+
+        planner.plan(
+            system_message="Character settings.",
+            messages=messages,
+            strategy_ledger=[],
+        )
+
+        candidate_messages = client.payloads[0]["messages"]
+        candidate_contents = [message["content"] for message in candidate_messages]
+        self.assertNotIn("old message 0", candidate_contents)
+        self.assertIn("latest message", candidate_contents)
+        self.assertLessEqual(
+            planner._counter.count_message_tokens(candidate_messages, add_generation_prompt=True),
+            int(planner._context_max_tokens * 0.55),
+        )
+
+    def test_plan_recondenses_strategy_memory_that_exceeds_its_reserve(self) -> None:
+        client = _Client(
+            [
+                {
+                    "choices": [
+                        {
+                            "message": {"content": "Keep only unanswered question."},
+                            "finish_reason": "stop",
+                        }
+                    ]
+                }
+            ]
+        )
+        planner = _planner(client)
+        planner._counter = _ContentTokenCounter()
+        ledger = ["old guidance " + "detail " * 500]
+
+        reduced_ledger, reduced_summary = planner._bound_strategy_memory(
+            ledger, "", "Character settings.", [{"role": "user", "content": "Help."}]
+        )
+
+        self.assertEqual(reduced_ledger, [])
+        self.assertEqual(reduced_summary, "Keep only unanswered question.")
+        self.assertEqual(len(client.payloads), 1)
+
+    def test_strategy_memory_reduction_uses_planning_sized_history(self) -> None:
+        candidates = "1. Ask.\n2. Listen.\n3. Wait."
+        comparison = (
+            "Strategy 1: Benefit: Direct; Trade-off: Abrupt\n"
+            "Strategy 2: Benefit: Patient; Trade-off: Slow\n"
+            "Strategy 3: Benefit: Passive; Trade-off: Stalled\nSelected strategy: 2"
+        )
+        client = _Client(
+            [
+                {
+                    "choices": [
+                        {"message": {"content": "Earlier guidance."}, "finish_reason": "stop"}
+                    ]
+                },
+                {"choices": [{"message": {"content": candidates}, "finish_reason": "stop"}]},
+                {"choices": [{"message": {"content": comparison}, "finish_reason": "stop"}]},
+                {
+                    "choices": [
+                        {"message": {"content": "Listen before replying."}, "finish_reason": "stop"}
+                    ]
+                },
+            ]
+        )
+        planner = _planner(client)
+        messages = [
+            {"role": "user", "content": f"early-{index} " + "detail " * 10} for index in range(100)
+        ] + [{"role": "user", "content": "latest message"}]
+
+        planner.plan(
+            system_message="Character settings.",
+            messages=messages,
+            strategy_ledger=["one", "two", "three"],
+        )
+
+        reduction_contents = [message["content"] for message in client.payloads[0]["messages"]]
+        self.assertNotIn(messages[0]["content"], reduction_contents)
+        self.assertIn("latest message", reduction_contents)
 
     def test_request_clamps_output_to_exact_remaining_context(self) -> None:
         client = _Client(

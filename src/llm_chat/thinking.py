@@ -44,6 +44,13 @@ _THINKING_STAGE_MINIMUM_OUTPUTS = {
     "strategy-memory reduction": 128,
 }
 
+# Private planning performs better with substantial unused attention capacity.  This
+# is a prompt ceiling, separate from the hard context limit and the per-stage
+# completion reservation below.  It deliberately applies to every private request,
+# including continuations and strategy-memory maintenance.
+THINKING_PROMPT_MAX_RATIO = 0.55
+THINKING_MEMORY_MAX_RATIO = 0.15
+
 # The visible reply contract contains an output template intended only for the
 # final response.  Leaving it in the private planner's context conflicts with
 # the planner prompt and encourages it to produce a reply instead of a plan.
@@ -115,6 +122,32 @@ class ThinkingPlanner:
     ) -> ThinkingResult:
         self._request_diagnostics = []
         planner_context = self._planner_context(system_message)
+        candidate_task = (
+            "Generate exactly three plausible immediate response strategies. "
+            "Each strategy must use only facts established by the latest user message "
+            "and existing conversation. Do not infer the user's physical presence, "
+            "location, actions, intentions, motives, or emotional state. A generic "
+            "message is evidence only of the information it explicitly provides. "
+            "Use exactly this format with no introduction or conclusion:\n"
+            "1. <strategy, at most three non-empty lines>\n"
+            "2. <strategy, at most three non-empty lines>\n"
+            "3. <strategy, at most three non-empty lines>"
+        )
+        comparison_task = (
+            "Compare these for character consistency, user-agency compliance, "
+            "relevance, and whether they avoid unsupported assumptions about the user. "
+            "Reject any strategy that invents the user's presence, actions, motives, "
+            "goals, or unstated situation. Use exactly this compact format:\n"
+            "Strategy 1: Benefit: <specific advantage>; Trade-off: <specific weakness>\n"
+            "Strategy 2: Benefit: <specific advantage>; Trade-off: <specific weakness>\n"
+            "Strategy 3: Benefit: <specific advantage>; Trade-off: <specific weakness>\n"
+            "Selected strategy: <1, 2, or 3>"
+        )
+        condensation_task = (
+            "Condense the selected strategy into one short private instruction "
+            "for the visible reply. Use only the selected strategy; do not add "
+            "new premises, explanations, or commentary about the strategy."
+        )
         candidates = ""
         previous_comparison = ""
         comparison_feedback = ""
@@ -124,26 +157,42 @@ class ThinkingPlanner:
             strategy = ""
             stage = "context reduction"
             try:
+                # First make room for the strategy-memory reduction itself.  Reducing
+                # the ledger against the full visible-chat request would defeat the
+                # planner quality reserve before candidate generation starts.
+                planning_messages = self._compact_planning_messages(
+                    planner_context,
+                    messages,
+                    strategy_summary,
+                    strategy_ledger,
+                    candidate_task,
+                    comparison_task,
+                    condensation_task,
+                )
                 ledger, summary = self._reduce(
-                    strategy_ledger, strategy_summary, planner_context, messages
+                    strategy_ledger, strategy_summary, planner_context, planning_messages
+                )
+                # The newly condensed strategy summary can be a different size from
+                # the ledger it replaces, so budget the final planning transaction
+                # again before sending its first request.
+                planning_messages = self._compact_planning_messages(
+                    planner_context,
+                    messages,
+                    summary,
+                    ledger,
+                    candidate_task,
+                    comparison_task,
+                    condensation_task,
+                )
+                ledger, summary = self._bound_strategy_memory(
+                    ledger, summary, planner_context, planning_messages
                 )
                 base = [
                     {"role": "system", "content": self._prompt},
                     {"role": "system", "content": planner_context},
-                    *messages,
+                    *planning_messages,
                     {"role": "system", "content": self._memory(summary, ledger)},
                 ]
-                candidate_task = (
-                    "Generate exactly three plausible immediate response strategies. "
-                    "Each strategy must use only facts established by the latest user message "
-                    "and existing conversation. Do not infer the user's physical presence, "
-                    "location, actions, intentions, motives, or emotional state. A generic "
-                    "message is evidence only of the information it explicitly provides. "
-                    "Use exactly this format with no introduction or conclusion:\n"
-                    "1. <strategy, at most three non-empty lines>\n"
-                    "2. <strategy, at most three non-empty lines>\n"
-                    "3. <strategy, at most three non-empty lines>"
-                )
                 if not candidates:
                     stage = "candidate generation"
                     self._status("Thinking> generating strategies")
@@ -156,16 +205,6 @@ class ThinkingPlanner:
 
                 stage = "comparison"
                 self._status("Thinking> comparing strategies")
-                comparison_task = (
-                    "Compare these for character consistency, user-agency compliance, "
-                    "relevance, and whether they avoid unsupported assumptions about the user. "
-                    "Reject any strategy that invents the user's presence, actions, motives, "
-                    "goals, or unstated situation. Use exactly this compact format:\n"
-                    "Strategy 1: Benefit: <specific advantage>; Trade-off: <specific weakness>\n"
-                    "Strategy 2: Benefit: <specific advantage>; Trade-off: <specific weakness>\n"
-                    "Strategy 3: Benefit: <specific advantage>; Trade-off: <specific weakness>\n"
-                    "Selected strategy: <1, 2, or 3>"
-                )
                 comparison_messages = base + [
                     {"role": "user", "content": candidate_task},
                     {"role": "assistant", "content": candidates},
@@ -203,11 +242,7 @@ class ThinkingPlanner:
                         {"role": "assistant", "content": comparison},
                         {
                             "role": "user",
-                            "content": (
-                                "Condense the selected strategy into one short private instruction "
-                                "for the visible reply. Use only the selected strategy; do not add "
-                                "new premises, explanations, or commentary about the strategy."
-                            ),
+                            "content": condensation_task,
                         },
                     ],
                     self._max_tokens,
@@ -261,6 +296,111 @@ class ThinkingPlanner:
                 else:
                     self._status(f"Thinking> {stage} output was invalid; retrying once")
         raise AssertionError("unreachable")
+
+    def _compact_planning_messages(
+        self,
+        planner_context: str,
+        messages: list[dict[str, str]],
+        summary: str,
+        ledger: list[str],
+        candidate_task: str,
+        comparison_task: str,
+        condensation_task: str,
+    ) -> list[dict[str, str]]:
+        """Keep the newest useful history while reserving room for every plan stage."""
+        selected = list(messages)
+        projected_tail = [
+            {"role": "user", "content": candidate_task},
+            {"role": "assistant", "content": ""},
+            {"role": "user", "content": comparison_task},
+            {"role": "assistant", "content": ""},
+            {"role": "user", "content": condensation_task},
+        ]
+        base = [
+            {"role": "system", "content": self._prompt},
+            {"role": "system", "content": planner_context},
+            {"role": "system", "content": self._memory(summary, ledger)},
+        ]
+        output_allowance = self._stage_target("candidate generation") + self._stage_target(
+            "comparison"
+        )
+        ceiling = int(self._context_max_tokens * THINKING_PROMPT_MAX_RATIO)
+        while (
+            len(selected) > 1
+            and self._counter.count_message_tokens(
+                [*base, *selected, *projected_tail], add_generation_prompt=True
+            )
+            + output_allowance
+            > ceiling
+        ):
+            selected.pop(0)
+        projected_tokens = (
+            self._counter.count_message_tokens(
+                [*base, *selected, *projected_tail], add_generation_prompt=True
+            )
+            + output_allowance
+        )
+        if projected_tokens > ceiling:
+            raise ChatCliError(
+                "Private thinking cannot preserve its quality reserve "
+                f"({projected_tokens} projected tokens exceed the "
+                f"{ceiling}-token planning ceiling)",
+                hints=[
+                    "Shorten the thinking prompt or roleplay assets",
+                    "Reduce --context-keep-recent-messages to shorten the chat request",
+                    "Increase --ctx-size if the server supports a larger per-slot context window",
+                ],
+            )
+        if len(selected) != len(messages):
+            self._status("Thinking> reducing conversation context for planning quality")
+        self._request_diagnostics.append(
+            "- planning context: "
+            f"kept_messages={len(selected)}/{len(messages)}, projected_final={projected_tokens}, "
+            f"ceiling={ceiling} ({THINKING_PROMPT_MAX_RATIO:.0%} of context)"
+        )
+        return selected
+
+    def _bound_strategy_memory(
+        self, ledger: list[str], summary: str, system: str, messages: list[dict[str, str]]
+    ) -> tuple[list[str], str]:
+        """Limit private memory so it cannot crowd out the current decision."""
+        memory_ceiling = int(self._context_max_tokens * THINKING_MEMORY_MAX_RATIO)
+        memory_tokens = self._counter.count_message_tokens(
+            [{"role": "system", "content": self._memory(summary, ledger)}],
+            add_generation_prompt=False,
+        )
+        if memory_tokens <= memory_ceiling:
+            return ledger, summary
+        self._status("Thinking> reducing strategy context for planning quality")
+        compacted = self._call(
+            [
+                {"role": "system", "content": self._prompt},
+                {"role": "system", "content": system},
+                *messages,
+                {
+                    "role": "user",
+                    "content": "Compress this private strategy memory into only unresolved "
+                    "constraints and anti-repetition guidance. Omit superseded details.\n"
+                    + self._memory(summary, ledger),
+                },
+            ],
+            self._max_tokens,
+            stage="strategy-memory reduction",
+        )
+        compacted_tokens = self._counter.count_message_tokens(
+            [{"role": "system", "content": self._memory(compacted, [])}],
+            add_generation_prompt=False,
+        )
+        if compacted_tokens > memory_ceiling:
+            raise ChatCliError(
+                "Private strategy memory remains too large for the planning quality reserve",
+                hints=[
+                    "Shorten previous private strategy guidance",
+                    "Increase --ctx-size if the server supports a larger per-slot context window",
+                    "Use --disable-thinking to use direct replies instead",
+                ],
+            )
+        return [], compacted
 
     @staticmethod
     def _planner_context(system_message: str) -> str:
@@ -343,26 +483,15 @@ class ThinkingPlanner:
                 return self._join_segments(response_parts)
 
             if segment_number == MAX_THINKING_CONTINUATION_SEGMENTS:
-                output_hint = (
-                    "Increase --thinking-context-max-tokens to allow the configured "
-                    f"--thinking-max-tokens value ({budget.configured_max_tokens})"
-                    if budget.effective_max_tokens < budget.configured_max_tokens
-                    else (
-                        "Increase --thinking-max-tokens; this stage exhausted its configured "
-                        f"limit of {budget.effective_max_tokens} tokens"
-                    )
-                )
                 raise ChatCliError(
                     f"Private thinking {stage} response was cut off before completion "
                     f"(prompt={budget.prompt_tokens}, output_limit={budget.effective_max_tokens}, "
                     f"context={budget.context_max_tokens})",
                     hints=[
-                        output_hint,
-                        "Shorten the thinking prompt, roleplay assets, or recent chat context",
-                        (
-                            "Use --disable-thinking to use direct replies while "
-                            "investigating the planner"
-                        ),
+                        "The chat will use a direct reply for this turn",
+                        "Shorten the thinking prompt or roleplay assets if this repeats",
+                        "Increase --ctx-size only if the server's actual context window "
+                        "is too small",
                     ],
                 )
 
@@ -384,6 +513,10 @@ class ThinkingPlanner:
             )
         raise AssertionError("unreachable")
 
+    def _stage_target(self, stage: str) -> int:
+        """Return the configured upper bound for a stage's compact output."""
+        return min(self._max_tokens, _THINKING_STAGE_OUTPUT_TARGETS.get(stage, self._max_tokens))
+
     def _request(
         self, messages: list[dict[str, str]], max_tokens: int, *, stage: str
     ) -> tuple[str, str | None, _ThinkingRequestBudget]:
@@ -400,6 +533,18 @@ class ThinkingPlanner:
                     "Keep the default thinking limit for structured private planning",
                 ],
             )
+        quality_ceiling = int(self._context_max_tokens * THINKING_PROMPT_MAX_RATIO)
+        if count > quality_ceiling:
+            raise ChatCliError(
+                "Private thinking request would exceed its planning quality ceiling "
+                f"({count} prompt tokens > {quality_ceiling}, "
+                f"{THINKING_PROMPT_MAX_RATIO:.0%} of context)",
+                hints=[
+                    "Shorten the thinking prompt or roleplay assets",
+                    "Reduce --context-keep-recent-messages to shorten the chat request",
+                    "Increase --ctx-size if the server supports a larger per-slot context window",
+                ],
+            )
         available_output_tokens = self._context_max_tokens - count
         effective_max_tokens = min(stage_target, available_output_tokens)
         if effective_max_tokens < minimum_output:
@@ -409,8 +554,8 @@ class ThinkingPlanner:
                 f"{self._context_max_tokens} context tokens)",
                 hints=[
                     (
-                        "Increase --thinking-context-max-tokens to at least "
-                        f"{count + minimum_output}"
+                        "Increase --ctx-size to at least "
+                        f"{count + minimum_output} for the server's per-slot context window"
                     ),
                     (
                         "Lower --context-keep-recent-messages to reduce the chat history "
