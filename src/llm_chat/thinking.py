@@ -25,6 +25,25 @@ from llm_chat.token_counter import TokenCounter
 # rather than feeding a partial strategy into the visible-reply prompt.
 MAX_THINKING_CONTINUATION_SEGMENTS = 3
 
+# Private stages have deliberately different products.  Sharing the visible-reply
+# limit (usually hundreds of tokens) makes the later append-only stages consume the
+# whole slot even though a candidate list, comparison, and final instruction should
+# all be compact.  These are targets, not promises: the configured CLI limit remains
+# an upper bound and the measured slot capacity can lower a target, but never below
+# the useful minimum for that stage.
+_THINKING_STAGE_OUTPUT_TARGETS = {
+    "candidate generation": 256,
+    "comparison": 256,
+    "strategy condensation": 96,
+    "strategy-memory reduction": 256,
+}
+_THINKING_STAGE_MINIMUM_OUTPUTS = {
+    "candidate generation": 128,
+    "comparison": 128,
+    "strategy condensation": 48,
+    "strategy-memory reduction": 128,
+}
+
 # The visible reply contract contains an output template intended only for the
 # final response.  Leaving it in the private planner's context conflicts with
 # the planner prompt and encourages it to produce a reply instead of a plan.
@@ -54,6 +73,8 @@ class _ThinkingRequestBudget:
 
     prompt_tokens: int
     configured_max_tokens: int
+    stage_target_tokens: int
+    minimum_output_tokens: int
     effective_max_tokens: int
     context_max_tokens: int
 
@@ -367,26 +388,48 @@ class ThinkingPlanner:
         self, messages: list[dict[str, str]], max_tokens: int, *, stage: str
     ) -> tuple[str, str | None, _ThinkingRequestBudget]:
         count = self._counter.count_message_tokens(messages, add_generation_prompt=True)
-        available_output_tokens = self._context_max_tokens - count
-        effective_max_tokens = min(max_tokens, available_output_tokens)
-        if effective_max_tokens <= 0:
+        stage_target = min(max_tokens, _THINKING_STAGE_OUTPUT_TARGETS.get(stage, max_tokens))
+        minimum_output = _THINKING_STAGE_MINIMUM_OUTPUTS.get(stage, stage_target)
+        if stage_target < minimum_output:
             raise ChatCliError(
-                f"Thinking {stage} request leaves no room for a response "
-                f"({count} prompt tokens, context limit {self._context_max_tokens})",
+                f"--thinking-max-tokens ({max_tokens}) is too small for {stage} "
+                f"(minimum: {minimum_output})",
                 hints=[
-                    "Increase --thinking-context-max-tokens above the measured prompt size",
-                    "Lower --thinking-keep-recent-messages",
-                    "Shorten the thinking prompt, roleplay assets, or retrieved memories",
+                    f"Set --thinking-max-tokens to at least {minimum_output}",
+                    "Use --disable-thinking to generate direct replies instead",
+                    "Keep the default thinking limit for structured private planning",
+                ],
+            )
+        available_output_tokens = self._context_max_tokens - count
+        effective_max_tokens = min(stage_target, available_output_tokens)
+        if effective_max_tokens < minimum_output:
+            raise ChatCliError(
+                f"Thinking {stage} request cannot reserve a useful response "
+                f"({count} prompt + {minimum_output} required output > "
+                f"{self._context_max_tokens} context tokens)",
+                hints=[
+                    (
+                        "Increase --thinking-context-max-tokens to at least "
+                        f"{count + minimum_output}"
+                    ),
+                    (
+                        "Lower --context-keep-recent-messages to reduce the chat history "
+                        "sent to the planner"
+                    ),
+                    "Shorten the thinking prompt, roleplay assets, or strategy memory",
                 ],
             )
         budget = _ThinkingRequestBudget(
             prompt_tokens=count,
             configured_max_tokens=max_tokens,
+            stage_target_tokens=stage_target,
+            minimum_output_tokens=minimum_output,
             effective_max_tokens=effective_max_tokens,
             context_max_tokens=self._context_max_tokens,
         )
         self._request_diagnostics.append(
             f"- {stage}: prompt={count}, configured_output={max_tokens}, "
+            f"stage_target={stage_target}, minimum_output={minimum_output}, "
             f"effective_output={effective_max_tokens}, context={self._context_max_tokens}"
         )
         options = self._settings.to_request_options()

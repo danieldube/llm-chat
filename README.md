@@ -214,6 +214,14 @@ restore direct replies. Configure it with `--thinking-prompt`,
 `--verbose`. Strategy memory is reduced separately from conversation memory and, when both
 need compression, both reserved slots work in parallel while input remains editable.
 
+Thinking output is budgeted by stage: candidate generation and comparison target 256 tokens,
+strategy-memory reduction targets 256 tokens, and the final condensed instruction targets 96
+tokens. Each request reserves a smaller stage-specific minimum before it is sent; a planner
+request therefore fails clearly instead of asking the server for a zero- or one-token response.
+`--thinking-max-tokens` is an upper bound for these targets and must still be large enough for
+the stage's documented minimum. With `--verbose`, each thinking artifact records the measured
+prompt, target, minimum reserved output, and effective request limit.
+
 The planner receives the character settings and behavioral constraints, but not the
 visible reply's `Action`/`Response` template. This prevents the private task from
 competing with the visible output format. Candidate selection explicitly rejects invented

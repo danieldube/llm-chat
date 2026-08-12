@@ -146,7 +146,7 @@ Name: Mira"""
         statuses: list[str] = []
         planner._status = statuses.append
 
-        with self.assertRaisesRegex(ChatCliError, "leaves no room"):
+        with self.assertRaisesRegex(ChatCliError, "cannot reserve a useful response"):
             planner.plan(
                 system_message="Character settings.",
                 messages=[{"role": "user", "content": "Help."}],
@@ -341,7 +341,7 @@ Fourth line.
         self.assertIn("Strategy 3", continuation[-2]["content"])
         self.assertIn("Continue exactly", continuation[-1]["content"])
 
-    def test_plan_uses_the_configured_thinking_limit_for_each_stage(self) -> None:
+    def test_plan_uses_stage_specific_output_targets(self) -> None:
         candidates = "1. Ask.\n2. Listen.\n3. Wait."
         comparison = (
             "Strategy 1: Benefit: Direct; Trade-off: Abrupt\n"
@@ -373,7 +373,7 @@ Fourth line.
 
         self.assertEqual(
             [payload["max_tokens"] for payload in client.payloads],
-            [600, 600, 600],
+            [256, 256, 96],
         )
 
     def test_request_clamps_output_to_exact_remaining_context(self) -> None:
@@ -381,7 +381,7 @@ Fourth line.
             [{"choices": [{"message": {"content": "Done."}, "finish_reason": "stop"}]}]
         )
         planner = _planner(client)
-        planner._context_max_tokens = 50
+        planner._context_max_tokens = 200
 
         planner._call(
             [{"role": "user", "content": "Generate strategies"}],
@@ -389,8 +389,31 @@ Fourth line.
             stage="candidate generation",
         )
 
-        # _TokenCounter counts this one-message prompt as 11 tokens.
-        self.assertEqual(client.payloads[0]["max_tokens"], 39)
+        # _TokenCounter counts this one-message prompt as 11 tokens.  The
+        # candidate target is 256, so the request uses the exact 189-token
+        # remainder while remaining above its 128-token minimum.
+        self.assertEqual(client.payloads[0]["max_tokens"], 189)
+
+    def test_request_rejects_capacity_below_stage_minimum(self) -> None:
+        planner = _planner(_Client([]))
+        planner._context_max_tokens = 138
+
+        # The one-message prompt costs 11 tokens. Candidate generation requires
+        # 128 output tokens, so 139 is the smallest valid context window.
+        with self.assertRaisesRegex(ChatCliError, r"prompt \+ 128 required output > 138"):
+            planner._call(
+                [{"role": "user", "content": "Generate strategies"}],
+                240,
+                stage="candidate generation",
+            )
+
+    def test_request_rejects_configured_limit_below_stage_minimum(self) -> None:
+        with self.assertRaisesRegex(ChatCliError, r"thinking-max-tokens \(64\) is too small"):
+            _planner(_Client([]))._call(
+                [{"role": "user", "content": "Generate strategies"}],
+                64,
+                stage="candidate generation",
+            )
 
     def test_call_rejects_a_planning_response_that_remains_cut_off(self) -> None:
         client = _Client(
