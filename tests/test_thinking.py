@@ -7,7 +7,9 @@
 
 from __future__ import annotations
 
+import tempfile
 import unittest
+from pathlib import Path
 from typing import Any
 
 from llm_chat.assets import GenerationSettings
@@ -55,6 +57,38 @@ def _planner(client: _Client) -> ThinkingPlanner:
 
 
 class ThinkingPlannerCompletionTests(unittest.TestCase):
+    def test_artifact_renders_base_context_as_markdown_messages(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            planner = ThinkingPlanner(
+                _Client([]),
+                GenerationSettings(0.7, 0.9, 0.05, 1.1, 0.0, 0.0, 240),
+                slot_id=1,
+                prompt="Plan concisely.",
+                max_tokens=240,
+                context_max_tokens=1_000,
+                keep_recent_messages=2,
+                token_counter=_TokenCounter(),
+                verbose=True,
+                debug_dir=Path(temporary_directory),
+                status=lambda _: None,
+            )
+
+            artifact = planner._artifact(
+                1,
+                [
+                    {"role": "system", "content": "Follow the contract."},
+                    {"role": "user", "content": "I need help."},
+                ],
+            )
+
+            self.assertIsNotNone(artifact)
+            content = artifact.read_text(encoding="utf-8")
+
+        self.assertIn("### 1. System message\n\nFollow the contract.", content)
+        self.assertIn("### 2. User message\n\nI need help.", content)
+        self.assertIn("\n\n---\n\n", content)
+        self.assertNotIn("[{'role':", content)
+
     def test_plan_preserves_context_budget_error_without_an_unchanged_retry(self) -> None:
         client = _Client([])
         planner = _planner(client)

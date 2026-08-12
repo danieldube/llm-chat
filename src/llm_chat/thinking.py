@@ -448,7 +448,7 @@ class ThinkingPlanner:
         self._debug_dir.mkdir(parents=True, exist_ok=True)
         text = (
             f"# Thinking attempt {attempt}\n\n- slot: {self._slot_id}\n\n"
-            f"## Base context\n\n```\n{base}\n```\n"
+            f"## Base context\n\n{self._format_base_context(base)}\n"
         )
         if self._request_diagnostics:
             text += "\n## Request budgets\n\n" + "\n".join(self._request_diagnostics) + "\n"
@@ -462,3 +462,11 @@ class ThinkingPlanner:
         artifact_path = self._debug_dir / f"thinking-{self._attempt:04d}.md"
         artifact_path.write_text(text, encoding="utf-8")
         return artifact_path
+
+    @staticmethod
+    def _format_base_context(base: list[dict[str, str]]) -> str:
+        """Render debug request messages as readable Markdown instead of a Python repr."""
+        return "\n\n---\n\n".join(
+            f"### {index}. {message['role'].title()} message\n\n{message['content']}"
+            for index, message in enumerate(base, start=1)
+        )
