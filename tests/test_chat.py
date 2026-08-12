@@ -102,6 +102,60 @@ class ChatStreamingTests(unittest.TestCase):
         self.assertEqual(reply, "Hello world")
         self.assertIn("Alice> Hello world", stream.getvalue())
 
+    def test_thinking_reply_validation_rejects_trailing_rule_commentary(self) -> None:
+        reply = """Action: I close the file.
+
+Response: \"Busy.\"
+
+Action rules followed - concrete action."""
+
+        self.assertFalse(ChatSession._is_valid_thinking_reply(reply))
+
+    def test_thinking_reply_validation_accepts_only_action_and_response(self) -> None:
+        reply = """Action: I close the file.
+
+Response: \"Busy.\""""
+
+        self.assertTrue(ChatSession._is_valid_thinking_reply(reply))
+
+    def test_thinking_reply_retries_before_rendering_rule_commentary(self) -> None:
+        class MockClient(HttpJsonClient):
+            def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any:
+                raise AssertionError("repair uses the patched stream method")
+
+            def post_json(self, path: str, payload: dict[str, Any]) -> Any:
+                raise AssertionError("repair uses the patched stream method")
+
+        session = ChatSession(
+            self.assets,
+            self.settings,
+            MockClient("http://localhost:8080"),
+            token_counter=self.token_counter,
+        )
+        invalid_reply = """Action: I close the file.
+
+Response: \"Busy.\"
+
+Response rules followed - dry voice."""
+        repaired_reply = """Action: I close the file.
+
+Response: \"Busy.\""""
+
+        with patch.object(
+            session, "_stream_reply", return_value=(repaired_reply, "stop")
+        ) as stream_reply:
+            result = session._ensure_thinking_reply_shape(
+                system_message="Roleplay contract.",
+                history_messages=[{"role": "user", "content": "How are you?"}],
+                reply=invalid_reply,
+            )
+
+        self.assertEqual(result, repaired_reply)
+        self.assertEqual(stream_reply.call_count, 1)
+        repair_payload = stream_reply.call_args.args[0]
+        self.assertFalse(stream_reply.call_args.kwargs["render"])
+        self.assertIn("previous reply was rejected", repair_payload["messages"][-1]["content"])
+
     def test_request_reply_falls_back_when_stream_is_empty(self) -> None:
         class MockClient(HttpJsonClient):
             def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any:

@@ -25,6 +25,13 @@ from llm_chat.token_counter import TokenCounter
 # rather than feeding a partial strategy into the visible-reply prompt.
 MAX_THINKING_CONTINUATION_SEGMENTS = 3
 
+# The visible reply contract contains an output template intended only for the
+# final response.  Leaving it in the private planner's context conflicts with
+# the planner prompt and encourages it to produce a reply instead of a plan.
+_VISIBLE_REPLY_FORMAT = re.compile(
+    r"\n\nOutput exactly:.*?(?=\n\nCharacter profile:|\Z)", re.DOTALL
+)
+
 
 @dataclass(frozen=True, slots=True)
 class ThinkingResult:
@@ -86,6 +93,7 @@ class ThinkingPlanner:
         strategy_summary: str = "",
     ) -> ThinkingResult:
         self._request_diagnostics = []
+        planner_context = self._planner_context(system_message)
         candidates = ""
         previous_comparison = ""
         comparison_feedback = ""
@@ -96,16 +104,20 @@ class ThinkingPlanner:
             stage = "context reduction"
             try:
                 ledger, summary = self._reduce(
-                    strategy_ledger, strategy_summary, system_message, messages
+                    strategy_ledger, strategy_summary, planner_context, messages
                 )
                 base = [
                     {"role": "system", "content": self._prompt},
-                    {"role": "system", "content": system_message},
+                    {"role": "system", "content": planner_context},
                     *messages,
                     {"role": "system", "content": self._memory(summary, ledger)},
                 ]
                 candidate_task = (
                     "Generate exactly three plausible immediate response strategies. "
+                    "Each strategy must use only facts established by the latest user message "
+                    "and existing conversation. Do not infer the user's physical presence, "
+                    "location, actions, intentions, motives, or emotional state. A generic "
+                    "message is evidence only of the information it explicitly provides. "
                     "Use exactly this format with no introduction or conclusion:\n"
                     "1. <strategy, at most three non-empty lines>\n"
                     "2. <strategy, at most three non-empty lines>\n"
@@ -125,10 +137,12 @@ class ThinkingPlanner:
                 self._status("Thinking> comparing strategies")
                 comparison_task = (
                     "Compare these for character consistency, user-agency compliance, "
-                    "and relevance. Use exactly this compact format:\n"
-                    "Strategy 1: <one compact line; terminal punctuation optional>\n"
-                    "Strategy 2: <one compact line; terminal punctuation optional>\n"
-                    "Strategy 3: <one compact line; terminal punctuation optional>\n"
+                    "relevance, and whether they avoid unsupported assumptions about the user. "
+                    "Reject any strategy that invents the user's presence, actions, motives, "
+                    "goals, or unstated situation. Use exactly this compact format:\n"
+                    "Strategy 1: Benefit: <specific advantage>; Trade-off: <specific weakness>\n"
+                    "Strategy 2: Benefit: <specific advantage>; Trade-off: <specific weakness>\n"
+                    "Strategy 3: Benefit: <specific advantage>; Trade-off: <specific weakness>\n"
                     "Selected strategy: <1, 2, or 3>"
                 )
                 comparison_messages = base + [
@@ -170,7 +184,8 @@ class ThinkingPlanner:
                             "role": "user",
                             "content": (
                                 "Condense the selected strategy into one short private instruction "
-                                "for the visible reply."
+                                "for the visible reply. Use only the selected strategy; do not add "
+                                "new premises, explanations, or commentary about the strategy."
                             ),
                         },
                     ],
@@ -225,6 +240,11 @@ class ThinkingPlanner:
                 else:
                     self._status(f"Thinking> {stage} output was invalid; retrying once")
         raise AssertionError("unreachable")
+
+    @staticmethod
+    def _planner_context(system_message: str) -> str:
+        """Remove the final-reply template from context given to the planner."""
+        return _VISIBLE_REPLY_FORMAT.sub("", system_message).strip()
 
     def needs_memory_reduction(self, strategy_ledger: list[str]) -> bool:
         """Return whether strategy memory has entries outside its recent window."""
@@ -427,11 +447,18 @@ class ThinkingPlanner:
         is_compact = all(
             len(re.findall(r"[.!?](?:\s|$)", entry.group(2).strip())) <= 1 for entry in entries
         )
+        has_tradeoffs = all(
+            re.search(r"(?i)\bbenefit\s*:\s*\S.+;\s*trade-off\s*:\s*\S", entry.group(2))
+            for entry in entries
+        )
         has_all_entries = compared == {1, 2, 3} and len(entries) == 3
-        if not has_all_entries or selected is None or not is_compact:
+        is_valid = has_all_entries and selected is not None
+        is_valid = is_valid and is_compact
+        is_valid = is_valid and has_tradeoffs
+        if not is_valid:
             raise ValueError(
-                "planner comparison must use one compact line each for strategies 1, 2, and 3 "
-                "and select one explicitly; terminal punctuation is optional"
+                "planner comparison must use one compact Benefit/Trade-off line each for "
+                "strategies 1, 2, and 3 and select one explicitly; terminal punctuation is optional"
             )
 
     def _artifact(

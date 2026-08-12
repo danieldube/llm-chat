@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import re
 import string
 import sys
 import time
@@ -52,6 +53,10 @@ SUMMARIZE_COMMAND = "/summarize"
 REGENERATE_LAST_COMMAND = "/"
 CHAT_COMPLETION_STOP_SEQUENCES = DEFAULT_STOP_SEQUENCES
 MAX_CHAT_CONTINUATION_SEGMENTS = 8
+_ROLEPLAY_REPLY_SHAPE = re.compile(r"\AAction:\s*\S[^\n]*\n\s*\nResponse:\s*\S[\s\S]*\Z")
+_TRAILING_RULE_COMMENTARY = re.compile(
+    r"(?im)^(?:Action|Response)\s+rules?\s+(?:followed|checked)\b"
+)
 
 MessageSnapshot = tuple[tuple[str, str], ...]
 
@@ -254,7 +259,7 @@ class ChatSession:
             source_strategy_ledger=tuple(self._strategy_ledger),
             source_strategy_summary=self._strategy_summary,
         )
-        self._debug("Background maintenance started: " f"thinking={thinking_future is not None}")
+        self._debug(f"Background maintenance started: thinking={thinking_future is not None}")
 
     def _prepare_thinking_compression(
         self,
@@ -372,14 +377,24 @@ class ChatSession:
                 )
 
             with self._step_timing.step("request_reply.primary_generation"):
-                reply, finish_reason = self._stream_reply(payload)
+                buffered_reply = self._thinking_planner is not None
+                reply, finish_reason = self._stream_reply(payload, render=not buffered_reply)
 
             reply, finish_reason = self._continue_reply_if_needed(
                 system_message=system_message,
                 history_messages=history_messages,
                 reply=reply,
                 finish_reason=finish_reason,
+                render=not buffered_reply,
             )
+
+            if buffered_reply:
+                reply = self._ensure_thinking_reply_shape(
+                    system_message=system_message,
+                    history_messages=history_messages,
+                    reply=reply,
+                )
+                self._print_buffered_reply(reply)
 
             return reply
 
@@ -538,6 +553,7 @@ class ChatSession:
         history_messages: list[dict[str, str]],
         reply: str,
         finish_reason: str | None,
+        render: bool = True,
     ) -> tuple[str, str | None]:
         """Request continuation segments when generation ended due to token limit."""
         continuation_count = 0
@@ -555,7 +571,9 @@ class ChatSession:
             with self._step_timing.step(
                 f"request_reply.continuation_generation.{continuation_count}"
             ):
-                continuation_reply, finish_reason = self._stream_reply(continuation_payload)
+                continuation_reply, finish_reason = self._stream_reply(
+                    continuation_payload, render=render
+                )
             if not continuation_reply:
                 break
             reply = self._append_reply_segment(reply, continuation_reply)
@@ -569,6 +587,69 @@ class ChatSession:
                 ],
             )
         return reply, finish_reason
+
+    def _ensure_thinking_reply_shape(
+        self,
+        *,
+        system_message: str,
+        history_messages: list[dict[str, str]],
+        reply: str,
+    ) -> str:
+        """Repair one malformed private-thinking reply before it reaches the terminal."""
+        if self._is_valid_thinking_reply(reply):
+            return reply
+
+        self._debug("Thinking-guided reply failed format validation; regenerating once")
+        repair_history = [
+            *history_messages,
+            {"role": "assistant", "content": reply},
+            {
+                "role": "user",
+                "content": (
+                    "Your previous reply was rejected. Return a complete replacement using "
+                    "exactly one Action line and one Response section. Do not include rule "
+                    "checks, explanations, labels other than Action and Response, or any "
+                    "commentary after the response."
+                ),
+            },
+        ]
+        payload = {
+            "model": "local",
+            "stream": True,
+            "messages": [{"role": "system", "content": system_message}, *repair_history],
+            **self._generation_request_options(),
+        }
+        if self._slot_id is not None:
+            payload["id_slot"] = self._slot_id
+        repaired, finish_reason = self._stream_reply(payload, render=False)
+        repaired, _ = self._continue_reply_if_needed(
+            system_message=system_message,
+            history_messages=repair_history,
+            reply=repaired,
+            finish_reason=finish_reason,
+            render=False,
+        )
+        if self._is_valid_thinking_reply(repaired):
+            return repaired
+        raise ChatCliError(
+            "Thinking-guided reply did not follow the required Action/Response format after retry",
+            hints=[
+                "Try the request again; the local model may have ignored the output format",
+                "Use --disable-thinking to compare a direct reply",
+                "Choose a model that more reliably follows structured output instructions",
+            ],
+        )
+
+    @staticmethod
+    def _is_valid_thinking_reply(reply: str) -> bool:
+        """Return whether a private-thinking reply has no obvious trailing rule review."""
+        return bool(_ROLEPLAY_REPLY_SHAPE.fullmatch(reply.strip())) and not bool(
+            _TRAILING_RULE_COMMENTARY.search(reply)
+        )
+
+    def _print_buffered_reply(self, reply: str) -> None:
+        """Render a validated thinking-guided reply after buffered generation."""
+        print(f"{self._assets.character_name}> {reply}")
 
     def _build_continuation_payload(
         self,
@@ -1222,12 +1303,14 @@ class ChatSession:
         full_prompt_messages = [{"role": "system", "content": system_message}, *history_messages]
         return self._messages_token_cost(full_prompt_messages)
 
-    def _stream_reply(self, payload: dict[str, object]) -> tuple[str, str | None]:
+    def _stream_reply(
+        self, payload: dict[str, object], *, render: bool = True
+    ) -> tuple[str, str | None]:
         """Stream assistant text and return reply plus finish reason metadata."""
         speaker = self._assets.character_name
         chunks: list[str] = []
         chunk_count = 0
-        started_output = self._start_output(speaker)
+        started_output = self._start_output(speaker, render=render)
         stream_started_at = time.perf_counter()
         first_chunk_at: float | None = None
         used_fallback = False
@@ -1244,10 +1327,11 @@ class ChatSession:
                 payload=payload,
                 speaker=speaker,
                 started_output=started_output,
+                render=render,
             )
         except ChatCliError:
             self._status_bar.clear("Reply")
-            if started_output:
+            if started_output and render:
                 print()
             raise
 
@@ -1256,7 +1340,7 @@ class ChatSession:
         reply = self._strip_trailing_stop_sequences("".join(chunks))
         finish_reason = self._last_stream_finish_reason()
         if reply:
-            if started_output:
+            if started_output and render:
                 print()
             self._log_generation_timing(
                 reply=reply,
@@ -1284,9 +1368,9 @@ class ChatSession:
         reply, finish_reason, fallback_seconds = self._fallback_non_stream_reply(payload)
 
         if reply:
-            if started_output:
+            if started_output and render:
                 print(reply)
-            else:
+            elif render:
                 print(f"{speaker}> {reply}")
             self._log_generation_timing(
                 reply=reply,
@@ -1308,10 +1392,10 @@ class ChatSession:
             ],
         )
 
-    def _start_output(self, speaker: str) -> bool:
+    def _start_output(self, speaker: str, *, render: bool) -> bool:
         """Show reply status or print the speaker prefix for non-interactive output."""
         self._status_bar.update(f"Reply> waiting for {speaker}")
-        if not self._status_bar.enabled:
+        if render and not self._status_bar.enabled:
             print(f"{speaker}> ", end="", flush=True)
             return True
         return False
@@ -1322,6 +1406,7 @@ class ChatSession:
         payload: dict[str, object],
         speaker: str,
         started_output: bool,
+        render: bool,
     ) -> tuple[list[str], int, bool, float | None, int]:
         """Consume streaming deltas and track first-token timing metadata."""
         chunks: list[str] = []
@@ -1342,11 +1427,12 @@ class ChatSession:
             now = time.perf_counter()
             if first_chunk_at is None:
                 first_chunk_at = now
-            if not started_output:
+            if not started_output and render:
                 self._status_bar.clear("Reply")
                 print(f"{speaker}> ", end="", flush=True)
                 started_output = True
-            print(delta, end="", flush=True)
+            if render:
+                print(delta, end="", flush=True)
             chunks.append(delta)
             chunk_count += 1
             if stop_seen:
@@ -1356,11 +1442,12 @@ class ChatSession:
             now = time.perf_counter()
             if first_chunk_at is None:
                 first_chunk_at = now
-            if not started_output:
+            if not started_output and render:
                 self._status_bar.clear("Reply")
                 print(f"{speaker}> ", end="", flush=True)
                 started_output = True
-            print(pending_delta, end="", flush=True)
+            if render:
+                print(pending_delta, end="", flush=True)
             chunks.append(pending_delta)
             chunk_count += 1
 

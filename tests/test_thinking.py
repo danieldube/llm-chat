@@ -57,6 +57,56 @@ def _planner(client: _Client) -> ThinkingPlanner:
 
 
 class ThinkingPlannerCompletionTests(unittest.TestCase):
+    def test_planner_context_removes_visible_reply_template_but_keeps_character_profile(
+        self,
+    ) -> None:
+        system_message = """Hard behavior rules.
+
+Output exactly:
+
+Action: <action>
+
+Response: <response>
+
+Character profile:
+Name: Mira"""
+
+        planner_context = _planner(_Client([]))._planner_context(system_message)
+
+        self.assertIn("Hard behavior rules.", planner_context)
+        self.assertNotIn("Output exactly:", planner_context)
+        self.assertNotIn("Action: <action>", planner_context)
+        self.assertIn("Character profile:\nName: Mira", planner_context)
+
+    def test_candidate_task_rejects_unsupported_user_assumptions(self) -> None:
+        candidates = (
+            "1. Reply to the greeting.\n2. Ask a neutral question.\n3. Offer a brief update."
+        )
+        comparison = (
+            "Strategy 1: Benefit: Grounded; Trade-off: Plain\n"
+            "Strategy 2: Benefit: Neutral; Trade-off: Vague\n"
+            "Strategy 3: Benefit: Brief; Trade-off: Passive\nSelected strategy: 1"
+        )
+        client = _Client(
+            [
+                {"choices": [{"message": {"content": candidates}, "finish_reason": "stop"}]},
+                {"choices": [{"message": {"content": comparison}, "finish_reason": "stop"}]},
+                {"choices": [{"message": {"content": "Reply briefly."}, "finish_reason": "stop"}]},
+            ]
+        )
+
+        _planner(client).plan(
+            system_message="Character settings.",
+            messages=[{"role": "user", "content": "How are you?"}],
+            strategy_ledger=[],
+        )
+
+        candidate_task = client.payloads[0]["messages"][-1]["content"]
+        comparison_task = client.payloads[1]["messages"][-1]["content"]
+        self.assertIn("physical presence", candidate_task)
+        self.assertIn("information it explicitly provides", candidate_task)
+        self.assertIn("unsupported assumptions", comparison_task)
+
     def test_artifact_renders_base_context_as_markdown_messages(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             planner = ThinkingPlanner(
@@ -112,32 +162,41 @@ Strategy 2: Uses a useful scene detail.
 Strategy 3: ⚠
 Selected strategy: 2"""
 
-        with self.assertRaisesRegex(ValueError, "one compact line each"):
+        with self.assertRaisesRegex(ValueError, "Benefit/Trade-off"):
             _planner(_Client([]))._require_complete_comparison(comparison)
 
-    def test_comparison_validation_accepts_all_strategies_and_a_selection(self) -> None:
-        comparison = """Strategy 1: Fits the character.
-Strategy 2: Uses a useful scene detail.
-Strategy 3: Is too vague for the immediate reply.
+    def test_comparison_validation_accepts_all_benefits_tradeoffs_and_a_selection(self) -> None:
+        comparison = """Strategy 1: Benefit: Fits the character; Trade-off: Less warmth.
+Strategy 2: Benefit: Uses a scene detail; Trade-off: May distract from the user.
+Strategy 3: Benefit: Brief; Trade-off: Too vague for an immediate reply.
 Selected strategy: 2"""
 
         _planner(_Client([]))._require_complete_comparison(comparison)
 
     def test_comparison_validation_accepts_selected_strategy_with_label(self) -> None:
-        comparison = """Strategy 1: Fits the character.
-Strategy 2: Uses a useful scene detail.
-Strategy 3: Is too vague for the immediate reply.
+        comparison = """Strategy 1: Benefit: Fits the character; Trade-off: Less warmth.
+Strategy 2: Benefit: Uses a scene detail; Trade-off: May distract from the user.
+Strategy 3: Benefit: Brief; Trade-off: Too vague for an immediate reply.
 Selected strategy: Strategy 2"""
 
         _planner(_Client([]))._require_complete_comparison(comparison)
 
     def test_comparison_validation_accepts_compact_lines_without_punctuation(self) -> None:
-        comparison = """Strategy 1: Mira decides to act immediately
-Strategy 2: Mira keeps control while asking about the timeline
-Strategy 3: Mira asks one final clarifying question
+        comparison = """Strategy 1: Benefit: Immediate; Trade-off: Hasty
+Strategy 2: Benefit: Keeps control; Trade-off: Delays action
+Strategy 3: Benefit: Clarifies facts; Trade-off: May stall
 Selected strategy: Strategy 2"""
 
         _planner(_Client([]))._require_complete_comparison(comparison)
+
+    def test_comparison_validation_rejects_strategy_restatements_without_tradeoffs(self) -> None:
+        comparison = """Strategy 1: Mira responds with a dry tone
+Strategy 2: Mira pauses and asks for clarification
+Strategy 3: Mira notices the late hour
+Selected strategy: 1"""
+
+        with self.assertRaisesRegex(ValueError, "Benefit/Trade-off"):
+            _planner(_Client([]))._require_complete_comparison(comparison)
 
     def test_comparison_validation_rejects_multiple_sentences_for_one_strategy(self) -> None:
         comparison = """Strategy 1: Fits the character. It is also relevant.
@@ -145,7 +204,7 @@ Strategy 2: Uses a useful scene detail.
 Strategy 3: Is too vague for the immediate reply.
 Selected strategy: 2"""
 
-        with self.assertRaisesRegex(ValueError, "one compact line each"):
+        with self.assertRaisesRegex(ValueError, "Benefit/Trade-off"):
             _planner(_Client([]))._require_complete_comparison(comparison)
 
     def test_plan_retries_only_an_invalid_comparison_with_feedback(self) -> None:
@@ -155,9 +214,9 @@ Selected strategy: 2"""
         invalid_comparison = """Strategy 1: Acts quickly.
 Strategy 2: Preserves agency.
 Selected strategy: 2"""
-        valid_comparison = """Strategy 1: Acts quickly
-Strategy 2: Preserves agency
-Strategy 3: Escalates appropriately
+        valid_comparison = """Strategy 1: Benefit: Acts quickly; Trade-off: May be hasty
+Strategy 2: Benefit: Preserves agency; Trade-off: Requires patience
+Strategy 3: Benefit: Escalates; Trade-off: May be premature
 Selected strategy: 2"""
         client = _Client(
             [
@@ -237,7 +296,7 @@ Selected strategy: 2"""
             )
 
         self.assertIn("Private thinking comparison failed after retry", raised.exception.message)
-        self.assertIn("one compact line each", raised.exception.message)
+        self.assertIn("Benefit/Trade-off", raised.exception.message)
         self.assertNotIn("thinking-context-max-tokens", str(raised.exception))
 
     def test_candidate_validation_rejects_strategy_over_three_lines(self) -> None:
@@ -285,7 +344,9 @@ Fourth line.
     def test_plan_uses_the_configured_thinking_limit_for_each_stage(self) -> None:
         candidates = "1. Ask.\n2. Listen.\n3. Wait."
         comparison = (
-            "Strategy 1: Direct\nStrategy 2: Patient\nStrategy 3: Passive\nSelected strategy: 2"
+            "Strategy 1: Benefit: Direct; Trade-off: Abrupt\n"
+            "Strategy 2: Benefit: Patient; Trade-off: Slow\n"
+            "Strategy 3: Benefit: Passive; Trade-off: Stalled\nSelected strategy: 2"
         )
         client = _Client(
             [

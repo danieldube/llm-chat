@@ -214,6 +214,14 @@ restore direct replies. Configure it with `--thinking-prompt`,
 `--verbose`. Strategy memory is reduced separately from conversation memory and, when both
 need compression, both reserved slots work in parallel while input remains editable.
 
+The planner receives the character settings and behavioral constraints, but not the
+visible reply's `Action`/`Response` template. This prevents the private task from
+competing with the visible output format. Candidate selection explicitly rejects invented
+user presence, actions, motives, goals, or unstated situations. Thinking-guided replies are
+buffered until their required `Action`/`Response` shape is checked, then regenerated once if
+they contain trailing rule commentary. Each planner comparison must state a concrete benefit
+and trade-off for every candidate before selecting one, so it cannot merely restate the options.
+
 Interactive chat uses one status bar below the input prompt for reply generation, context
 compression, and private-thinking stages. Concurrent work is aggregated on that line so
 background updates do not interrupt typed text. If Enter is pressed before maintenance
