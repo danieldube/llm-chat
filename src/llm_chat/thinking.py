@@ -41,6 +41,16 @@ class ThinkingMemory:
     strategy_ledger: tuple[str, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class _ThinkingRequestBudget:
+    """Measured capacity for one planner request."""
+
+    prompt_tokens: int
+    configured_max_tokens: int
+    effective_max_tokens: int
+    context_max_tokens: int
+
+
 class ThinkingPlanner:
     """Plans a compact private instruction in three append-only requests."""
 
@@ -65,6 +75,7 @@ class ThinkingPlanner:
         self._counter, self._verbose = token_counter, verbose
         self._debug_dir, self._status = debug_dir, status
         self._attempt = 0
+        self._request_diagnostics: list[str] = []
 
     def plan(
         self,
@@ -74,6 +85,7 @@ class ThinkingPlanner:
         strategy_ledger: list[str],
         strategy_summary: str = "",
     ) -> ThinkingResult:
+        self._request_diagnostics = []
         candidates = ""
         previous_comparison = ""
         comparison_feedback = ""
@@ -104,7 +116,8 @@ class ThinkingPlanner:
                     self._status("Thinking> generating strategies")
                     candidates = self._call(
                         base + [{"role": "user", "content": candidate_task}],
-                        min(240, self._max_tokens),
+                        self._max_tokens,
+                        stage="candidate generation",
                     )
                     self._require_complete_candidates(candidates)
 
@@ -137,7 +150,11 @@ class ThinkingPlanner:
                             },
                         ]
                     )
-                comparison = self._call(comparison_messages, min(180, self._max_tokens))
+                comparison = self._call(
+                    comparison_messages,
+                    self._max_tokens,
+                    stage="comparison",
+                )
                 self._require_complete_comparison(comparison)
 
                 stage = "strategy condensation"
@@ -157,7 +174,8 @@ class ThinkingPlanner:
                             ),
                         },
                     ],
-                    min(120, self._max_tokens),
+                    self._max_tokens,
+                    stage="strategy condensation",
                 )
                 self._artifact(attempt + 1, base, candidates, comparison, strategy)
                 return ThinkingResult(
@@ -247,7 +265,11 @@ class ThinkingPlanner:
                 + "\n".join(f"- {x}" for x in older),
             },
         ]
-        return kept, self._call(reduction_messages, min(220, self._max_tokens))
+        return kept, self._call(
+            reduction_messages,
+            self._max_tokens,
+            stage="strategy-memory reduction",
+        )
 
     def _memory(self, summary: str, ledger: list[str]) -> str:
         rows = (
@@ -259,23 +281,47 @@ class ThinkingPlanner:
             f"RECENT CONDENSED STRATEGIES:\n{rows}"
         )
 
-    def _call(self, messages: list[dict[str, str]], max_tokens: int) -> str:
+    def _call(
+        self,
+        messages: list[dict[str, str]],
+        max_tokens: int,
+        *,
+        stage: str = "planning",
+    ) -> str:
         """Return a finished planning response, requesting continuations when needed."""
         response_messages = list(messages)
         response_parts: list[str] = []
         for segment_number in range(1, MAX_THINKING_CONTINUATION_SEGMENTS + 1):
-            value, finish_reason = self._request(response_messages, max_tokens)
+            value, finish_reason, budget = self._request(
+                response_messages,
+                max_tokens,
+                stage=stage,
+            )
             response_parts.append(value)
             if finish_reason != "length":
                 return self._join_segments(response_parts)
 
             if segment_number == MAX_THINKING_CONTINUATION_SEGMENTS:
+                output_hint = (
+                    "Increase --thinking-context-max-tokens to allow the configured "
+                    f"--thinking-max-tokens value ({budget.configured_max_tokens})"
+                    if budget.effective_max_tokens < budget.configured_max_tokens
+                    else (
+                        "Increase --thinking-max-tokens; this stage exhausted its configured "
+                        f"limit of {budget.effective_max_tokens} tokens"
+                    )
+                )
                 raise ChatCliError(
-                    "Private thinking response was cut off before completion",
+                    f"Private thinking {stage} response was cut off before completion "
+                    f"(prompt={budget.prompt_tokens}, output_limit={budget.effective_max_tokens}, "
+                    f"context={budget.context_max_tokens})",
                     hints=[
-                        "Increase --thinking-max-tokens to give each planning stage more room",
-                        "Increase --thinking-context-max-tokens to leave room for continuations",
-                        "Shorten the thinking prompt or roleplay assets",
+                        output_hint,
+                        "Shorten the thinking prompt, roleplay assets, or recent chat context",
+                        (
+                            "Use --disable-thinking to use direct replies while "
+                            "investigating the planner"
+                        ),
                     ],
                 )
 
@@ -297,22 +343,38 @@ class ThinkingPlanner:
             )
         raise AssertionError("unreachable")
 
-    def _request(self, messages: list[dict[str, str]], max_tokens: int) -> tuple[str, str | None]:
+    def _request(
+        self, messages: list[dict[str, str]], max_tokens: int, *, stage: str
+    ) -> tuple[str, str | None, _ThinkingRequestBudget]:
         count = self._counter.count_message_tokens(messages, add_generation_prompt=True)
-        required = count + max_tokens
-        if required > self._context_max_tokens:
+        available_output_tokens = self._context_max_tokens - count
+        effective_max_tokens = min(max_tokens, available_output_tokens)
+        if effective_max_tokens <= 0:
             raise ChatCliError(
-                "Thinking request does not leave enough room for a complete response "
-                f"({count} prompt + {max_tokens} response > {self._context_max_tokens} tokens)",
+                f"Thinking {stage} request leaves no room for a response "
+                f"({count} prompt tokens, context limit {self._context_max_tokens})",
                 hints=[
-                    "increase --thinking-context-max-tokens",
-                    "lower --thinking-keep-recent-messages",
-                    "shorten roleplay prompt or retrieved memories",
+                    "Increase --thinking-context-max-tokens above the measured prompt size",
+                    "Lower --thinking-keep-recent-messages",
+                    "Shorten the thinking prompt, roleplay assets, or retrieved memories",
                 ],
             )
+        budget = _ThinkingRequestBudget(
+            prompt_tokens=count,
+            configured_max_tokens=max_tokens,
+            effective_max_tokens=effective_max_tokens,
+            context_max_tokens=self._context_max_tokens,
+        )
+        self._request_diagnostics.append(
+            f"- {stage}: prompt={count}, configured_output={max_tokens}, "
+            f"effective_output={effective_max_tokens}, context={self._context_max_tokens}"
+        )
         options = self._settings.to_request_options()
         options.update(
-            {"temperature": min(0.35, self._settings.temperature), "max_tokens": max_tokens}
+            {
+                "temperature": min(0.35, self._settings.temperature),
+                "max_tokens": effective_max_tokens,
+            }
         )
         response = self._client.post_json(
             "/v1/chat/completions",
@@ -332,7 +394,7 @@ class ThinkingPlanner:
             raise ValueError("planner returned empty response")
         choice = response["choices"][0]
         finish_reason = choice.get("finish_reason") if isinstance(choice, dict) else None
-        return value, finish_reason if isinstance(finish_reason, str) else None
+        return value, finish_reason if isinstance(finish_reason, str) else None, budget
 
     @staticmethod
     def _join_segments(segments: list[str]) -> str:
@@ -388,6 +450,8 @@ class ThinkingPlanner:
             f"# Thinking attempt {attempt}\n\n- slot: {self._slot_id}\n\n"
             f"## Base context\n\n```\n{base}\n```\n"
         )
+        if self._request_diagnostics:
+            text += "\n## Request budgets\n\n" + "\n".join(self._request_diagnostics) + "\n"
         if candidates or comparison or strategy:
             text += (
                 f"\n## Candidates\n\n{candidates}\n\n## Comparison\n\n{comparison}\n\n"

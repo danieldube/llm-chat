@@ -62,7 +62,7 @@ class ThinkingPlannerCompletionTests(unittest.TestCase):
         statuses: list[str] = []
         planner._status = statuses.append
 
-        with self.assertRaisesRegex(ChatCliError, "does not leave enough room"):
+        with self.assertRaisesRegex(ChatCliError, "leaves no room"):
             planner.plan(
                 system_message="Character settings.",
                 messages=[{"role": "user", "content": "Help."}],
@@ -247,6 +247,55 @@ Fourth line.
         self.assertEqual(continuation[-2]["role"], "assistant")
         self.assertIn("Strategy 3", continuation[-2]["content"])
         self.assertIn("Continue exactly", continuation[-1]["content"])
+
+    def test_plan_uses_the_configured_thinking_limit_for_each_stage(self) -> None:
+        candidates = "1. Ask.\n2. Listen.\n3. Wait."
+        comparison = (
+            "Strategy 1: Direct\nStrategy 2: Patient\nStrategy 3: Passive\nSelected strategy: 2"
+        )
+        client = _Client(
+            [
+                {"choices": [{"message": {"content": candidates}, "finish_reason": "stop"}]},
+                {"choices": [{"message": {"content": comparison}, "finish_reason": "stop"}]},
+                {
+                    "choices": [
+                        {
+                            "message": {"content": "Listen before replying."},
+                            "finish_reason": "stop",
+                        }
+                    ]
+                },
+            ]
+        )
+        planner = _planner(client)
+        planner._max_tokens = 600
+
+        planner.plan(
+            system_message="Character settings.",
+            messages=[{"role": "user", "content": "Help."}],
+            strategy_ledger=[],
+        )
+
+        self.assertEqual(
+            [payload["max_tokens"] for payload in client.payloads],
+            [600, 600, 600],
+        )
+
+    def test_request_clamps_output_to_exact_remaining_context(self) -> None:
+        client = _Client(
+            [{"choices": [{"message": {"content": "Done."}, "finish_reason": "stop"}]}]
+        )
+        planner = _planner(client)
+        planner._context_max_tokens = 50
+
+        planner._call(
+            [{"role": "user", "content": "Generate strategies"}],
+            240,
+            stage="candidate generation",
+        )
+
+        # _TokenCounter counts this one-message prompt as 11 tokens.
+        self.assertEqual(client.payloads[0]["max_tokens"], 39)
 
     def test_call_rejects_a_planning_response_that_remains_cut_off(self) -> None:
         client = _Client(
