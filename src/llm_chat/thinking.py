@@ -3,7 +3,7 @@
 # The product contract fixes the planner constructor and its three-stage transaction.
 # Keeping that state together makes slot-pinned, append-only requests auditable; splitting
 # it solely to satisfy the project's intentionally tiny generic lint thresholds obscures it.
-# pylint: disable=too-complex,too-few-public-methods,too-many-arguments
+# pylint: disable=too-complex,too-many-arguments
 # pylint: disable=too-many-branches,too-many-nested-blocks
 # pylint: disable=too-many-instance-attributes,too-many-locals,too-many-positional-arguments
 # pylint: disable=too-many-statements,too-many-try-statements,no-self-use
@@ -31,6 +31,14 @@ class ThinkingResult:
     strategy: str
     strategy_summary: str = ""
     strategy_ledger: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class ThinkingMemory:
+    """Immutable compacted private-strategy state safe to cross a worker boundary."""
+
+    strategy_summary: str
+    strategy_ledger: tuple[str, ...]
 
 
 class ThinkingPlanner:
@@ -199,6 +207,27 @@ class ThinkingPlanner:
                 else:
                     self._status(f"Thinking> {stage} output was invalid; retrying once")
         raise AssertionError("unreachable")
+
+    def needs_memory_reduction(self, strategy_ledger: list[str]) -> bool:
+        """Return whether strategy memory has entries outside its recent window."""
+        return len(strategy_ledger) > self._keep
+
+    def compact_memory(
+        self,
+        *,
+        system_message: str,
+        messages: list[dict[str, str]],
+        strategy_ledger: list[str],
+        strategy_summary: str = "",
+    ) -> ThinkingMemory:
+        """Compact a copied strategy-memory snapshot without mutating caller state."""
+        ledger, summary = self._reduce(
+            strategy_ledger,
+            strategy_summary,
+            system_message,
+            messages,
+        )
+        return ThinkingMemory(strategy_summary=summary, strategy_ledger=tuple(ledger))
 
     def _reduce(
         self, ledger: list[str], summary: str, system: str, messages: list[dict[str, str]]

@@ -19,6 +19,7 @@ from llm_chat.history import ChatHistoryRepository, ChatLockHandle
 from llm_chat.memory import MemoryRecord, MemoryRepository
 from llm_chat.runtime import LlmRuntime
 from llm_chat.server import SlotReservationHandle
+from llm_chat.status import ChatStatusBar
 from llm_chat.story import StoryGenerator, StoryGeneratorOptions
 from llm_chat.thinking import ThinkingPlanner
 from llm_chat.timing import StepTimingLogger
@@ -200,7 +201,7 @@ class ChatModeWorkflow:  # pylint: disable=too-few-public-methods
                 ],
             ) from error
 
-    def _prepare_chat(  # pylint: disable=too-many-locals
+    def _prepare_chat(  # pylint: disable=too-many-locals,too-many-statements
         self, request: _ChatRequest
     ) -> _ChatSessionState:
         assets = request.assets
@@ -213,6 +214,7 @@ class ChatModeWorkflow:  # pylint: disable=too-few-public-methods
         with context.step_timing.step("startup.load_chat_history"):
             chat_state = history_repo.load_chat_state(assets.character_name, chat_id)
         runtime = self._build_runtime(context)
+        status_bar = ChatStatusBar()
         planner = None
         if not args.disable_thinking:
             if runtime.thinking_slot_id is None:
@@ -242,9 +244,7 @@ class ChatModeWorkflow:  # pylint: disable=too-few-public-methods
                 token_counter=runtime.token_counter,
                 verbose=context.verbose,
                 debug_dir=context.debug_log_path.parent if context.debug_log_path else None,
-                status=print
-                if context.verbose
-                else lambda message: print(message) if "failed" in message else None,
+                status=status_bar.update,
             )
         if context.verbose and context.debug_log_path is not None:
             context.log_step(f"Writing chat/memory debug trace to {context.debug_log_path}")
@@ -270,6 +270,7 @@ class ChatModeWorkflow:  # pylint: disable=too-few-public-methods
             thinking_planner=planner,
             initial_strategy_ledger=chat_state.strategy_ledger,
             initial_strategy_summary=chat_state.strategy_summary,
+            status_bar=status_bar,
         )
         return _ChatSessionState(session, assets, chat_id, runtime, memory_repo)
 

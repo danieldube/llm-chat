@@ -12,8 +12,9 @@ from __future__ import annotations
 
 import string
 import sys
-import threading
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Protocol
@@ -29,7 +30,8 @@ from llm_chat.context import (
 from llm_chat.errors import ChatCliError
 from llm_chat.history import ChatHistoryRepository, ChatLockHandle
 from llm_chat.memory import MemoryRepository
-from llm_chat.thinking import ThinkingPlanner
+from llm_chat.status import ChatStatusBar
+from llm_chat.thinking import ThinkingMemory, ThinkingPlanner
 from llm_chat.timing import StepTimingLogger
 from llm_chat.token_counter import LlamaCppTokenCounter, TokenCounter
 
@@ -50,6 +52,29 @@ SUMMARIZE_COMMAND = "/summarize"
 REGENERATE_LAST_COMMAND = "/"
 CHAT_COMPLETION_STOP_SEQUENCES = DEFAULT_STOP_SEQUENCES
 MAX_CHAT_CONTINUATION_SEGMENTS = 8
+
+MessageSnapshot = tuple[tuple[str, str], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _PreparedContextCompression:
+    """Speculative conversation reduction computed from an immutable turn snapshot."""
+
+    source_messages: MessageSnapshot
+    source_summary: str
+    summary: str
+    recent_messages: MessageSnapshot
+
+
+@dataclass(frozen=True, slots=True)
+class _MaintenanceBatch:
+    """Background jobs and the live-state snapshots they are allowed to replace."""
+
+    context_future: Future[_PreparedContextCompression] | None
+    thinking_future: Future[ThinkingMemory] | None
+    source_messages: MessageSnapshot
+    source_strategy_ledger: tuple[str, ...]
+    source_strategy_summary: str
 
 
 class ChatSession:
@@ -78,6 +103,7 @@ class ChatSession:
         thinking_planner: ThinkingPlanner | None = None,
         initial_strategy_ledger: list[str] | None = None,
         initial_strategy_summary: str = "",
+        status_bar: ChatStatusBar | None = None,
     ) -> None:
         self._assets = assets
         self._generation_settings = generation_settings
@@ -116,6 +142,13 @@ class ChatSession:
         self._strategy_ledger = list(initial_strategy_ledger or [])
         self._strategy_summary = initial_strategy_summary.strip()
         self._last_strategy = ""
+        self._status_bar = status_bar or ChatStatusBar()
+        self._maintenance_executor = ThreadPoolExecutor(
+            max_workers=2,
+            thread_name_prefix="llm-chat-maintenance",
+        )
+        self._maintenance_batch: _MaintenanceBatch | None = None
+        self._prepared_context_compression: _PreparedContextCompression | None = None
 
     def run(self) -> None:
         """Run interactive chat loop."""
@@ -127,7 +160,10 @@ class ChatSession:
                     self._render()
                     needs_full_render = False
                 try:
-                    user_input = input("You> ").strip()
+                    user_input = self._status_bar.read_input(
+                        "You> ",
+                        on_wait=self._start_background_maintenance,
+                    ).strip()
                 except EOFError:
                     print()
                     return
@@ -157,6 +193,7 @@ class ChatSession:
                     self._persist_history()
                     return
                 if user_input == "/reset":
+                    self._discard_background_maintenance()
                     self._messages.clear()
                     self._conversation_summary = ""
                     self._strategy_ledger = []
@@ -168,22 +205,27 @@ class ChatSession:
                     self._print_chats()
                     continue
                 if user_input == NEW_CHAT_COMMAND:
+                    self._discard_background_maintenance()
                     self._start_new_chat()
                     needs_full_render = True
                     continue
                 if user_input.startswith(f"{SWITCH_CHAT_COMMAND} "):
+                    self._discard_background_maintenance()
                     chat_id = user_input[len(SWITCH_CHAT_COMMAND) + 1 :].strip()
                     self._switch_chat(chat_id)
                     needs_full_render = True
                     continue
                 if user_input == SUMMARIZE_COMMAND:
+                    self._discard_background_maintenance()
                     self._force_summarize_history()
                     needs_full_render = True
                     continue
                 if user_input == REGENERATE_LAST_COMMAND:
+                    self._discard_background_maintenance()
                     self._regenerate_last_reply()
                     continue
 
+                self._finish_background_maintenance(apply=True)
                 self._messages.append({"role": "user", "content": user_input})
                 self._debug(f"User turn: {user_input}")
                 print()
@@ -195,7 +237,188 @@ class ChatSession:
                 self._debug(f"Assistant reply: {assistant_reply}")
                 print()
         finally:
+            self._shutdown_background_maintenance()
+            self._status_bar.clear_all()
             self._release_chat_lock()
+
+    def _start_background_maintenance(self) -> None:
+        """Start snapshot-only maintenance while the terminal is accepting input."""
+        if self._maintenance_batch is not None:
+            return
+
+        source_messages = self._snapshot_messages(self._messages)
+        context_future: Future[_PreparedContextCompression] | None = None
+        if (
+            self._context_max_tokens is not None
+            and self._context_keep_recent_messages > 0
+            and len(source_messages) > self._context_keep_recent_messages - 1
+        ):
+            context_future = self._maintenance_executor.submit(
+                self._prepare_context_compression,
+                source_messages,
+                self._conversation_summary,
+            )
+
+        thinking_future: Future[ThinkingMemory] | None = None
+        if self._thinking_planner is not None and self._thinking_planner.needs_memory_reduction(
+            self._strategy_ledger
+        ):
+            thinking_future = self._maintenance_executor.submit(
+                self._prepare_thinking_compression,
+                source_messages,
+                tuple(self._strategy_ledger),
+                self._strategy_summary,
+            )
+
+        if context_future is None and thinking_future is None:
+            return
+        self._maintenance_batch = _MaintenanceBatch(
+            context_future=context_future,
+            thinking_future=thinking_future,
+            source_messages=source_messages,
+            source_strategy_ledger=tuple(self._strategy_ledger),
+            source_strategy_summary=self._strategy_summary,
+        )
+        self._debug(
+            "Background maintenance started: "
+            f"context={context_future is not None}, thinking={thinking_future is not None}"
+        )
+
+    def _prepare_context_compression(
+        self,
+        source_messages: MessageSnapshot,
+        source_summary: str,
+    ) -> _PreparedContextCompression:
+        """Build the exact conversation summary usable by the next submitted turn."""
+        self._status_bar.update("Context> compressing conversation in background")
+        try:
+            prospective_reducer = ContextReducer(
+                keep_recent_messages=max(0, self._context_keep_recent_messages - 1),
+                token_counter=self._token_counter,
+            )
+            summary, recent_messages = prospective_reducer.reduce(
+                system_prompt=self._assets.combined_system_message,
+                character_profile=self._assets.character_profile,
+                prior_conversation_summary=source_summary,
+                chat_history=self._restore_messages(source_messages),
+                summarizer_or_context_limit=self._summarize_context_with_llm,
+            )
+            return _PreparedContextCompression(
+                source_messages=source_messages,
+                source_summary=source_summary,
+                summary=summary.strip(),
+                recent_messages=self._snapshot_messages(recent_messages),
+            )
+        finally:
+            self._status_bar.clear("Context")
+
+    def _prepare_thinking_compression(
+        self,
+        source_messages: MessageSnapshot,
+        source_ledger: tuple[str, ...],
+        source_summary: str,
+    ) -> ThinkingMemory:
+        """Reduce copied strategy memory on its dedicated llama.cpp slot."""
+        planner = self._thinking_planner
+        if planner is None:
+            raise AssertionError("thinking maintenance requires a planner")
+        self._status_bar.update("Thinking> compressing strategy memory in background")
+        try:
+            return planner.compact_memory(
+                system_message=self._assets.combined_system_message,
+                messages=self._restore_messages(source_messages),
+                strategy_ledger=list(source_ledger),
+                strategy_summary=source_summary,
+            )
+        finally:
+            self._status_bar.clear("Thinking")
+
+    def _finish_background_maintenance(self, *, apply: bool) -> None:
+        """Join one maintenance batch and optionally commit results on the main thread."""
+        batch = self._maintenance_batch
+        self._maintenance_batch = None
+        if batch is None:
+            return
+
+        context_result: _PreparedContextCompression | None = None
+        thinking_result: ThinkingMemory | None = None
+        errors: list[Exception] = []
+        if batch.context_future is not None:
+            try:
+                context_result = batch.context_future.result()
+            except Exception as error:  # pylint: disable=broad-exception-caught
+                errors.append(error)
+        if batch.thinking_future is not None:
+            try:
+                thinking_result = batch.thinking_future.result()
+            except Exception as error:  # pylint: disable=broad-exception-caught
+                errors.append(error)
+        self._status_bar.clear("Context")
+        self._status_bar.clear("Thinking")
+
+        if errors and apply:
+            maintenance_error = errors[0]
+            if isinstance(maintenance_error, ChatCliError):
+                raise maintenance_error
+            raise ChatCliError(
+                f"Background chat maintenance failed: {maintenance_error}",
+                hints=[
+                    "Retry the same turn; background compression will be prepared again",
+                    "Use --disable-thinking if failures originate in private strategy planning",
+                    "Enable --verbose and inspect generated chat artifacts for details",
+                ],
+            ) from maintenance_error
+        if not apply:
+            self._debug("Background maintenance discarded before a state-changing command")
+            return
+
+        current_messages = self._snapshot_messages(self._messages)
+        thinking_snapshot_matches = all(
+            (
+                current_messages == batch.source_messages,
+                tuple(self._strategy_ledger) == batch.source_strategy_ledger,
+                self._strategy_summary == batch.source_strategy_summary,
+            )
+        )
+        if thinking_result is not None and thinking_snapshot_matches:
+            self._strategy_ledger = list(thinking_result.strategy_ledger)
+            self._strategy_summary = thinking_result.strategy_summary
+            self._debug("Background thinking compression committed")
+        elif thinking_result is not None:
+            self._debug("Background thinking compression discarded: source snapshot is stale")
+
+        if (
+            context_result is not None
+            and current_messages == context_result.source_messages
+            and self._conversation_summary == context_result.source_summary
+        ):
+            self._prepared_context_compression = context_result
+            self._debug("Background conversation compression prepared for the next turn")
+        elif context_result is not None:
+            self._debug("Background conversation compression discarded: source snapshot is stale")
+
+    def _discard_background_maintenance(self) -> None:
+        """Drain snapshot work without allowing it to affect mutable chat state."""
+        self._prepared_context_compression = None
+        self._finish_background_maintenance(apply=False)
+
+    def _shutdown_background_maintenance(self) -> None:
+        """Finish workers before workflow code releases their reserved server slots."""
+        try:
+            self._discard_background_maintenance()
+        except Exception as error:  # pylint: disable=broad-exception-caught  # pragma: no cover
+            self._debug(f"Background maintenance shutdown ignored error: {error}")
+        self._maintenance_executor.shutdown(wait=True, cancel_futures=True)
+
+    @staticmethod
+    def _snapshot_messages(messages: list[dict[str, str]]) -> MessageSnapshot:
+        """Copy role/content state into an immutable, equality-friendly representation."""
+        return tuple((message.get("role", ""), message.get("content", "")) for message in messages)
+
+    @staticmethod
+    def _restore_messages(snapshot: MessageSnapshot) -> list[dict[str, str]]:
+        """Restore request dictionaries from an immutable message snapshot."""
+        return [{"role": role, "content": content} for role, content in snapshot]
 
     def _request_reply(self) -> str:
         """Request reply from model with optional memory context."""
@@ -206,12 +429,15 @@ class ChatSession:
             with self._step_timing.step("request_reply.context_assembly"):
                 history_messages = self._build_request_messages(system_message)
                 if self._thinking_planner is not None:
-                    result = self._thinking_planner.plan(
-                        system_message=system_message,
-                        messages=history_messages,
-                        strategy_ledger=self._strategy_ledger,
-                        strategy_summary=self._strategy_summary,
-                    )
+                    try:
+                        result = self._thinking_planner.plan(
+                            system_message=system_message,
+                            messages=history_messages,
+                            strategy_ledger=self._strategy_ledger,
+                            strategy_summary=self._strategy_summary,
+                        )
+                    finally:
+                        self._status_bar.clear("Thinking")
                     self._strategy_ledger = list(result.strategy_ledger)
                     self._strategy_summary = result.strategy_summary
                     self._last_strategy = result.strategy
@@ -493,6 +719,7 @@ class ChatSession:
     def _build_request_messages(self, system_message: str) -> list[dict[str, str]]:
         """Assemble bounded request history so latency does not grow unbounded over long chats."""
         if self._context_max_tokens is None:
+            self._prepared_context_compression = None
             return self._request_messages_with_summary(self._full_history_request_messages())
 
         system_tokens = self._prompt_token_cost(system_message, [])
@@ -516,6 +743,7 @@ class ChatSession:
         self._log_token_budget_decision(phase="request", snapshot=snapshot, decision=decision)
 
         if not decision.requires_reduction:
+            self._prepared_context_compression = None
             self._debug("Context assembly: no summarization needed; full history fits in budget")
             return self._validate_required_context_state(
                 system_message=system_message,
@@ -524,6 +752,7 @@ class ChatSession:
 
         reducible_count = max(0, len(self._messages) - self._context_keep_recent_messages)
         if reducible_count <= 0:
+            self._prepared_context_compression = None
             self._debug(
                 "Context assembly: reduction requested by token budget policy "
                 "but no reducible turns are available"
@@ -682,20 +911,23 @@ class ChatSession:
         """Use ContextReducer to build rolling summary and reduced request history."""
         older_messages_count = max(0, len(self._messages) - self._context_keep_recent_messages)
         old_summary = self._conversation_summary
-        reduction_spinner = _ThinkingSpinner("Context> compressing")
-        if reduction_spinner.enabled:
-            reduction_spinner.start()
-        try:
-            new_summary, reduced_history = self._context_reducer.reduce(
-                system_prompt=system_message,
-                character_profile=self._assets.character_profile,
-                prior_conversation_summary=old_summary,
-                chat_history=self._messages,
-                summarizer_or_context_limit=self._summarize_context_with_llm,
-            )
-        finally:
-            if reduction_spinner.enabled:
-                reduction_spinner.stop(clear_line=True)
+        prepared = self._consume_prepared_context_compression()
+        if prepared is not None:
+            new_summary, reduced_history = prepared
+            background = True
+        else:
+            background = False
+            self._status_bar.update("Context> compressing conversation")
+            try:
+                new_summary, reduced_history = self._context_reducer.reduce(
+                    system_prompt=system_message,
+                    character_profile=self._assets.character_profile,
+                    prior_conversation_summary=old_summary,
+                    chat_history=self._messages,
+                    summarizer_or_context_limit=self._summarize_context_with_llm,
+                )
+            finally:
+                self._status_bar.clear("Context")
         self._conversation_summary = new_summary
 
         summary_text = new_summary.strip()
@@ -726,9 +958,36 @@ class ChatSession:
             f"older_messages={older_messages_count}, "
             f"reduced_history_messages={len(reduced_history)}, "
             f"summary_updated={new_summary != old_summary}, summary_included=True, "
-            f"threshold_tokens={decision.threshold_tokens}, final_tokens={required_tokens}"
+            f"background={background}, threshold_tokens={decision.threshold_tokens}, "
+            f"final_tokens={required_tokens}"
         )
         return required_state_messages
+
+    def _consume_prepared_context_compression(
+        self,
+    ) -> tuple[str, list[dict[str, str]]] | None:
+        """Return a prepared result only when it exactly matches this newly submitted turn."""
+        prepared = self._prepared_context_compression
+        self._prepared_context_compression = None
+        if prepared is None or not self._messages:
+            return None
+        latest_message = self._messages[-1]
+        if latest_message.get("role") != "user":
+            return None
+        if self._snapshot_messages(self._messages[:-1]) != prepared.source_messages:
+            self._debug("Prepared conversation compression discarded: transcript changed")
+            return None
+        if self._conversation_summary != prepared.source_summary:
+            self._debug("Prepared conversation compression discarded: summary changed")
+            return None
+
+        reduced_history = self._restore_messages(prepared.recent_messages)
+        reduced_history.append(dict(latest_message))
+        if len(reduced_history) != min(self._context_keep_recent_messages, len(self._messages)):
+            self._debug("Prepared conversation compression discarded: keep window mismatch")
+            return None
+        self._debug("Prepared conversation compression reused after user input")
+        return prepared.summary, reduced_history
 
     def _request_messages_with_summary(
         self, request_history: list[dict[str, str]]
@@ -784,9 +1043,7 @@ class ChatSession:
 
         old_message_count = len(self._messages)
         old_summary = self._conversation_summary
-        reduction_spinner = _ThinkingSpinner("Context> compressing")
-        if reduction_spinner.enabled:
-            reduction_spinner.start()
+        self._status_bar.update("Context> compressing conversation")
         try:
             new_summary, reduced_history = self._context_reducer.reduce(
                 system_prompt=self._assets.combined_system_message,
@@ -796,8 +1053,7 @@ class ChatSession:
                 summarizer_or_context_limit=self._summarize_context_with_llm,
             )
         finally:
-            if reduction_spinner.enabled:
-                reduction_spinner.stop(clear_line=True)
+            self._status_bar.clear("Context")
 
         if len(reduced_history) == old_message_count and new_summary.strip() == old_summary.strip():
             print("No summarization performed: history already within keep-recent window.")
@@ -1073,10 +1329,9 @@ class ChatSession:
     def _stream_reply(self, payload: dict[str, object]) -> tuple[str, str | None]:
         """Stream assistant text and return reply plus finish reason metadata."""
         speaker = self._assets.character_name
-        spinner = _ThinkingSpinner(f"{speaker}> thinking")
         chunks: list[str] = []
         chunk_count = 0
-        started_output = self._start_output(spinner, speaker)
+        started_output = self._start_output(speaker)
         stream_started_at = time.perf_counter()
         first_chunk_at: float | None = None
         used_fallback = False
@@ -1092,19 +1347,15 @@ class ChatSession:
             ) = self._collect_stream_chunks(
                 payload=payload,
                 speaker=speaker,
-                spinner=spinner,
                 started_output=started_output,
             )
         except ChatCliError:
-            if spinner.enabled:
-                spinner.stop(clear_line=True)
+            self._status_bar.clear("Reply")
             if started_output:
                 print()
             raise
 
-        if spinner.enabled:
-            # Only clear when no streamed text was printed on the current line.
-            spinner.stop(clear_line=not started_output)
+        self._status_bar.clear("Reply")
 
         reply = self._strip_trailing_stop_sequences("".join(chunks))
         finish_reason = self._last_stream_finish_reason()
@@ -1161,13 +1412,12 @@ class ChatSession:
             ],
         )
 
-    @staticmethod
-    def _start_output(spinner: _ThinkingSpinner, speaker: str) -> bool:
-        """Start spinner or print speaker prefix when no spinner is available."""
-        if not spinner.enabled:
+    def _start_output(self, speaker: str) -> bool:
+        """Show reply status or print the speaker prefix for non-interactive output."""
+        self._status_bar.update(f"Reply> waiting for {speaker}")
+        if not self._status_bar.enabled:
             print(f"{speaker}> ", end="", flush=True)
             return True
-        spinner.start()
         return False
 
     def _collect_stream_chunks(
@@ -1175,7 +1425,6 @@ class ChatSession:
         *,
         payload: dict[str, object],
         speaker: str,
-        spinner: _ThinkingSpinner,
         started_output: bool,
     ) -> tuple[list[str], int, bool, float | None, int]:
         """Consume streaming deltas and track first-token timing metadata."""
@@ -1198,7 +1447,7 @@ class ChatSession:
             if first_chunk_at is None:
                 first_chunk_at = now
             if not started_output:
-                spinner.stop(clear_line=True)
+                self._status_bar.clear("Reply")
                 print(f"{speaker}> ", end="", flush=True)
                 started_output = True
             print(delta, end="", flush=True)
@@ -1212,7 +1461,7 @@ class ChatSession:
             if first_chunk_at is None:
                 first_chunk_at = now
             if not started_output:
-                spinner.stop(clear_line=True)
+                self._status_bar.clear("Reply")
                 print(f"{speaker}> ", end="", flush=True)
                 started_output = True
             print(pending_delta, end="", flush=True)
@@ -1531,40 +1780,3 @@ def clear_terminal() -> None:
     """Clear terminal if both stdin and stdout are TTY."""
     if sys.stdin.isatty() and sys.stdout.isatty():
         print("\033[2J\033[H", end="")
-
-
-class _ThinkingSpinner:
-    """Minimal spinner animation shown while waiting for the first streamed token."""
-
-    def __init__(self, prefix: str, interval_seconds: float = 0.1) -> None:
-        self._prefix = prefix
-        self._interval_seconds = interval_seconds
-        self._stop_event = threading.Event()
-        self._thread: threading.Thread | None = None
-        self.enabled = sys.stdout.isatty()
-
-    def start(self) -> None:
-        if not self.enabled:
-            return
-        self._stop_event.clear()
-        self._thread = threading.Thread(target=self._spin, daemon=True)
-        self._thread.start()
-
-    def stop(self, clear_line: bool = False) -> None:
-        if not self.enabled:
-            return
-        self._stop_event.set()
-        if self._thread is not None:
-            self._thread.join(timeout=1.0)
-            self._thread = None
-        if clear_line:
-            print("\r\033[2K", end="", flush=True)
-
-    def _spin(self) -> None:
-        frames = "|/-\\"
-        index = 0
-        while not self._stop_event.is_set():
-            frame = frames[index % len(frames)]
-            print(f"\r{self._prefix} {frame}", end="", flush=True)
-            index += 1
-            time.sleep(self._interval_seconds)

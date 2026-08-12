@@ -16,7 +16,6 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
-import llm_chat.chat as chat_module
 from llm_chat.assets import GenerationSettings, RoleplayAssets
 from llm_chat.chat import ChatSession
 from llm_chat.errors import ChatCliError
@@ -347,7 +346,7 @@ class ChatStreamingTests(unittest.TestCase):
         self.assertIn("Failed to decode terminal input", ctx.exception.message)
         self.assertIn("UTF-8", " ".join(ctx.exception.hints))
 
-    def test_streaming_spinner_does_not_clear_completed_reply_line(self) -> None:
+    def test_streaming_status_clears_before_completed_reply_line(self) -> None:
         class MockClient(HttpJsonClient):
             def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any:
                 yield "Long answer part 1"
@@ -356,41 +355,37 @@ class ChatStreamingTests(unittest.TestCase):
             def post_json(self, path: str, payload: dict[str, Any]) -> Any:
                 raise AssertionError("post_json fallback should not run for streamed output")
 
-        class FakeSpinner:
-            last_instance = None
-
-            def __init__(self, prefix: str, interval_seconds: float = 0.1) -> None:
-                self.prefix = prefix
-                self.interval_seconds = interval_seconds
+        class FakeStatusBar:
+            def __init__(self) -> None:
                 self.enabled = True
-                self.stop_calls: list[bool] = []
-                FakeSpinner.last_instance = self
+                self.updates: list[str] = []
+                self.clears: list[str] = []
 
-            def start(self) -> None:
-                return
+            def update(self, message: str) -> None:
+                self.updates.append(message)
 
-            def stop(self, clear_line: bool = False) -> None:
-                self.stop_calls.append(clear_line)
+            def clear(self, source: str) -> None:
+                self.clears.append(source)
+
+        status_bar = FakeStatusBar()
 
         session = ChatSession(
             self.assets,
             self.settings,
             MockClient("http://localhost:8080"),
             token_counter=self.token_counter,
+            status_bar=status_bar,
         )
         session._messages.append({"role": "user", "content": "Hi"})
 
         stream = io.StringIO()
-        with (
-            patch.object(chat_module, "_ThinkingSpinner", FakeSpinner),
-            redirect_stdout(stream),
-        ):
+        with redirect_stdout(stream):
             reply = session._request_reply()
 
         self.assertEqual(reply, "Long answer part 1 and part 2")
         self.assertIn("Alice> Long answer part 1 and part 2", stream.getvalue())
-        self.assertIsNotNone(FakeSpinner.last_instance)
-        self.assertEqual(FakeSpinner.last_instance.stop_calls, [True, False])
+        self.assertEqual(status_bar.updates, ["Reply> waiting for Alice"])
+        self.assertGreaterEqual(status_bar.clears.count("Reply"), 1)
 
     def test_request_reply_injects_summary_when_context_is_trimmed(self) -> None:
         class MockClient(HttpJsonClient):
@@ -1254,7 +1249,7 @@ class ChatSessionHelperTests(unittest.TestCase):
 
         self.assertIn("required chat state", ctx.exception.message)
 
-    def test_build_request_messages_with_reducer_shows_context_compression_spinner(self) -> None:
+    def test_build_request_messages_with_reducer_updates_context_status(self) -> None:
         class MockClient(HttpJsonClient):
             def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any:
                 return iter(())
@@ -1274,22 +1269,20 @@ class ChatSessionHelperTests(unittest.TestCase):
                     ]
                 }
 
-        class FakeSpinner:
-            last_instance = None
+        class FakeStatusBar:
+            enabled = False
 
-            def __init__(self, prefix: str, interval_seconds: float = 0.1) -> None:
-                self.prefix = prefix
-                self.interval_seconds = interval_seconds
-                self.enabled = True
-                self.start_calls = 0
-                self.stop_calls: list[bool] = []
-                FakeSpinner.last_instance = self
+            def __init__(self) -> None:
+                self.updates: list[str] = []
+                self.clears: list[str] = []
 
-            def start(self) -> None:
-                self.start_calls += 1
+            def update(self, message: str) -> None:
+                self.updates.append(message)
 
-            def stop(self, clear_line: bool = False) -> None:
-                self.stop_calls.append(clear_line)
+            def clear(self, source: str) -> None:
+                self.clears.append(source)
+
+        status_bar = FakeStatusBar()
 
         session = ChatSession(
             self.assets,
@@ -1299,6 +1292,7 @@ class ChatSessionHelperTests(unittest.TestCase):
             context_reduction_threshold_ratio=0.5,
             context_keep_recent_messages=1,
             token_counter=self.token_counter,
+            status_bar=status_bar,
         )
         session._messages = [
             {"role": "user", "content": "Turn one " + ("detail " * 30)},
@@ -1307,21 +1301,16 @@ class ChatSessionHelperTests(unittest.TestCase):
         ]
 
         forced_recent = [session._messages[-1]]
-        with (
-            patch.object(chat_module, "_ThinkingSpinner", FakeSpinner),
-            patch.object(
-                session,
-                "_select_recent_messages_with_debug",
-                return_value=forced_recent,
-            ),
+        with patch.object(
+            session,
+            "_select_recent_messages_with_debug",
+            return_value=forced_recent,
         ):
             messages = session._build_request_messages(session._assets.combined_system_message)
 
         self.assertGreaterEqual(len(messages), 2)
-        self.assertIsNotNone(FakeSpinner.last_instance)
-        self.assertEqual(FakeSpinner.last_instance.prefix, "Context> compressing")
-        self.assertEqual(FakeSpinner.last_instance.start_calls, 1)
-        self.assertEqual(FakeSpinner.last_instance.stop_calls, [True])
+        self.assertEqual(status_bar.updates, ["Context> compressing conversation"])
+        self.assertEqual(status_bar.clears, ["Context"])
 
     def test_select_recent_messages_reuses_cached_message_token_estimates(self) -> None:
         class MockClient(HttpJsonClient):

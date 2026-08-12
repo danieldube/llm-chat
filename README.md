@@ -129,6 +129,7 @@ Error messages include suggestions and log file locations. Common issues:
 - The required state must fit together: system prompt, character profile, rolling summary, and recent turns.
 - Reduction uses explicit history slicing: summarize `messages[:-keep_recent]`, keep `messages[-keep_recent:]` in the live request window.
 - Summary updates always use the prior rolling summary plus all reducible turns (not a smaller tail sample).
+- While the next prompt is being typed, chat prepares the next possible conversation summary in a background worker. It commits that result only if the submitted turn crosses the configured reduction threshold.
 - Recent-window selection uses cached per-message token estimates for faster scans, then re-validates the boundary with exact prompt token counts.
 - If that required state does not fit, chat exits with a configuration error instead of truncating or omitting required context.
 - A startup preflight validates the required state budget before the first interactive turn.
@@ -209,11 +210,17 @@ planning text is never printed or persisted beyond compact strategy memory. It i
 default for chat and requires two available llama.cpp slots; use `--disable-thinking` to
 restore direct replies. Configure it with `--thinking-prompt`,
 `--thinking-context-max-tokens`, `--thinking-keep-recent-messages`, and
-`--thinking-max-tokens`. With `--verbose`, progress stages and private
-`generated/thinking-*.md` artifacts are produced. Strategy memory is reduced separately
-from conversation memory. A `continuing planning response` status means the model reached
-the stage output limit and the CLI is automatically requesting the next segment; it is not
-an application error.
+`--thinking-max-tokens`. Private `generated/thinking-*.md` artifacts are produced with
+`--verbose`. Strategy memory is reduced separately from conversation memory and, when both
+need compression, both reserved slots work in parallel while input remains editable.
+
+Interactive chat uses one status bar below the input prompt for reply generation, context
+compression, and private-thinking stages. Concurrent work is aggregated on that line so
+background updates do not interrupt typed text. If Enter is pressed before maintenance
+finishes, the status remains visible while chat waits briefly at the next-turn consistency
+barrier. Redirected/non-TTY output omits transient status and ANSI control sequences. A
+`continuing planning response` status means the model reached the stage output limit and
+the CLI is automatically requesting the next segment; it is not an application error.
 
 Install with dev extras:
 
