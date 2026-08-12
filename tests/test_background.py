@@ -1,8 +1,7 @@
 """Tests for snapshot-based parallel chat maintenance."""
 
 # These tests intentionally exercise private orchestration barriers and immutable results.
-# pylint: disable=no-self-use,protected-access,too-many-locals,too-many-statements
-# pylint: disable=too-many-try-statements,unused-argument
+# pylint: disable=no-self-use,protected-access,too-many-try-statements,unused-argument
 
 from __future__ import annotations
 
@@ -11,7 +10,7 @@ import unittest
 from typing import Any
 
 from llm_chat.assets import GenerationSettings, RoleplayAssets
-from llm_chat.chat import ChatSession, _PreparedContextCompression
+from llm_chat.chat import ChatSession
 from llm_chat.status import ChatStatusBar
 from llm_chat.thinking import ThinkingMemory
 
@@ -27,9 +26,13 @@ class _TokenCounter:
 
 
 class _Client:
+    def __init__(self) -> None:
+        self.summary_calls = 0
+
     def post_json(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         if path != "/v1/chat/completions":
             raise AssertionError(path)
+        self.summary_calls += 1
         return {
             "choices": [
                 {
@@ -74,14 +77,14 @@ class BackgroundMaintenanceTests(unittest.TestCase):
             status_bar=ChatStatusBar(enabled=False),
         )
 
-    def test_context_and_thinking_compression_run_concurrently_without_mutating_state(self) -> None:
-        context_started = threading.Event()
+    def test_background_maintenance_only_compacts_thinking_without_mutating_transcript(
+        self,
+    ) -> None:
         thinking_started = threading.Event()
         release = threading.Event()
 
         def compact_thinking(**_kwargs: Any) -> ThinkingMemory:
             thinking_started.set()
-            self.assertTrue(context_started.wait(1.0))
             self.assertTrue(release.wait(1.0))
             return ThinkingMemory("compressed strategy", ("newest",))
 
@@ -92,23 +95,8 @@ class BackgroundMaintenanceTests(unittest.TestCase):
         ]
         session._strategy_ledger = ["oldest", "newest"]
 
-        def compact_context(
-            source_messages: tuple[tuple[str, str], ...], source_summary: str
-        ) -> _PreparedContextCompression:
-            context_started.set()
-            self.assertTrue(thinking_started.wait(1.0))
-            self.assertTrue(release.wait(1.0))
-            return _PreparedContextCompression(
-                source_messages,
-                source_summary,
-                "compressed conversation",
-                source_messages[-1:],
-            )
-
-        session._prepare_context_compression = compact_context
         try:
             session._start_background_maintenance()
-            self.assertTrue(context_started.wait(1.0))
             self.assertTrue(thinking_started.wait(1.0))
             self.assertEqual(session._messages[0]["content"], "old question")
             self.assertEqual(session._strategy_ledger, ["oldest", "newest"])
@@ -118,36 +106,22 @@ class BackgroundMaintenanceTests(unittest.TestCase):
 
             self.assertEqual(session._strategy_ledger, ["newest"])
             self.assertEqual(session._strategy_summary, "compressed strategy")
-            self.assertIsNotNone(session._prepared_context_compression)
+            self.assertEqual(session._client.summary_calls, 0)
         finally:
             release.set()
             session._shutdown_background_maintenance()
 
-    def test_prepared_conversation_result_preserves_exact_next_turn_keep_window(self) -> None:
+    def test_under_budget_history_never_starts_conversation_compression(self) -> None:
         session = self._session()
         session._messages = [
-            {"role": "user", "content": "old question " + ("detail " * 30)},
-            {"role": "assistant", "content": "latest answer " + ("detail " * 30)},
+            {"role": "user", "content": "old question"},
+            {"role": "assistant", "content": "latest answer"},
         ]
         try:
             session._start_background_maintenance()
-            session._finish_background_maintenance(apply=True)
-            self.assertEqual(len(session._messages), 2)
-
-            session._messages.append({"role": "user", "content": "new question"})
-            request_messages = session._build_request_messages(
-                session._assets.combined_system_message
-            )
-
-            self.assertIn("Background result", session._conversation_summary)
-            self.assertEqual(
-                session._messages,
-                [
-                    {"role": "assistant", "content": "latest answer " + ("detail " * 30)},
-                    {"role": "user", "content": "new question"},
-                ],
-            )
-            self.assertEqual(request_messages[-2:], session._messages)
+            self.assertIsNone(session._maintenance_batch)
+            self.assertEqual(session._client.summary_calls, 0)
+            self.assertEqual(session._conversation_summary, "")
         finally:
             session._shutdown_background_maintenance()
 
@@ -164,7 +138,7 @@ class BackgroundMaintenanceTests(unittest.TestCase):
 
             self.assertEqual(session._messages, [])
             self.assertEqual(session._conversation_summary, "")
-            self.assertIsNone(session._prepared_context_compression)
+            self.assertIsNone(session._maintenance_batch)
         finally:
             session._shutdown_background_maintenance()
 

@@ -1115,6 +1115,39 @@ class ChatSessionHelperTests(unittest.TestCase):
         self.assertEqual(request_messages[1]["role"], "user")
         self.assertEqual(request_messages[1]["content"], "latest question")
 
+    def test_context_budget_uses_exact_combined_template_count(self) -> None:
+        class NonAdditiveTemplateCounter:
+            def count_text_tokens(self, text: str) -> int:
+                return len(text.split())
+
+            def count_message_tokens(
+                self, messages: list[dict[str, str]], *, add_generation_prompt: bool
+            ) -> int:
+                # A chat template can add non-additive structure when messages are combined.
+                del add_generation_prompt
+                return 200 if len(messages) >= 4 else 20 * len(messages)
+
+        session = ChatSession(
+            self.assets,
+            self.settings,
+            self.session._client,
+            context_max_tokens=150,
+            context_keep_recent_messages=1,
+            token_counter=NonAdditiveTemplateCounter(),
+        )
+        history = [
+            {"role": "user", "content": "first"},
+            {"role": "assistant", "content": "second"},
+        ]
+
+        snapshot = session._build_token_budget_snapshot(
+            system_message=self.assets.combined_system_message,
+            request_history=history,
+        )
+
+        self.assertEqual(snapshot.total_tokens, 200)
+        self.assertTrue(session._token_budget_policy.requires_reduction(snapshot))
+
     def test_validate_startup_context_budget_raises_when_required_state_does_not_fit(self) -> None:
         self.session._context_max_tokens = 15
         self.session._context_keep_recent_messages = 1

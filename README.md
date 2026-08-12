@@ -129,7 +129,7 @@ Error messages include suggestions and log file locations. Common issues:
 - The required state must fit together: system prompt, character profile, rolling summary, and recent turns.
 - Reduction uses explicit history slicing: summarize `messages[:-keep_recent]`, keep `messages[-keep_recent:]` in the live request window.
 - Summary updates always use the prior rolling summary plus all reducible turns (not a smaller tail sample).
-- While the next prompt is being typed, chat prepares the next possible conversation summary in a background worker. It commits that result only if the submitted turn crosses the configured reduction threshold.
+- Conversation reduction is evaluated only after the submitted user turn is included. The LLM summary is generated only when the exact fully templated request exceeds the configured reduction threshold; typing while under budget never creates a speculative summary.
 - Recent-window selection uses cached per-message token estimates for faster scans, then re-validates the boundary with exact prompt token counts.
 - If that required state does not fit, chat exits with a configuration error instead of truncating or omitting required context.
 - A startup preflight validates the required state budget before the first interactive turn.
@@ -148,7 +148,7 @@ llm-chat --context-reduction-threshold-ratio 0.85 # Start reducing before hard l
 - If `--context-max-tokens` is omitted, it is derived from the detected context window.
 - Use `--ctx-size` to override auto-discovery explicitly.
 - If the server does not expose usable `/props` context metadata and `--ctx-size` is omitted, startup fails with an actionable configuration error.
-- `--context-reduction-threshold-ratio` is evaluated against `--context-max-tokens`.
+- `--context-reduction-threshold-ratio` is evaluated against `--context-max-tokens` using the exact prompt count returned by the server's active chat template.
 - Example: `3000 * 0.85 = 2550`; reduction starts once prompt context exceeds 2550 tokens.
 - `1.0` keeps legacy behavior (reduce only when needed near hard context ceiling).
 

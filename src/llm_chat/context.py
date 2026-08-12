@@ -66,6 +66,7 @@ class TokenBudgetSnapshot:
     system_and_character_tokens: int
     summary_tokens: int
     history_tokens: int
+    prompt_tokens: int | None = None
 
     def __post_init__(self) -> None:
         if self.context_max_tokens <= 0:
@@ -79,10 +80,14 @@ class TokenBudgetSnapshot:
         ):
             if value < 0:
                 raise ValueError(f"{field_name} must be >= 0, got {value}")
+        if self.prompt_tokens is not None and self.prompt_tokens < 0:
+            raise ValueError(f"prompt_tokens must be >= 0, got {self.prompt_tokens}")
 
     @property
     def total_tokens(self) -> int:
-        """Return total prompt-context tokens represented by this snapshot."""
+        """Return exact prompt tokens when available, otherwise category total."""
+        if self.prompt_tokens is not None:
+            return self.prompt_tokens
         return self.system_and_character_tokens + self.summary_tokens + self.history_tokens
 
     @property
