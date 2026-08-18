@@ -21,6 +21,7 @@ from llm_chat.chat import ChatSession
 from llm_chat.errors import ChatCliError
 from llm_chat.history import ChatHistoryRepository
 from llm_chat.server import HttpJsonClient
+from llm_chat.thinking import ThinkingResult
 
 
 class _DeterministicTokenCounter:
@@ -152,6 +153,24 @@ Response: \"Busy.\""""
 
         self.assertTrue(ChatSession._is_valid_thinking_reply(reply))
 
+    def test_thinking_reply_validation_accepts_compact_label_spacing(self) -> None:
+        reply = 'Action: I close the file.\nResponse: "Busy."'
+
+        self.assertTrue(ChatSession._is_valid_thinking_reply(reply))
+
+    def test_thinking_reply_validation_rejects_multiline_action(self) -> None:
+        reply = 'Action:\nI close the file.\nResponse: "Busy."'
+
+        self.assertFalse(ChatSession._is_valid_thinking_reply(reply))
+
+    def test_thinking_reply_validation_rejects_repeated_labels(self) -> None:
+        reply = """Action: I close the file.
+
+Response: "Busy."
+Action: I check the clock."""
+
+        self.assertFalse(ChatSession._is_valid_thinking_reply(reply))
+
     def test_thinking_reply_retries_before_rendering_rule_commentary(self) -> None:
         class MockClient(HttpJsonClient):
             def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any:
@@ -188,7 +207,141 @@ Response: \"Busy.\""""
         self.assertEqual(stream_reply.call_count, 1)
         repair_payload = stream_reply.call_args.args[0]
         self.assertFalse(stream_reply.call_args.kwargs["render"])
-        self.assertIn("previous reply was rejected", repair_payload["messages"][-1]["content"])
+        self.assertIn(
+            "Return a complete replacement now", repair_payload["messages"][-1]["content"]
+        )
+        self.assertEqual(repair_payload["temperature"], 0.2)
+        self.assertFalse(
+            any(message.get("content") == invalid_reply for message in repair_payload["messages"])
+        )
+
+    def test_rejected_guided_reply_writes_verbose_diagnostic_artifact(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            debug_log = Path(tmp_dir) / "chat-debug.log"
+            session = ChatSession(
+                self.assets,
+                self.settings,
+                HttpJsonClient("http://localhost:8080"),
+                token_counter=self.token_counter,
+                verbose=True,
+                debug_log_path=debug_log,
+            )
+            invalid_reply = "Not the requested structure."
+            repaired_reply = "Still not the requested structure."
+
+            with patch.object(session, "_stream_reply", return_value=(repaired_reply, "stop")):
+                result = session._ensure_thinking_reply_shape(
+                    system_message="Roleplay contract.",
+                    history_messages=[{"role": "user", "content": "How are you?"}],
+                    reply=invalid_reply,
+                )
+
+            artifact = Path(tmp_dir) / "guided-reply-0001.md"
+            self.assertIsNone(result)
+            self.assertEqual(
+                artifact.read_text(encoding="utf-8"),
+                "# Rejected Thinking-Guided Reply\n\n"
+                "## Initial output\n\nNot the requested structure.\n\n"
+                "## Repair output\n\nStill not the requested structure.\n\n"
+                "## Failure\n\n\n",
+            )
+
+    def test_request_reply_uses_direct_reply_when_guided_repair_remains_malformed(self) -> None:
+        class _Planner:
+            def plan(self, **_kwargs: Any) -> ThinkingResult:
+                return ThinkingResult("Keep the reply brief.", "", ())
+
+        class MockClient(HttpJsonClient):
+            def __init__(self) -> None:
+                super().__init__("http://localhost:8080")
+                self.payloads: list[dict[str, Any]] = []
+
+            def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any:
+                self.payloads.append(payload)
+                messages = payload["messages"]
+                has_private_guidance = any(
+                    "PRIVATE RESPONSE GUIDANCE" in message["content"] for message in messages
+                )
+                if (
+                    "Return a complete replacement now" in messages[-1]["content"]
+                    or has_private_guidance
+                ):
+                    yield "Not the requested structure."
+                else:
+                    yield "A direct reply."
+
+        client = MockClient()
+        session = ChatSession(
+            self.assets,
+            self.settings,
+            client,
+            token_counter=self.token_counter,
+            thinking_planner=_Planner(),
+        )
+        session._messages.append({"role": "user", "content": "Hi"})
+
+        with redirect_stdout(io.StringIO()):
+            reply = session._request_reply()
+
+        self.assertEqual(reply, "A direct reply.")
+        self.assertEqual(len(client.payloads), 3)
+        self.assertEqual(client.payloads[1]["temperature"], 0.2)
+        self.assertFalse(
+            any(
+                message.get("content") == "Not the requested structure."
+                for message in client.payloads[1]["messages"]
+            )
+        )
+        self.assertFalse(
+            any(
+                "PRIVATE RESPONSE GUIDANCE" in message["content"]
+                for message in client.payloads[2]["messages"]
+            )
+        )
+        self.assertEqual(session._last_strategy, "")
+
+    def test_request_reply_uses_direct_reply_when_guided_completion_is_cut_off(self) -> None:
+        class _Planner:
+            def plan(self, **_kwargs: Any) -> ThinkingResult:
+                return ThinkingResult("Keep the reply brief.", "", ())
+
+        session = ChatSession(
+            self.assets,
+            self.settings,
+            HttpJsonClient("http://localhost:8080"),
+            token_counter=self.token_counter,
+            thinking_planner=_Planner(),
+        )
+        session._messages.append({"role": "user", "content": "Hi"})
+
+        with (
+            patch.object(
+                session,
+                "_stream_reply",
+                side_effect=[("Incomplete guided reply", "length"), ("A direct reply.", "stop")],
+            ) as stream_reply,
+            patch.object(
+                session,
+                "_continue_reply_if_needed",
+                side_effect=[
+                    ChatCliError("Assistant response was cut off"),
+                    ("A direct reply.", "stop"),
+                ],
+            ),
+            redirect_stdout(io.StringIO()),
+        ):
+            reply = session._request_reply()
+
+        self.assertEqual(reply, "A direct reply.")
+        self.assertEqual(stream_reply.call_count, 2)
+        direct_payload = stream_reply.call_args_list[1].args[0]
+        self.assertFalse(
+            any(
+                "PRIVATE RESPONSE GUIDANCE" in message["content"]
+                for message in direct_payload["messages"]
+            )
+        )
+        self.assertEqual(session._last_strategy, "")
 
     def test_request_reply_falls_back_when_stream_is_empty(self) -> None:
         class MockClient(HttpJsonClient):

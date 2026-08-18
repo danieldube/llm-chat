@@ -210,11 +210,13 @@ planning text is never printed or persisted beyond compact strategy memory. It i
 default for chat and requires two available llama.cpp slots; use `--disable-thinking` to
 restore direct replies. Configure it with `--thinking-prompt`,
 `--thinking-keep-recent-messages`, and `--thinking-max-tokens`. It automatically uses the
-server's per-slot context window. If a private planning request is malformed or runs out of
-room, that turn falls back to a direct reply instead of ending the chat. Private
-`generated/thinking-*.md` artifacts are produced with
-`--verbose`. Strategy memory is reduced separately from conversation memory and, when both
-need compression, both reserved slots work in parallel while input remains editable.
+server's per-slot context window. If private planning is malformed or runs out of room, that
+turn falls back to a direct reply instead of ending the chat. The same fallback applies if a
+thinking-guided visible reply remains malformed after one clean, lower-variance repair attempt.
+When `--verbose` is enabled, rejected guided replies and repairs are recorded in
+`generated/guided-reply-*.md`; private planner artifacts use `generated/thinking-*.md`.
+Strategy memory is reduced separately from conversation memory and, when both need compression,
+both reserved slots work in parallel while input remains editable.
 
 Thinking output is budgeted by stage: candidate generation and comparison target 256 tokens,
 strategy-memory reduction targets 256 tokens, and the final condensed instruction targets 96
@@ -245,9 +247,11 @@ The planner receives the character settings and behavioral constraints, but not 
 visible reply's `Action`/`Response` template. This prevents the private task from
 competing with the visible output format. Candidate selection explicitly rejects invented
 user presence, actions, motives, goals, or unstated situations. Thinking-guided replies are
-buffered until their required `Action`/`Response` shape is checked, then regenerated once if
-they contain trailing rule commentary. Each planner comparison must state a concrete benefit
-and trade-off for every candidate before selecting one, so it cannot merely restate the options.
+buffered until their required `Action`/`Response` structure is checked. The check accepts
+ordinary blank-line variation, but rejects repeated labels and rule/format commentary. A failed
+repair uses a direct reply without private guidance. Each planner comparison must state a
+concrete benefit and trade-off for every candidate before selecting one, so it cannot merely
+restate the options.
 
 Interactive chat uses one status bar below the input prompt for reply generation, context
 compression, and private-thinking stages. Concurrent work is aggregated on that line so

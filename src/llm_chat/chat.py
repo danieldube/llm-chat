@@ -53,10 +53,15 @@ SUMMARIZE_COMMAND = "/summarize"
 REGENERATE_LAST_COMMAND = "/"
 CHAT_COMPLETION_STOP_SEQUENCES = DEFAULT_STOP_SEQUENCES
 MAX_CHAT_CONTINUATION_SEGMENTS = 8
-_ROLEPLAY_REPLY_SHAPE = re.compile(r"\AAction:\s*\S[^\n]*\n\s*\nResponse:\s*\S[\s\S]*\Z")
-_TRAILING_RULE_COMMENTARY = re.compile(
-    r"(?im)^(?:Action|Response)\s+rules?\s+(?:followed|checked)\b"
+_ROLEPLAY_REPLY_SHAPE = re.compile(
+    r"\A[ \t]*Action:[ \t]*\S[^\n]*\n+[ \t]*Response:[ \t]*\S[\s\S]*?\s*\Z"
 )
+_REPEATED_REPLY_LABEL = re.compile(r"(?im)^\s*(?:Action|Response)\s*:")
+_TRAILING_RULE_COMMENTARY = re.compile(
+    r"(?im)^\s*(?:(?:Action|Response)\s+(?:rules?|format|structure|requirements?|"
+    r"checks?|validation)\b|(?:format|rule|compliance)\s+(?:checks?|verified|followed)\b)"
+)
+REPAIR_TEMPERATURE = 0.2
 
 MessageSnapshot = tuple[tuple[str, str], ...]
 
@@ -131,6 +136,7 @@ class ChatSession:
         self._context_snapshot_index = 0
         self._context_reduction_index = 0
         self._token_count_index = 0
+        self._guided_reply_debug_index = 0
         self._message_token_estimate_cache: dict[tuple[str, str], int] = {}
         self._thinking_planner = thinking_planner
         self._strategy_ledger = list(initial_strategy_ledger or [])
@@ -385,29 +391,63 @@ class ChatSession:
                         used_thinking = True
                     finally:
                         self._status_bar.clear("Thinking")
+                visible_history = history_messages
                 history_messages, payload = self._build_generation_payload(
-                    system_message, history_messages
+                    system_message, visible_history
                 )
 
             with self._step_timing.step("request_reply.primary_generation"):
                 buffered_reply = used_thinking
                 reply, finish_reason = self._stream_reply(payload, render=not buffered_reply)
 
-            reply, finish_reason = self._continue_reply_if_needed(
-                system_message=system_message,
-                history_messages=history_messages,
-                reply=reply,
-                finish_reason=finish_reason,
-                render=not buffered_reply,
-            )
-
-            if buffered_reply:
-                reply = self._ensure_thinking_reply_shape(
+            try:
+                reply, finish_reason = self._continue_reply_if_needed(
                     system_message=system_message,
                     history_messages=history_messages,
                     reply=reply,
+                    finish_reason=finish_reason,
+                    render=not buffered_reply,
                 )
-                self._print_buffered_reply(reply)
+            except ChatCliError as error:
+                if not buffered_reply:
+                    raise
+                self._debug(f"Thinking-guided reply could not be completed: {error.message}")
+                self._write_guided_reply_debug(initial=reply, failure=error.message)
+                guided_reply = None
+            else:
+                guided_reply = (
+                    self._ensure_thinking_reply_shape(
+                        system_message=system_message,
+                        history_messages=history_messages,
+                        reply=reply,
+                    )
+                    if buffered_reply
+                    else reply
+                )
+
+            if buffered_reply:
+                if guided_reply is None:
+                    self._debug(
+                        "Thinking-guided reply remained malformed after repair; "
+                        "using direct reply without private guidance"
+                    )
+                    self._last_strategy = ""
+                    direct_history, direct_payload = self._build_generation_payload(
+                        system_message,
+                        visible_history,
+                        include_private_guidance=False,
+                    )
+                    reply, finish_reason = self._stream_reply(direct_payload, render=True)
+                    reply, _ = self._continue_reply_if_needed(
+                        system_message=system_message,
+                        history_messages=direct_history,
+                        reply=reply,
+                        finish_reason=finish_reason,
+                        render=True,
+                    )
+                else:
+                    reply = guided_reply
+                    self._print_buffered_reply(reply)
 
             return reply
 
@@ -454,7 +494,11 @@ class ChatSession:
         )
 
     def _build_generation_payload(
-        self, system_message: str, history_messages: list[dict[str, str]] | None = None
+        self,
+        system_message: str,
+        history_messages: list[dict[str, str]] | None = None,
+        *,
+        include_private_guidance: bool = True,
     ) -> tuple[list[dict[str, str]], dict[str, object]]:
         """Assemble request messages and generation payload."""
         history_messages = (
@@ -462,7 +506,7 @@ class ChatSession:
             if history_messages is not None
             else self._build_request_messages(system_message)
         )
-        if self._last_strategy:
+        if include_private_guidance and self._last_strategy:
             history_messages = [
                 *history_messages,
                 {"role": "system", "content": f"PRIVATE RESPONSE GUIDANCE: {self._last_strategy}"},
@@ -607,22 +651,20 @@ class ChatSession:
         system_message: str,
         history_messages: list[dict[str, str]],
         reply: str,
-    ) -> str:
-        """Repair one malformed private-thinking reply before it reaches the terminal."""
+    ) -> str | None:
+        """Repair malformed private-guided output, or request a direct-reply fallback."""
         if self._is_valid_thinking_reply(reply):
             return reply
 
         self._debug("Thinking-guided reply failed format validation; regenerating once")
         repair_history = [
             *history_messages,
-            {"role": "assistant", "content": reply},
             {
                 "role": "user",
                 "content": (
-                    "Your previous reply was rejected. Return a complete replacement using "
-                    "exactly one Action line and one Response section. Do not include rule "
-                    "checks, explanations, labels other than Action and Response, or any "
-                    "commentary after the response."
+                    "Return a complete replacement now. Use exactly these two labels, once each: "
+                    "Action: <one action on one line> then Response: <in-character prose>. "
+                    "Do not add analysis, format notes, rule checks, or other labels."
                 ),
             },
         ]
@@ -631,33 +673,60 @@ class ChatSession:
             "stream": True,
             "messages": [{"role": "system", "content": system_message}, *repair_history],
             **self._generation_request_options(),
+            "temperature": min(self._generation_settings.temperature, REPAIR_TEMPERATURE),
         }
         if self._slot_id is not None:
             payload["id_slot"] = self._slot_id
-        repaired, finish_reason = self._stream_reply(payload, render=False)
-        repaired, _ = self._continue_reply_if_needed(
-            system_message=system_message,
-            history_messages=repair_history,
-            reply=repaired,
-            finish_reason=finish_reason,
-            render=False,
-        )
+        try:
+            repaired, finish_reason = self._stream_reply(payload, render=False)
+            repaired, _ = self._continue_reply_if_needed(
+                system_message=system_message,
+                history_messages=repair_history,
+                reply=repaired,
+                finish_reason=finish_reason,
+                render=False,
+            )
+        except ChatCliError as error:
+            self._debug(f"Thinking-guided reply repair could not be completed: {error.message}")
+            self._write_guided_reply_debug(initial=reply, failure=error.message)
+            return None
+        self._write_guided_reply_debug(initial=reply, repaired=repaired)
         if self._is_valid_thinking_reply(repaired):
             return repaired
-        raise ChatCliError(
-            "Thinking-guided reply did not follow the required Action/Response format after retry",
-            hints=[
-                "Try the request again; the local model may have ignored the output format",
-                "Use --disable-thinking to compare a direct reply",
-                "Choose a model that more reliably follows structured output instructions",
-            ],
-        )
+        self._debug("Thinking-guided reply repair failed format validation")
+        return None
 
     @staticmethod
     def _is_valid_thinking_reply(reply: str) -> bool:
-        """Return whether a private-thinking reply has no obvious trailing rule review."""
-        return bool(_ROLEPLAY_REPLY_SHAPE.fullmatch(reply.strip())) and not bool(
-            _TRAILING_RULE_COMMENTARY.search(reply)
+        """Check stable reply structure without requiring a particular blank-line layout."""
+        normalized = reply.strip()
+        if not _ROLEPLAY_REPLY_SHAPE.fullmatch(normalized):
+            return False
+        response_start = re.search(r"(?im)^\s*Response\s*:\s*", normalized)
+        if response_start is None:
+            return False
+        response = normalized[response_start.end() :]
+        return not bool(
+            _REPEATED_REPLY_LABEL.search(response) or _TRAILING_RULE_COMMENTARY.search(response)
+        )
+
+    def _write_guided_reply_debug(
+        self, *, initial: str, repaired: str = "", failure: str = ""
+    ) -> None:
+        """Persist rejected guided output when verbose diagnostics are enabled."""
+        if not self._verbose or self._debug_log_path is None:
+            return
+        self._guided_reply_debug_index += 1
+        artifact_path = (
+            self._debug_log_path.parent / f"guided-reply-{self._guided_reply_debug_index:04d}.md"
+        )
+        artifact_path.parent.mkdir(parents=True, exist_ok=True)
+        artifact_path.write_text(
+            "# Rejected Thinking-Guided Reply\n\n"
+            f"## Initial output\n\n{initial}\n\n"
+            f"## Repair output\n\n{repaired}\n\n"
+            f"## Failure\n\n{failure}\n",
+            encoding="utf-8",
         )
 
     def _print_buffered_reply(self, reply: str) -> None:
