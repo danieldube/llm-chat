@@ -12,6 +12,7 @@ import io
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -60,6 +61,57 @@ class _CountingTokenCounter(_DeterministicTokenCounter):
 
 class ChatStreamingTests(unittest.TestCase):
     """Verify streaming terminal behavior for assistant responses."""
+
+    def test_completion_budget_caps_stream_fallback_and_blocks_oversized_continuation(
+        self,
+    ) -> None:
+        class NearLimitCounter(_DeterministicTokenCounter):
+            def count_message_tokens(
+                self, messages: list[dict[str, str]], *, add_generation_prompt: bool
+            ) -> int:
+                body_tokens = 2998 if len(messages) >= 5 else 2848
+                return body_tokens + (2 if add_generation_prompt else 0)
+
+        class MockClient(HttpJsonClient):
+            def __init__(self) -> None:
+                super().__init__("http://localhost:8080")
+                self.payloads: list[dict[str, Any]] = []
+
+            def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any:
+                self.payloads.append(payload)
+                return iter(())
+
+            def post_json(self, path: str, payload: dict[str, Any]) -> Any:
+                self.payloads.append(payload)
+                return {"choices": [{"message": {"content": "Short reply"}}]}
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            debug_log = Path(tmp_dir) / "chat-debug.log"
+            client = MockClient()
+            session = ChatSession(
+                self.assets,
+                replace(self.settings, max_tokens=550),
+                client,
+                initial_messages=[{"role": "user", "content": "Hello"}],
+                context_max_tokens=3000,
+                token_counter=NearLimitCounter(),
+                debug_log_path=debug_log,
+            )
+            with redirect_stdout(io.StringIO()):
+                reply = session._request_reply()
+            self.assertEqual(reply, "Short reply")
+            self.assertEqual([item["max_tokens"] for item in client.payloads], [150, 150])
+            self.assertEqual([item["stream"] for item in client.payloads], [True, False])
+            self.assertIn("estimated_total_tokens=3000", debug_log.read_text(encoding="utf-8"))
+
+            continuation = session._build_continuation_payload(
+                system_message=self.assets.combined_system_message,
+                history_messages=client.payloads[0]["messages"][1:],
+                reply_so_far=reply,
+            )
+            with self.assertRaisesRegex(ChatCliError, "3000 prompt tokens"):
+                session._stream_reply(continuation, render=False)
+            self.assertEqual(len(client.payloads), 2)
 
     def setUp(self) -> None:
         self.assets = RoleplayAssets(
@@ -691,7 +743,8 @@ Response: \"Busy.\""""
             self.assets,
             self.settings,
             MockClient("http://localhost:8080"),
-            context_max_tokens=140,
+            context_max_tokens=600,
+            context_reduction_threshold_ratio=0.2,
             context_keep_recent_messages=1,
             token_counter=self.token_counter,
         )
@@ -770,7 +823,8 @@ Response: \"Busy.\""""
                 self.settings,
                 MockClient("http://localhost:8080"),
                 debug_log_path=debug_log,
-                context_max_tokens=140,
+                context_max_tokens=600,
+                context_reduction_threshold_ratio=0.2,
                 context_keep_recent_messages=1,
                 token_counter=self.token_counter,
             )
@@ -1047,7 +1101,8 @@ Response: \"Busy.\""""
                 MockClient("http://localhost:8080"),
                 debug_log_path=debug_log,
                 verbose=True,
-                context_max_tokens=140,
+                context_max_tokens=500,
+                context_reduction_threshold_ratio=0.2,
                 context_keep_recent_messages=1,
                 token_counter=self.token_counter,
             )
@@ -1556,7 +1611,8 @@ class ChatSessionHelperTests(unittest.TestCase):
             self.assets,
             self.settings,
             MockClient("http://localhost:8080"),
-            context_max_tokens=45,
+            context_max_tokens=400,
+            context_reduction_threshold_ratio=0.2,
             context_keep_recent_messages=1,
             token_counter=self.token_counter,
         )
@@ -1610,8 +1666,8 @@ class ChatSessionHelperTests(unittest.TestCase):
             self.assets,
             self.settings,
             MockClient("http://localhost:8080"),
-            context_max_tokens=140,
-            context_reduction_threshold_ratio=0.5,
+            context_max_tokens=400,
+            context_reduction_threshold_ratio=0.25,
             context_keep_recent_messages=1,
             token_counter=self.token_counter,
             status_bar=status_bar,

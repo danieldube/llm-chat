@@ -252,7 +252,9 @@ class ChatModeWorkflow:  # pylint: disable=too-few-public-methods
             initial_messages=chat_state.messages,
             initial_summary=chat_state.conversation_summary,
             chat_lock=chat_lock,
-            context_max_tokens=runtime.context_max_tokens,
+            context_max_tokens=min(
+                runtime.context_max_tokens, runtime.per_slot_ctx_size or runtime.context_max_tokens
+            ),
             context_reduction_threshold_ratio=args.context_reduction_threshold_ratio,
             context_keep_recent_messages=args.context_keep_recent_messages,
             slot_id=runtime.slot_id,

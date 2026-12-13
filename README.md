@@ -146,6 +146,7 @@ llm-chat --context-reduction-threshold-ratio 0.85 # Start reducing before hard l
 - If `--ctx-size` is omitted, `llm-chat` discovers the live server per-slot context window (`n_ctx` from `/props`) for both local and remote endpoints. The discovered value also configures private-thinking requests when a compatible server is reused.
 - Local mode still starts `llama-server` when needed; after readiness checks, context-window discovery follows the same path as remote mode.
 - If `--context-max-tokens` is omitted, it is derived from the detected context window.
+- Each chat completion uses the lower of `--context-max-tokens` and the server's per-slot window. Its rendered prompt and requested output share that budget, so the client caps output at the remaining space.
 - Use `--ctx-size` to override auto-discovery explicitly.
 - If the server does not expose usable `/props` context metadata and `--ctx-size` is omitted, startup fails with an actionable configuration error.
 - `--context-reduction-threshold-ratio` is evaluated against `--context-max-tokens` using the exact prompt count returned by the server's active chat template.

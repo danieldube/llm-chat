@@ -244,7 +244,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=positive_int,
         default=None,
         help=(
-            "Hard token budget for prompt context (system/profile/summary/history). "
+            "Hard token budget for each chat prompt plus its requested output. "
             "Default scales with the detected server context window "
             "(or --ctx-size override) "
             f"(base: {DEFAULT_CONTEXT_MAX_TOKENS} at ctx-size {DEFAULT_CTX_SIZE})"

@@ -59,7 +59,7 @@ class CliValidationTests(unittest.TestCase):
 
         output = stream.getvalue()
         self.assertIn(
-            "Hard token budget for prompt context (system/profile/summary/history)",
+            "Hard token budget for each chat prompt plus its requested output",
             output,
         )
         self.assertIn(

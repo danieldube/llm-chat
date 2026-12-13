@@ -31,20 +31,21 @@ class LlamaCppTokenCounter:
     def __init__(self, client: TokenizationClient, *, enable_thinking: bool | None = None) -> None:
         self._client = client
         self._enable_thinking = enable_thinking
-        self._text_cache: dict[str, int] = {}
+        self._text_cache: dict[tuple[str, bool], int] = {}
         self._messages_cache: dict[str, int] = {}
 
     def count_text_tokens(self, text: str) -> int:
-        if text in self._text_cache:
-            return self._text_cache[text]
+        return self._count_text_tokens(text, add_special=False)
 
-        payload = {
-            "content": text,
-            "with_pieces": False,
-        }
-        response = self._client.post_json("/tokenize", payload)
+    def _count_text_tokens(self, text: str, *, add_special: bool) -> int:
+        cache_key = (text, add_special)
+        if cache_key in self._text_cache:
+            return self._text_cache[cache_key]
+        response = self._client.post_json(
+            "/tokenize", {"content": text, "with_pieces": False, "add_special": add_special}
+        )
         token_count = self._extract_token_count(response)
-        self._text_cache[text] = token_count
+        self._text_cache[cache_key] = token_count
         return token_count
 
     def count_message_tokens(
@@ -67,7 +68,9 @@ class LlamaCppTokenCounter:
         if self._enable_thinking is not None:
             payload["chat_template_kwargs"] = {"enable_thinking": self._enable_thinking}
         response = self._client.post_json("/apply-template", payload)
-        return self.count_text_tokens(self._extract_rendered_prompt(response))
+        return self._count_text_tokens(
+            self._extract_rendered_prompt(response), add_special=add_generation_prompt
+        )
 
     @staticmethod
     def _messages_cache_key(messages: list[dict[str, str]], add_generation_prompt: bool) -> str:

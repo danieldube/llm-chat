@@ -56,6 +56,8 @@ class _LlamaTokenHandler(BaseHTTPRequestHandler):
             type(self).tokenize_calls += 1
             content = str(payload.get("content", ""))
             tokens = _mock_tokenize(content)
+            if payload.get("add_special"):
+                tokens.insert(0, "<bos>")
             self._send_json({"tokens": list(range(len(tokens)))})
             return
 
@@ -103,7 +105,7 @@ class LlamaCppTokenCounterTests(unittest.TestCase):
         ]
 
         expected_prompt = _mock_apply_template(messages, add_generation_prompt=True)
-        expected_tokens = len(_mock_tokenize(expected_prompt))
+        expected_tokens = len(_mock_tokenize(expected_prompt)) + 1
 
         tokens = counter.count_message_tokens(messages, add_generation_prompt=True)
 
@@ -152,7 +154,8 @@ class LlamaCppTokenCounterTests(unittest.TestCase):
             assets,
             settings,
             _MockChatClient(),
-            context_max_tokens=40,
+            context_max_tokens=300,
+            context_reduction_threshold_ratio=0.05,
             context_keep_recent_messages=1,
             token_counter=token_counter,
         )
