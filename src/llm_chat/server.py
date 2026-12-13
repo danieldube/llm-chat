@@ -175,6 +175,16 @@ def reserve_slots_for_session(
     slot_inventory: SlotInventory, lock_dir: Path, count: int
 ) -> list[SlotReservationHandle]:
     """Atomically reserve distinct free slots, releasing partial reservations on failure."""
+    total_slots = len(slot_inventory.slots)
+    if slot_inventory.supported and total_slots < count:
+        raise ChatCliError(
+            f"This session requires {count} llama-server slots, but /slots reports {total_slots}",
+            hints=[
+                f"Start llama-server with --parallel {count} and --slots",
+                "For single-slot chat, retry with --disable-thinking",
+            ],
+        )
+
     reservations: list[SlotReservationHandle] = []
     try:
         for _ in range(count):

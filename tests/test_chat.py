@@ -300,6 +300,54 @@ Response: \"Busy.\""""
         )
         self.assertEqual(session._last_strategy, "")
 
+    def test_request_reply_uses_direct_reply_when_guided_completion_is_empty(self) -> None:
+        class _Planner:
+            def plan(self, **_kwargs: Any) -> ThinkingResult:
+                return ThinkingResult("Keep the reply brief.", "", ())
+
+        class MockClient(HttpJsonClient):
+            def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any:
+                self._last_stream_finish_reason = "length"
+                if not any(
+                    "PRIVATE RESPONSE GUIDANCE" in message["content"]
+                    for message in payload["messages"]
+                ):
+                    self._last_stream_finish_reason = "stop"
+                    yield "A direct reply."
+
+            def post_json(self, path: str, payload: dict[str, Any]) -> Any:
+                return {
+                    "choices": [
+                        {
+                            "message": {"content": "", "reasoning_content": "Private reasoning"},
+                            "finish_reason": "length",
+                        }
+                    ]
+                }
+
+        client = MockClient("http://localhost:8080")
+        session = ChatSession(
+            self.assets,
+            self.settings,
+            client,
+            token_counter=self.token_counter,
+            thinking_planner=_Planner(),
+        )
+        session._messages.append({"role": "user", "content": "Hi"})
+
+        output = io.StringIO()
+        with (
+            patch.object(client, "post_json_stream", wraps=client.post_json_stream) as stream,
+            redirect_stdout(output),
+        ):
+            reply = session._request_reply()
+
+        self.assertEqual(reply, "A direct reply.")
+        self.assertEqual(stream.call_count, 2)
+        for call in stream.call_args_list:
+            self.assertEqual(call.args[1]["chat_template_kwargs"], {"enable_thinking": False})
+        self.assertNotIn("Private reasoning", output.getvalue())
+
     def test_request_reply_uses_direct_reply_when_guided_completion_is_cut_off(self) -> None:
         class _Planner:
             def plan(self, **_kwargs: Any) -> ThinkingResult:

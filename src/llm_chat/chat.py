@@ -117,7 +117,9 @@ class ChatSession:
         self._messages: list[dict[str, str]] = list(initial_messages or [])
         self._context_max_tokens = context_max_tokens
         self._context_keep_recent_messages = context_keep_recent_messages
-        self._token_counter = token_counter or LlamaCppTokenCounter(self._client)
+        self._token_counter = token_counter or LlamaCppTokenCounter(
+            self._client, enable_thinking=False
+        )
         self._token_budget_policy = TokenBudgetPolicy(context_reduction_threshold_ratio)
         self._context_reducer = ContextReducer(
             keep_recent_messages=context_keep_recent_messages,
@@ -396,11 +398,11 @@ class ChatSession:
                     system_message, visible_history
                 )
 
-            with self._step_timing.step("request_reply.primary_generation"):
-                buffered_reply = used_thinking
-                reply, finish_reason = self._stream_reply(payload, render=not buffered_reply)
-
+            buffered_reply = used_thinking
+            reply = ""
             try:
+                with self._step_timing.step("request_reply.primary_generation"):
+                    reply, finish_reason = self._stream_reply(payload, render=not buffered_reply)
                 reply, finish_reason = self._continue_reply_if_needed(
                     system_message=system_message,
                     history_messages=history_messages,
@@ -427,10 +429,7 @@ class ChatSession:
 
             if buffered_reply:
                 if guided_reply is None:
-                    self._debug(
-                        "Thinking-guided reply remained malformed after repair; "
-                        "using direct reply without private guidance"
-                    )
+                    self._debug("Using direct reply without private guidance")
                     self._last_strategy = ""
                     direct_history, direct_payload = self._build_generation_payload(
                         system_message,
@@ -526,7 +525,10 @@ class ChatSession:
 
     def _generation_request_options(self) -> dict[str, object]:
         """Return OpenAI-compatible generation options for llama.cpp chat completions."""
-        return self._completion_engine.generation_request_options()
+        return {
+            **self._completion_engine.generation_request_options(),
+            "chat_template_kwargs": {"enable_thinking": False},
+        }
 
     def _debug_request_envelope(
         self,
@@ -1446,6 +1448,7 @@ class ChatSession:
             )
 
         # Fallback for servers that ignore stream mode and return full JSON body.
+        self._debug(f"Reply stream returned no visible text (finish_reason={finish_reason})")
         used_fallback = True
         reply, finish_reason, fallback_seconds = self._fallback_non_stream_reply(payload)
 
@@ -1465,6 +1468,7 @@ class ChatSession:
             )
             return reply, finish_reason
 
+        self._debug(f"Non-stream reply returned no visible text (finish_reason={finish_reason})")
         raise ChatCliError(
             "llama-server returned an empty assistant response",
             hints=[

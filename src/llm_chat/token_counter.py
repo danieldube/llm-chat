@@ -28,8 +28,9 @@ class TokenCounter(Protocol):
 class LlamaCppTokenCounter:
     """Exact token counting via llama.cpp chat template + tokenize endpoints."""
 
-    def __init__(self, client: TokenizationClient) -> None:
+    def __init__(self, client: TokenizationClient, *, enable_thinking: bool | None = None) -> None:
         self._client = client
+        self._enable_thinking = enable_thinking
         self._text_cache: dict[str, int] = {}
         self._messages_cache: dict[str, int] = {}
 
@@ -59,7 +60,12 @@ class LlamaCppTokenCounter:
     def _request_message_tokens(
         self, messages: list[dict[str, str]], add_generation_prompt: bool
     ) -> int:
-        payload = {"messages": messages, "add_generation_prompt": add_generation_prompt}
+        payload: dict[str, Any] = {
+            "messages": messages,
+            "add_generation_prompt": add_generation_prompt,
+        }
+        if self._enable_thinking is not None:
+            payload["chat_template_kwargs"] = {"enable_thinking": self._enable_thinking}
         response = self._client.post_json("/apply-template", payload)
         return self.count_text_tokens(self._extract_rendered_prompt(response))
 

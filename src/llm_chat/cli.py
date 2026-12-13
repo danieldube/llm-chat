@@ -508,7 +508,9 @@ def _build_llm_runtime(
             )
 
         client = ManagedServerClient(base_client, server_guard)
-        token_counter = LlamaCppTokenCounter(client)
+        token_counter = LlamaCppTokenCounter(
+            client, enable_thinking=False if args.mode == "chat" else None
+        )
 
     slot_reservation: SlotReservationHandle | None = None
     selected_slot_id: int | None = None

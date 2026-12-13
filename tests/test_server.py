@@ -23,6 +23,7 @@ from llm_chat.server import (
     discover_remote_default_model,
     discover_server_slots,
     reserve_slot_for_session,
+    reserve_slots_for_session,
 )
 
 
@@ -396,6 +397,18 @@ class SlotInventoryTests(unittest.TestCase):
             reserve_slot_for_session(inventory, Path(tmp_dir) / "slot-locks")
 
         self.assertIn("All llama-server slots are currently in use", ctx.exception.message)
+
+    def test_reserve_two_slots_reports_single_slot_capacity_before_locking(self) -> None:
+        inventory = discover_server_slots(self._SlotsClient([{"id": 0, "is_processing": False}]))
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            lock_dir = Path(tmp_dir) / "slot-locks"
+            with self.assertRaisesRegex(ChatCliError, r"requires 2 .* /slots reports 1") as ctx:
+                reserve_slots_for_session(inventory, lock_dir, 2)
+
+            self.assertFalse(lock_dir.exists())
+            self.assertIn("--parallel 2", " ".join(ctx.exception.hints or []))
+            self.assertIn("--disable-thinking", " ".join(ctx.exception.hints or []))
 
 
 class RemoteDefaultsDiscoveryTests(unittest.TestCase):

@@ -51,12 +51,18 @@ _THINKING_STAGE_MINIMUM_OUTPUTS = {
 THINKING_PROMPT_MAX_RATIO = 0.55
 THINKING_MEMORY_MAX_RATIO = 0.15
 
-# The visible reply contract contains an output template intended only for the
-# final response.  Leaving it in the private planner's context conflicts with
-# the planner prompt and encourages it to produce a reply instead of a plan.
-_VISIBLE_REPLY_FORMAT = re.compile(
-    r"\n\nOutput exactly:.*?(?=\n\nCharacter profile:|\Z)", re.DOTALL
-)
+# The private planner needs the character settings and the agency/turn boundaries,
+# but not the full final-reply contract.  Reusing that contract made the planner's
+# later system message say "Reply only as this character", which competed with its
+# structured planning task and encouraged prose instead of planner output.
+_CHARACTER_PROFILE_MARKER = "\n\nCharacter profile:\n"
+_PLANNER_ROLEPLAY_CONTEXT = """PRIVATE ROLEPLAY PLANNING CONTEXT
+
+Choose an immediate strategy for the latest user message; do not draft the reply.
+Use CHARACTER SETTINGS for identity, voice, knowledge, motives, and scene facts.
+Do not invent the user's presence, actions, thoughts, feelings, motives, goals, or
+unstated situation. Keep the strategy to the character's immediate reaction; do not
+advance time, resolve the scene, or choose the user's next action."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -155,6 +161,7 @@ class ThinkingPlanner:
             self._attempt += 1
             comparison = ""
             strategy = ""
+            base: list[dict[str, str]] = []
             stage = "context reduction"
             try:
                 # First make room for the strategy-memory reduction itself.  Reducing
@@ -255,7 +262,7 @@ class ThinkingPlanner:
             except ChatCliError as error:
                 self._artifact(
                     attempt + 1,
-                    [{"role": "system", "content": system_message}, *messages],
+                    base or [{"role": "system", "content": planner_context}, *messages],
                     candidates=candidates,
                     comparison=comparison,
                     strategy=strategy,
@@ -268,7 +275,7 @@ class ThinkingPlanner:
             except ValueError as error:
                 artifact_path = self._artifact(
                     attempt + 1,
-                    [{"role": "system", "content": system_message}, *messages],
+                    base or [{"role": "system", "content": planner_context}, *messages],
                     candidates=candidates,
                     comparison=comparison,
                     strategy=strategy,
@@ -404,8 +411,16 @@ class ThinkingPlanner:
 
     @staticmethod
     def _planner_context(system_message: str) -> str:
-        """Remove the final-reply template from context given to the planner."""
-        return _VISIBLE_REPLY_FORMAT.sub("", system_message).strip()
+        """Build compact planner context from character settings, not reply rules."""
+        _roleplay_contract, marker, character_profile = system_message.partition(
+            _CHARACTER_PROFILE_MARKER
+        )
+        if marker:
+            return (
+                f"{_PLANNER_ROLEPLAY_CONTEXT}\n\nCHARACTER SETTINGS:\n"
+                f"{character_profile.strip()}"
+            )
+        return f"{_PLANNER_ROLEPLAY_CONTEXT}\n\nCHARACTER SETTINGS:\n{system_message.strip()}"
 
     def needs_memory_reduction(self, strategy_ledger: list[str]) -> bool:
         """Return whether strategy memory has entries outside its recent window."""
@@ -591,6 +606,7 @@ class ThinkingPlanner:
                 "stream": False,
                 "messages": messages,
                 "id_slot": self._slot_id,
+                "chat_template_kwargs": {"enable_thinking": False},
                 **options,
             },
         )
@@ -625,23 +641,22 @@ class ThinkingPlanner:
 
     @staticmethod
     def _require_complete_comparison(comparison: str) -> None:
-        """Reject structurally incomplete or clearly multi-sentence comparisons."""
+        """Reject comparisons missing a labeled benefit, trade-off, or selection."""
         normalized = comparison.replace("**", "")
         entries = list(re.finditer(r"(?im)^\s*strategy\s+([123])\s*:\s*(\S.+)$", normalized))
         compared = {int(entry.group(1)) for entry in entries}
         selected = re.search(
             r"(?im)^\s*selected strategy\s*:\s*(?:strategy\s*)?[123]\b", normalized
         )
-        is_compact = all(
-            len(re.findall(r"[.!?](?:\s|$)", entry.group(2).strip())) <= 1 for entry in entries
-        )
         has_tradeoffs = all(
-            re.search(r"(?i)\bbenefit\s*:\s*\S.+;\s*trade-off\s*:\s*\S", entry.group(2))
+            re.search(
+                r"(?i)\bbenefit\b\s*(?::|\s)\s*\S.+?\s+trade-?offs?\b\s*(?::|\s)\s*\S",
+                entry.group(2),
+            )
             for entry in entries
         )
         has_all_entries = compared == {1, 2, 3} and len(entries) == 3
         is_valid = has_all_entries and selected is not None
-        is_valid = is_valid and is_compact
         is_valid = is_valid and has_tradeoffs
         if not is_valid:
             raise ValueError(

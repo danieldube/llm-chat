@@ -66,7 +66,7 @@ def _planner(client: _Client) -> ThinkingPlanner:
 
 
 class ThinkingPlannerCompletionTests(unittest.TestCase):
-    def test_planner_context_removes_visible_reply_template_but_keeps_character_profile(
+    def test_planner_context_uses_compact_contract_and_keeps_character_profile(
         self,
     ) -> None:
         system_message = """Hard behavior rules.
@@ -82,10 +82,12 @@ Name: Mira"""
 
         planner_context = _planner(_Client([]))._planner_context(system_message)
 
-        self.assertIn("Hard behavior rules.", planner_context)
+        self.assertIn("PRIVATE ROLEPLAY PLANNING CONTEXT", planner_context)
+        self.assertIn("latest user message", planner_context)
+        self.assertNotIn("Hard behavior rules.", planner_context)
         self.assertNotIn("Output exactly:", planner_context)
         self.assertNotIn("Action: <action>", planner_context)
-        self.assertIn("Character profile:\nName: Mira", planner_context)
+        self.assertIn("CHARACTER SETTINGS:\nName: Mira", planner_context)
 
     def test_candidate_task_rejects_unsupported_user_assumptions(self) -> None:
         candidates = (
@@ -195,6 +197,23 @@ Selected strategy: Strategy 2"""
 Strategy 2: Benefit: Keeps control; Trade-off: Delays action
 Strategy 3: Benefit: Clarifies facts; Trade-off: May stall
 Selected strategy: Strategy 2"""
+
+        _planner(_Client([]))._require_complete_comparison(comparison)
+
+    def test_comparison_validation_accepts_equivalent_compact_separators(self) -> None:
+        comparison = """Strategy 1: Benefit: Immediate response. Trade-off: Less nuance
+Strategy 2: Benefit: Keeps control Trade-offs: Can feel reserved
+Strategy 3: Benefit: Clarifies facts; Trade-off: May stall
+Selected strategy: 2"""
+
+        _planner(_Client([]))._require_complete_comparison(comparison)
+
+    def test_comparison_validation_accepts_unpunctuated_labels_and_detailed_lines(self) -> None:
+        comparison = """Strategy 1: Benefit demonstrates character voice. Adds detail. \
+Trade-off risks being vague
+Strategy 2: Benefit shows dry wit Trade-off slightly longer than necessary
+Strategy 3: Benefit: Brief; Trade-off: May stall
+Selected strategy: 2"""
 
         _planner(_Client([]))._require_complete_comparison(comparison)
 
@@ -503,6 +522,7 @@ Fourth line.
         # candidate target is 256, so the request uses the exact 189-token
         # remainder while remaining above its 128-token minimum.
         self.assertEqual(client.payloads[0]["max_tokens"], 189)
+        self.assertEqual(client.payloads[0]["chat_template_kwargs"], {"enable_thinking": False})
 
     def test_request_rejects_capacity_below_stage_minimum(self) -> None:
         planner = _planner(_Client([]))
