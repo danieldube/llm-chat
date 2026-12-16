@@ -19,6 +19,7 @@ from llm_chat.chat import ChatSession
 from llm_chat.errors import ChatCliError
 from llm_chat.memory import MemoryRecord, MemoryRepository, parse_memory_markdown
 from llm_chat.server import HttpJsonClient
+from llm_chat.token_counter import CompletionPrompt
 
 
 class _DeterministicTokenCounter:
@@ -26,6 +27,11 @@ class _DeterministicTokenCounter:
 
     def count_text_tokens(self, text: str) -> int:
         return max(1, len(text) // 4)
+
+    def count_completion_tokens(self, prompt: CompletionPrompt) -> int:
+        return self.count_message_tokens(
+            prompt.to_request_fields()["messages"], add_generation_prompt=True
+        )
 
     def count_message_tokens(
         self, messages: list[dict[str, str]], *, add_generation_prompt: bool

@@ -140,6 +140,17 @@ class TokenBudgetPolicyTests(unittest.TestCase):
 
         self.assertFalse(policy.requires_reduction(snapshot))
 
+    def test_requires_reduction_when_prompt_leaves_no_output_room(self) -> None:
+        snapshot = TokenBudgetSnapshot(
+            context_max_tokens=100,
+            system_and_character_tokens=20,
+            summary_tokens=10,
+            history_tokens=60,
+            prompt_tokens=100,
+        )
+
+        self.assertTrue(TokenBudgetPolicy().requires_reduction(snapshot))
+
     def test_requires_reduction_true_when_total_exceeds_threshold(self) -> None:
         snapshot = TokenBudgetSnapshot(
             context_max_tokens=120,

@@ -17,8 +17,9 @@ from pathlib import Path
 from typing import Any
 
 from llm_chat.assets import GenerationSettings
+from llm_chat.completion import CompletionAdmission
 from llm_chat.errors import ChatCliError
-from llm_chat.token_counter import TokenCounter
+from llm_chat.token_counter import CompletionPrompt, TokenCounter
 
 # Each planning stage is deliberately small, but models can still reach its output
 # limit.  Keep enough room for a few continuations and reject an unfinished plan
@@ -164,24 +165,12 @@ class ThinkingPlanner:
             base: list[dict[str, str]] = []
             stage = "context reduction"
             try:
-                # First make room for the strategy-memory reduction itself.  Reducing
-                # the ledger against the full visible-chat request would defeat the
-                # planner quality reserve before candidate generation starts.
-                planning_messages = self._compact_planning_messages(
-                    planner_context,
-                    messages,
-                    strategy_summary,
-                    strategy_ledger,
-                    candidate_task,
-                    comparison_task,
-                    condensation_task,
-                )
                 ledger, summary = self._reduce(
-                    strategy_ledger, strategy_summary, planner_context, planning_messages
+                    strategy_ledger, strategy_summary, planner_context, messages
                 )
-                # The newly condensed strategy summary can be a different size from
-                # the ledger it replaces, so budget the final planning transaction
-                # again before sending its first request.
+                ledger, summary = self._bound_strategy_memory(
+                    ledger, summary, planner_context, messages
+                )
                 planning_messages = self._compact_planning_messages(
                     planner_context,
                     messages,
@@ -191,15 +180,7 @@ class ThinkingPlanner:
                     comparison_task,
                     condensation_task,
                 )
-                ledger, summary = self._bound_strategy_memory(
-                    ledger, summary, planner_context, planning_messages
-                )
-                base = [
-                    {"role": "system", "content": self._prompt},
-                    {"role": "system", "content": planner_context},
-                    *planning_messages,
-                    {"role": "system", "content": self._memory(summary, ledger)},
-                ]
+                base = self._planning_base(planner_context, planning_messages, summary, ledger)
                 if not candidates:
                     stage = "candidate generation"
                     self._status("Thinking> generating strategies")
@@ -323,30 +304,17 @@ class ThinkingPlanner:
             {"role": "assistant", "content": ""},
             {"role": "user", "content": condensation_task},
         ]
-        base = [
-            {"role": "system", "content": self._prompt},
-            {"role": "system", "content": planner_context},
-            {"role": "system", "content": self._memory(summary, ledger)},
-        ]
         output_allowance = self._stage_target("candidate generation") + self._stage_target(
             "comparison"
         )
         ceiling = int(self._context_max_tokens * THINKING_PROMPT_MAX_RATIO)
-        while (
-            len(selected) > 1
-            and self._counter.count_message_tokens(
-                [*base, *selected, *projected_tail], add_generation_prompt=True
-            )
-            + output_allowance
-            > ceiling
-        ):
+        while True:
+            base = self._planning_base(planner_context, selected, summary, ledger)
+            prompt = CompletionPrompt.from_messages(base + projected_tail, enable_thinking=False)
+            projected_tokens = self._counter.count_completion_tokens(prompt) + output_allowance
+            if projected_tokens <= ceiling or len(selected) <= 1:
+                break
             selected.pop(0)
-        projected_tokens = (
-            self._counter.count_message_tokens(
-                [*base, *selected, *projected_tail], add_generation_prompt=True
-            )
-            + output_allowance
-        )
         if projected_tokens > ceiling:
             raise ChatCliError(
                 "Private thinking cannot preserve its quality reserve "
@@ -367,10 +335,22 @@ class ThinkingPlanner:
         )
         return selected
 
+    def _planning_base(
+        self, planner_context: str, messages: list[dict[str, str]], summary: str, ledger: list[str]
+    ) -> list[dict[str, str]]:
+        return [
+            {"role": "system", "content": self._prompt},
+            {"role": "system", "content": planner_context},
+            *messages,
+            {"role": "system", "content": self._memory(summary, ledger)},
+        ]
+
     def _bound_strategy_memory(
         self, ledger: list[str], summary: str, system: str, messages: list[dict[str, str]]
     ) -> tuple[list[str], str]:
         """Limit private memory so it cannot crowd out the current decision."""
+        if not ledger and not summary:
+            return ledger, summary
         memory_ceiling = int(self._context_max_tokens * THINKING_MEMORY_MAX_RATIO)
         memory_tokens = self._counter.count_message_tokens(
             [{"role": "system", "content": self._memory(summary, ledger)}],
@@ -379,20 +359,12 @@ class ThinkingPlanner:
         if memory_tokens <= memory_ceiling:
             return ledger, summary
         self._status("Thinking> reducing strategy context for planning quality")
-        compacted = self._call(
-            [
-                {"role": "system", "content": self._prompt},
-                {"role": "system", "content": system},
-                *messages,
-                {
-                    "role": "user",
-                    "content": "Compress this private strategy memory into only unresolved "
-                    "constraints and anti-repetition guidance. Omit superseded details.\n"
-                    + self._memory(summary, ledger),
-                },
-            ],
-            self._max_tokens,
-            stage="strategy-memory reduction",
+        compacted = self._summarize_strategy_memory(
+            system,
+            messages,
+            "Compress this private strategy memory into only unresolved "
+            "constraints and anti-repetition guidance. Omit superseded details.\n"
+            + self._memory(summary, ledger),
         )
         compacted_tokens = self._counter.count_message_tokens(
             [{"role": "system", "content": self._memory(compacted, [])}],
@@ -417,8 +389,7 @@ class ThinkingPlanner:
         )
         if marker:
             return (
-                f"{_PLANNER_ROLEPLAY_CONTEXT}\n\nCHARACTER SETTINGS:\n"
-                f"{character_profile.strip()}"
+                f"{_PLANNER_ROLEPLAY_CONTEXT}\n\nCHARACTER SETTINGS:\n{character_profile.strip()}"
             )
         return f"{_PLANNER_ROLEPLAY_CONTEXT}\n\nCHARACTER SETTINGS:\n{system_message.strip()}"
 
@@ -450,22 +421,33 @@ class ThinkingPlanner:
             return list(ledger), summary.strip()
         self._status("Thinking> reducing strategy context")
         older, kept = ledger[: -self._keep], ledger[-self._keep :]
-        reduction_messages = [
+        return kept, self._summarize_strategy_memory(
+            system,
+            messages,
+            "Summarize older private strategies compactly. "
+            f"Previous summary: {summary or '(none)'}\nStrategies:\n"
+            + "\n".join(f"- {x}" for x in older),
+        )
+
+    def _summarize_strategy_memory(
+        self, system: str, messages: list[dict[str, str]], task: str
+    ) -> str:
+        """Fit optional history around the actual strategy-memory request."""
+        stage = "strategy-memory reduction"
+        ceiling = min(
+            int(self._context_max_tokens * THINKING_PROMPT_MAX_RATIO),
+            self._context_max_tokens - _THINKING_STAGE_MINIMUM_OUTPUTS[stage],
+        )
+        prefix = [
             {"role": "system", "content": self._prompt},
             {"role": "system", "content": system},
-            *messages,
-            {
-                "role": "user",
-                "content": "Summarize older private strategies compactly. "
-                f"Previous summary: {summary or '(none)'}\nStrategies:\n"
-                + "\n".join(f"- {x}" for x in older),
-            },
         ]
-        return kept, self._call(
-            reduction_messages,
-            self._max_tokens,
-            stage="strategy-memory reduction",
-        )
+        for start in range(len(messages) + 1):
+            request = [*prefix, *messages[start:], {"role": "user", "content": task}]
+            prompt = CompletionPrompt.from_messages(request, enable_thinking=False)
+            if self._counter.count_completion_tokens(prompt) <= ceiling:
+                break
+        return self._call(request, self._max_tokens, stage=stage)
 
     def _memory(self, summary: str, ledger: list[str]) -> str:
         rows = (
@@ -514,18 +496,17 @@ class ThinkingPlanner:
                 "Thinking> continuing planning response "
                 f"{segment_number}/{MAX_THINKING_CONTINUATION_SEGMENTS - 1}"
             )
-            response_messages.extend(
-                [
-                    {"role": "assistant", "content": self._join_segments(response_parts)},
-                    {
-                        "role": "user",
-                        "content": (
-                            "Continue exactly where your previous response stopped. "
-                            "Do not repeat any prior text; finish the requested answer."
-                        ),
-                    },
-                ]
-            )
+            response_messages = [
+                *messages,
+                {"role": "assistant", "content": self._join_segments(response_parts)},
+                {
+                    "role": "user",
+                    "content": (
+                        "Continue exactly where your previous response stopped. "
+                        "Do not repeat any prior text; finish the requested answer."
+                    ),
+                },
+            ]
         raise AssertionError("unreachable")
 
     def _stage_target(self, stage: str) -> int:
@@ -535,7 +516,7 @@ class ThinkingPlanner:
     def _request(
         self, messages: list[dict[str, str]], max_tokens: int, *, stage: str
     ) -> tuple[str, str | None, _ThinkingRequestBudget]:
-        count = self._counter.count_message_tokens(messages, add_generation_prompt=True)
+        prompt = CompletionPrompt.from_messages(messages, enable_thinking=False)
         stage_target = min(max_tokens, _THINKING_STAGE_OUTPUT_TARGETS.get(stage, max_tokens))
         minimum_output = _THINKING_STAGE_MINIMUM_OUTPUTS.get(stage, stage_target)
         if stage_target < minimum_output:
@@ -549,6 +530,13 @@ class ThinkingPlanner:
                 ],
             )
         quality_ceiling = int(self._context_max_tokens * THINKING_PROMPT_MAX_RATIO)
+        capacity = CompletionAdmission(self._counter).evaluate(
+            prompt,
+            context_limit=self._context_max_tokens,
+            requested_output=stage_target,
+            minimum_output=minimum_output,
+        )
+        count = capacity.prompt_tokens
         if count > quality_ceiling:
             raise ChatCliError(
                 "Private thinking request would exceed its planning quality ceiling "
@@ -560,9 +548,8 @@ class ThinkingPlanner:
                     "Increase --ctx-size if the server supports a larger per-slot context window",
                 ],
             )
-        available_output_tokens = self._context_max_tokens - count
-        effective_max_tokens = min(stage_target, available_output_tokens)
-        if effective_max_tokens < minimum_output:
+        effective_max_tokens = capacity.output_tokens
+        if not capacity.admitted:
             raise ChatCliError(
                 f"Thinking {stage} request cannot reserve a useful response "
                 f"({count} prompt + {minimum_output} required output > "
@@ -602,11 +589,9 @@ class ThinkingPlanner:
         response = self._client.post_json(
             "/v1/chat/completions",
             {
-                "model": "local",
                 "stream": False,
-                "messages": messages,
+                **prompt.to_request_fields(),
                 "id_slot": self._slot_id,
-                "chat_template_kwargs": {"enable_thinking": False},
                 **options,
             },
         )

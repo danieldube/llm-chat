@@ -4,9 +4,58 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import dataclass
 from typing import Any, Protocol
+from urllib.error import HTTPError
 
 from llm_chat.errors import ChatCliError
+
+COMPLETION_INPUT_TOKENS_PATH = "/v1/chat/completions/input_tokens"
+
+
+@dataclass(frozen=True, slots=True)
+class CompletionPrompt:
+    """Text-only prompt fields shared by this CLI's requests and exact counts."""
+
+    messages: tuple[tuple[str, str], ...]
+    model: str = "local"
+    enable_thinking: bool | None = None
+    add_generation_prompt: bool = True
+
+    @classmethod
+    def from_messages(
+        cls,
+        messages: list[dict[str, str]],
+        *,
+        model: str = "local",
+        enable_thinking: bool | None = None,
+        add_generation_prompt: bool = True,
+    ) -> CompletionPrompt:
+        return cls(
+            tuple((message["role"], message["content"]) for message in messages),
+            model,
+            enable_thinking,
+            add_generation_prompt,
+        )
+
+    @classmethod
+    def from_request_fields(cls, fields: dict[str, Any]) -> CompletionPrompt:
+        return cls.from_messages(
+            fields["messages"],
+            model=fields["model"],
+            enable_thinking=fields.get("chat_template_kwargs", {}).get("enable_thinking"),
+            add_generation_prompt=fields.get("add_generation_prompt", True),
+        )
+
+    def to_request_fields(self) -> dict[str, Any]:
+        fields: dict[str, Any] = {
+            "model": self.model,
+            "messages": [{"role": role, "content": content} for role, content in self.messages],
+            "add_generation_prompt": self.add_generation_prompt,
+        }
+        if self.enable_thinking is not None:
+            fields["chat_template_kwargs"] = {"enable_thinking": self.enable_thinking}
+        return fields
 
 
 class TokenizationClient(Protocol):  # pylint: disable=too-few-public-methods
@@ -15,8 +64,14 @@ class TokenizationClient(Protocol):  # pylint: disable=too-few-public-methods
     def post_json(self, path: str, payload: dict[str, Any]) -> Any: ...
 
 
-class TokenCounter(Protocol):
-    """Interface for counting text and message tokens."""
+class CompletionPromptCounter(Protocol):
+    """Measure the prompt used by a completion request."""
+
+    def count_completion_tokens(self, prompt: CompletionPrompt) -> int: ...
+
+
+class TokenCounter(CompletionPromptCounter, Protocol):
+    """Measure completion prompts, message fragments, and text."""
 
     def count_text_tokens(self, text: str) -> int: ...
 
@@ -26,13 +81,15 @@ class TokenCounter(Protocol):
 
 
 class LlamaCppTokenCounter:
-    """Exact token counting via llama.cpp chat template + tokenize endpoints."""
+    """Measure completion prompts and text using the active llama.cpp model."""
 
     def __init__(self, client: TokenizationClient, *, enable_thinking: bool | None = None) -> None:
         self._client = client
         self._enable_thinking = enable_thinking
         self._text_cache: dict[tuple[str, bool], int] = {}
         self._messages_cache: dict[str, int] = {}
+        self._completion_cache: dict[str, int] = {}
+        self._has_completion_counter = True
 
     def count_text_tokens(self, text: str) -> int:
         return self._count_text_tokens(text, add_special=False)
@@ -42,46 +99,72 @@ class LlamaCppTokenCounter:
         if cache_key in self._text_cache:
             return self._text_cache[cache_key]
         response = self._client.post_json(
-            "/tokenize", {"content": text, "with_pieces": False, "add_special": add_special}
+            "/tokenize",
+            {
+                "content": text,
+                "with_pieces": False,
+                "add_special": add_special,
+                "parse_special": True,
+            },
         )
         token_count = self._extract_token_count(response)
         self._text_cache[cache_key] = token_count
         return token_count
 
+    def count_completion_tokens(self, prompt: CompletionPrompt) -> int:
+        fields = prompt.to_request_fields()
+        key = self._cache_key(fields)
+        if key not in self._completion_cache:
+            self._completion_cache[key] = self._request_completion_tokens(fields)
+        return self._completion_cache[key]
+
+    def _request_completion_tokens(self, fields: dict[str, Any]) -> int:
+        if self._has_completion_counter:
+            try:
+                response = self._client.post_json(COMPLETION_INPUT_TOKENS_PATH, fields)
+            except ChatCliError as error:
+                cause = error.__cause__
+                if not isinstance(cause, HTTPError) or cause.code not in {404, 405, 501}:
+                    raise
+                self._has_completion_counter = False
+            else:
+                count = response.get("input_tokens") if isinstance(response, dict) else None
+                if type(count) is int and count >= 0:
+                    return count
+                raise _invalid_response_error(
+                    endpoint=COMPLETION_INPUT_TOKENS_PATH,
+                    response=response,
+                    expectation="a non-negative integer input_tokens",
+                )
+        response = self._client.post_json("/apply-template", fields)
+        return self._count_text_tokens(self._extract_rendered_prompt(response), add_special=True)
+
     def count_message_tokens(
         self, messages: list[dict[str, str]], *, add_generation_prompt: bool
     ) -> int:
-        cache_key = self._messages_cache_key(messages, add_generation_prompt)
+        if add_generation_prompt:
+            return self.count_completion_tokens(
+                CompletionPrompt.from_messages(messages, enable_thinking=self._enable_thinking)
+            )
+        fields: dict[str, Any] = {
+            "messages": messages,
+            "add_generation_prompt": False,
+        }
+        if self._enable_thinking is not None:
+            fields["chat_template_kwargs"] = {"enable_thinking": self._enable_thinking}
+        cache_key = self._cache_key(fields)
         if cache_key in self._messages_cache:
             return self._messages_cache[cache_key]
-        token_count = self._request_message_tokens(messages, add_generation_prompt)
+        response = self._client.post_json("/apply-template", fields)
+        token_count = self._count_text_tokens(
+            self._extract_rendered_prompt(response), add_special=False
+        )
         self._messages_cache[cache_key] = token_count
         return token_count
 
-    def _request_message_tokens(
-        self, messages: list[dict[str, str]], add_generation_prompt: bool
-    ) -> int:
-        payload: dict[str, Any] = {
-            "messages": messages,
-            "add_generation_prompt": add_generation_prompt,
-        }
-        if self._enable_thinking is not None:
-            payload["chat_template_kwargs"] = {"enable_thinking": self._enable_thinking}
-        response = self._client.post_json("/apply-template", payload)
-        return self._count_text_tokens(
-            self._extract_rendered_prompt(response), add_special=add_generation_prompt
-        )
-
     @staticmethod
-    def _messages_cache_key(messages: list[dict[str, str]], add_generation_prompt: bool) -> str:
-        raw = json.dumps(
-            {
-                "messages": messages,
-                "add_generation_prompt": add_generation_prompt,
-            },
-            sort_keys=True,
-            ensure_ascii=True,
-        )
+    def _cache_key(fields: dict[str, Any]) -> str:
+        raw = json.dumps(fields, sort_keys=True, ensure_ascii=True)
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
     @staticmethod

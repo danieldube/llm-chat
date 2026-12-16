@@ -23,6 +23,7 @@ from llm_chat.errors import ChatCliError
 from llm_chat.history import ChatHistoryRepository
 from llm_chat.server import HttpJsonClient
 from llm_chat.thinking import ThinkingResult
+from llm_chat.token_counter import CompletionPrompt
 
 
 class _DeterministicTokenCounter:
@@ -30,6 +31,11 @@ class _DeterministicTokenCounter:
 
     def count_text_tokens(self, text: str) -> int:
         return max(1, len(text) // 4)
+
+    def count_completion_tokens(self, prompt: CompletionPrompt) -> int:
+        return self.count_message_tokens(
+            prompt.to_request_fields()["messages"], add_generation_prompt=True
+        )
 
     def count_message_tokens(
         self, messages: list[dict[str, str]], *, add_generation_prompt: bool
@@ -61,6 +67,375 @@ class _CountingTokenCounter(_DeterministicTokenCounter):
 
 class ChatStreamingTests(unittest.TestCase):
     """Verify streaming terminal behavior for assistant responses."""
+
+    def test_truncated_summary_preserves_history(self) -> None:
+        class Client(HttpJsonClient):
+            def post_json(self, path: str, payload: dict[str, Any]) -> Any:
+                return {"choices": [{"message": {"content": "Partial"}, "finish_reason": "length"}]}
+
+        history = [
+            {"role": "user", "content": "Keep this fact"},
+            {"role": "user", "content": "Now"},
+        ]
+        session = ChatSession(
+            self.assets,
+            self.settings,
+            Client("http://localhost:8080"),
+            initial_messages=history,
+            initial_summary="Prior memory",
+            context_keep_recent_messages=1,
+            token_counter=self.token_counter,
+        )
+
+        with self.assertRaisesRegex(ChatCliError, "summary.*cut off"):
+            session._force_summarize_history()
+
+        self.assertEqual(session._messages, history)
+        self.assertEqual(session._conversation_summary, "Prior memory")
+
+    def test_summary_that_cannot_fit_is_never_sent_or_committed(self) -> None:
+        class Counter(_DeterministicTokenCounter):
+            def count_completion_tokens(self, prompt: CompletionPrompt) -> int:
+                self.assert_complete_input(prompt)
+                return 7025
+
+            @staticmethod
+            def assert_complete_input(prompt: CompletionPrompt) -> None:
+                assert "Prior memory" in prompt.messages[-1][1]
+                assert "Old turn" in prompt.messages[-1][1]
+
+        class Client(HttpJsonClient):
+            def post_json(self, path: str, payload: dict[str, Any]) -> Any:
+                raise AssertionError("The oversized summary must never be sent")
+
+        history = [{"role": "user", "content": "Old turn"}, {"role": "user", "content": "Now"}]
+        session = ChatSession(
+            self.assets,
+            self.settings,
+            Client("http://localhost:8080"),
+            initial_messages=history,
+            initial_summary="Prior memory",
+            context_max_tokens=7000,
+            context_keep_recent_messages=1,
+            token_counter=Counter(),
+        )
+
+        with self.assertRaisesRegex(ChatCliError, "Conversation summary.*26 tokens short"):
+            session._force_summarize_history()
+
+        self.assertEqual(session._messages, history)
+        self.assertEqual(session._conversation_summary, "Prior memory")
+
+    def test_over_budget_continuation_reduces_eligible_history(self) -> None:
+        class Counter(_DeterministicTokenCounter):
+            def count_completion_tokens(self, prompt: CompletionPrompt) -> int:
+                contents = [content for _, content in prompt.messages]
+                if "Old turn" in contents and "Beginning" in contents:
+                    return 7025
+                return super().count_completion_tokens(prompt)
+
+        class Client(HttpJsonClient):
+            def post_json(self, path: str, payload: dict[str, Any]) -> Any:
+                return {
+                    "choices": [{"message": {"content": "New memory"}, "finish_reason": "stop"}]
+                }
+
+            def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any:
+                if payload["messages"][-1]["content"] == "Current turn":
+                    self._last_stream_finish_reason = "length"
+                    yield "Beginning"
+                else:
+                    assert payload["messages"][1]["content"] == "CONVERSATION MEMORY:\nNew memory"
+                    assert payload["messages"][-2]["content"] == "Beginning"
+                    self._last_stream_finish_reason = "stop"
+                    yield " ending."
+
+        session = ChatSession(
+            self.assets,
+            self.settings,
+            Client("http://localhost:8080"),
+            initial_messages=[
+                {"role": "user", "content": "Old turn"},
+                {"role": "user", "content": "Current turn"},
+            ],
+            context_max_tokens=7000,
+            context_keep_recent_messages=1,
+            token_counter=Counter(),
+        )
+
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(session._request_reply(), "Beginning ending.")
+        self.assertEqual(session._conversation_summary, "New memory")
+
+    def test_guided_continuation_recovers_before_validating_reply_shape(self) -> None:
+        beginning = "Action: Nods.\n\nResponse: Beginning"
+        guidance = {"role": "system", "content": "PRIVATE RESPONSE GUIDANCE: Stay brief."}
+
+        class Planner:
+            def plan(self, **_kwargs: Any) -> ThinkingResult:
+                return ThinkingResult("Stay brief.", "", ())
+
+        class Counter(_DeterministicTokenCounter):
+            def count_completion_tokens(self, prompt: CompletionPrompt) -> int:
+                if ("user", "Old turn") in prompt.messages and ("assistant", beginning) in (
+                    prompt.messages
+                ):
+                    return 7025
+                return super().count_completion_tokens(prompt)
+
+        class Client(HttpJsonClient):
+            def post_json(self, path: str, payload: dict[str, Any]) -> Any:
+                return {"choices": [{"message": {"content": "New memory"}}]}
+
+            def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any:
+                messages = payload["messages"]
+                assert guidance in messages
+                if messages[-1] == guidance:
+                    self._last_stream_finish_reason = "length"
+                    yield beginning
+                else:
+                    assert messages[1]["content"] == "CONVERSATION MEMORY:\nNew memory"
+                    assert messages[-2]["content"] == beginning
+                    self._last_stream_finish_reason = "stop"
+                    yield " ending."
+
+        client = Client("http://localhost:8080")
+        session = ChatSession(
+            self.assets,
+            self.settings,
+            client,
+            initial_messages=[
+                {"role": "user", "content": "Old turn"},
+                {"role": "user", "content": "Current turn"},
+            ],
+            context_max_tokens=7000,
+            context_keep_recent_messages=1,
+            token_counter=Counter(),
+            thinking_planner=Planner(),
+        )
+
+        with (
+            patch.object(client, "post_json_stream", wraps=client.post_json_stream) as stream,
+            patch.object(
+                session, "_is_valid_thinking_reply", wraps=session._is_valid_thinking_reply
+            ) as validate,
+            redirect_stdout(io.StringIO()) as stdout,
+        ):
+            reply = session._request_reply()
+
+        self.assertEqual(reply, f"{beginning} ending.")
+        self.assertEqual(stdout.getvalue().count(reply), 1)
+        validate.assert_called_once_with(reply)
+        self.assertEqual(stream.call_count, 2)
+        self.assertEqual(session._conversation_summary, "New memory")
+
+    def test_over_budget_continuation_reports_partial_reply_when_no_history_can_be_reduced(
+        self,
+    ) -> None:
+        class Counter(_DeterministicTokenCounter):
+            def count_completion_tokens(self, prompt: CompletionPrompt) -> int:
+                return 7025 if ("assistant", "Partial") in prompt.messages else 6860
+
+        class Client(HttpJsonClient):
+            def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any:
+                assert all(message["content"] != "Rejected turn" for message in payload["messages"])
+                self._last_stream_finish_reason = "length"
+                yield "Partial"
+
+        session = ChatSession(
+            self.assets,
+            self.settings,
+            Client("http://localhost:8080"),
+            context_max_tokens=7000,
+            token_counter=Counter(),
+        )
+
+        with (
+            patch("builtins.input", side_effect=["Current turn", "Rejected turn", "/quit"]),
+            redirect_stdout(io.StringIO()),
+            redirect_stderr(io.StringIO()) as stderr,
+        ):
+            session.run()
+        self.assertIn("Reply is incomplete", stderr.getvalue())
+        self.assertIn("Turn rejected. Context window is too small", stderr.getvalue())
+        self.assertEqual(
+            session._messages,
+            [
+                {"role": "user", "content": "Current turn"},
+                {"role": "assistant", "content": "Partial"},
+            ],
+        )
+
+    def test_summary_failure_after_partial_reply_keeps_transcript_and_prompt(self) -> None:
+        for user_input in ("Follow-up", "/summarize"):
+            for summary_failure in ("oversized", "truncated"):
+                with self.subTest(user_input=user_input, summary_failure=summary_failure):
+                    self._check_summary_failure_after_partial_reply(user_input, summary_failure)
+
+    def _check_summary_failure_after_partial_reply(
+        self, user_input: str, summary_failure: str
+    ) -> None:
+        class Counter(_DeterministicTokenCounter):
+            def count_completion_tokens(self, prompt: CompletionPrompt) -> int:
+                if prompt.messages[0][1].startswith("You are a precise summarizer"):
+                    return 7025 if summary_failure == "oversized" else 1000
+                if ("user", "Follow-up") in prompt.messages or (
+                    ("assistant", "Partial") in prompt.messages and prompt.messages[-1][0] == "user"
+                ):
+                    return 7025
+                return 1000
+
+        class Client(HttpJsonClient):
+            def post_json(self, path: str, payload: dict[str, Any]) -> Any:
+                assert "Prior memory" in payload["messages"][-1]["content"]
+                return {
+                    "choices": [
+                        {"message": {"content": "Unfinished summary"}, "finish_reason": "length"}
+                    ]
+                }
+
+            def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any:
+                assert payload["messages"][-1]["content"] == "Current turn"
+                self._last_stream_finish_reason = "length"
+                yield "Partial"
+
+        client = Client("http://localhost:8080")
+        older_turn = {"role": "assistant", "content": "Earlier reply"}
+        session = ChatSession(
+            self.assets,
+            self.settings,
+            client,
+            initial_messages=[older_turn],
+            initial_summary="Prior memory",
+            context_max_tokens=7000,
+            context_keep_recent_messages=2,
+            token_counter=Counter(),
+        )
+        with (
+            patch("builtins.input", side_effect=["Current turn", user_input, "/quit"]) as read,
+            patch.object(client, "post_json", wraps=client.post_json) as summarize,
+            redirect_stdout(io.StringIO()),
+            redirect_stderr(io.StringIO()) as stderr,
+        ):
+            session.run()
+
+        self.assertEqual(read.call_count, 3)
+        self.assertEqual(summarize.call_count, int(summary_failure == "truncated"))
+        self.assertIn("Reply is incomplete", stderr.getvalue())
+        self.assertIn(
+            "Summary failed." if user_input == "/summarize" else "Turn rejected.",
+            stderr.getvalue(),
+        )
+        self.assertIn(
+            "26 tokens short" if summary_failure == "oversized" else "cut off before completion",
+            stderr.getvalue(),
+        )
+        hints = (
+            [
+                "Shorten the input or reduce --context-keep-recent-messages",
+                "Raise --context-max-tokens if the server slot has room",
+                "Shorten the system prompt or character profile",
+            ]
+            if summary_failure == "oversized"
+            else [
+                "Try summarizing earlier so the transcript leaves more room for the summary",
+                "Check generated/context-reduction-*.md when verbose mode is enabled",
+            ]
+        )
+        self.assertIn("\n\n" + "".join(f"  {hint}\n" for hint in hints), stderr.getvalue())
+        self.assertEqual(session._conversation_summary, "Prior memory")
+        self.assertEqual(
+            session._messages,
+            [
+                older_turn,
+                {"role": "user", "content": "Current turn"},
+                {"role": "assistant", "content": "Partial"},
+            ],
+        )
+
+    def test_regeneration_summary_failure_keeps_saved_partial_reply(self) -> None:
+        class Counter(_DeterministicTokenCounter):
+            def count_completion_tokens(self, prompt: CompletionPrompt) -> int:
+                if prompt.messages[0][1].startswith("You are a precise summarizer") or (
+                    ("user", "Old turn") in prompt.messages
+                ):
+                    return 7025
+                return 1000
+
+        history = [
+            {"role": "user", "content": "Old turn"},
+            {"role": "assistant", "content": "Old reply"},
+            {"role": "user", "content": "Current turn"},
+            {"role": "assistant", "content": "Partial"},
+        ]
+        client = HttpJsonClient("http://localhost:8080")
+        session = ChatSession(
+            self.assets,
+            self.settings,
+            client,
+            initial_messages=history,
+            initial_summary="Prior memory",
+            context_max_tokens=7000,
+            context_keep_recent_messages=2,
+            token_counter=Counter(),
+        )
+        with (
+            patch("builtins.input", side_effect=["/", "/quit"]) as read,
+            patch.object(client, "post_json") as summarize,
+            redirect_stdout(io.StringIO()),
+            redirect_stderr(io.StringIO()) as stderr,
+        ):
+            session.run()
+
+        self.assertEqual(read.call_count, 2)
+        summarize.assert_not_called()
+        self.assertIn("Regeneration failed. Conversation summary has no room", stderr.getvalue())
+        self.assertIn(
+            "\n  Shorten the input or reduce --context-keep-recent-messages\n"
+            "  Raise --context-max-tokens if the server slot has room\n",
+            stderr.getvalue(),
+        )
+        self.assertEqual(session._messages, history)
+        self.assertEqual(session._conversation_summary, "Prior memory")
+
+    def test_completion_count_triggers_reduction_before_first_reply(self) -> None:
+        class NearLimitCounter(_DeterministicTokenCounter):
+            def count_message_tokens(
+                self, messages: list[dict[str, str]], *, add_generation_prompt: bool
+            ) -> int:
+                if {"role": "user", "content": "Old turn"} in messages and len(messages) == 11:
+                    return 7025 if add_generation_prompt else 6995
+                return super().count_message_tokens(
+                    messages, add_generation_prompt=add_generation_prompt
+                )
+
+        class Client(HttpJsonClient):
+            def post_json(self, path: str, payload: dict[str, Any]) -> Any:
+                return {"choices": [{"message": {"content": "Updated memory"}}]}
+
+            def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any:
+                assert payload["messages"][1]["content"] == "CONVERSATION MEMORY:\nUpdated memory"
+                yield "Reply"
+
+        session = ChatSession(
+            self.assets,
+            self.settings,
+            Client("http://localhost:8080"),
+            initial_messages=[{"role": "user", "content": "Old turn"}]
+            + [
+                {"role": "assistant" if index % 2 == 0 else "user", "content": "Recent turn"}
+                for index in range(7)
+            ],
+            context_max_tokens=7000,
+            token_counter=NearLimitCounter(),
+        )
+        with (
+            patch("builtins.input", side_effect=["New turn", "/quit"]),
+            redirect_stdout(io.StringIO()),
+        ):
+            session.run()
+        self.assertEqual(len(session._messages), 9)
+        self.assertEqual(session._messages[-1], {"role": "assistant", "content": "Reply"})
 
     def test_completion_budget_caps_stream_fallback_and_blocks_oversized_continuation(
         self,
@@ -1390,26 +1765,20 @@ class ChatSessionHelperTests(unittest.TestCase):
             },
         )
 
-    def test_ensure_system_prompt_fits_context_window_raises_error(self) -> None:
-        self.session._messages = [
-            {"role": "user", "content": "first"},
-            {"role": "assistant", "content": "second"},
-        ]
-        self.session._context_max_tokens = 10
+    def test_full_request_fit_ignores_standalone_system_token_estimate(self) -> None:
+        class NonAdditiveCounter(_DeterministicTokenCounter):
+            def count_message_tokens(
+                self, messages: list[dict[str, str]], *, add_generation_prompt: bool
+            ) -> int:
+                return 120 if len(messages) == 1 else 40
 
-        with self.assertRaises(ChatCliError) as ctx:
-            self.session._ensure_system_prompt_fits_context_window(
-                available_tokens_after_system=0,
-                system_tokens=12,
-            )
+        self.session._context_max_tokens = 100
+        self.session._token_counter = NonAdditiveCounter()
+        self.session._messages = [{"role": "user", "content": "Hello"}]
 
-        self.assertIn("Context window is too small", ctx.exception.message)
+        messages = self.session._build_request_messages(self.assets.combined_system_message)
 
-    def test_ensure_system_prompt_fits_context_window_returns_when_budget_positive(self) -> None:
-        self.session._ensure_system_prompt_fits_context_window(
-            available_tokens_after_system=10,
-            system_tokens=2,
-        )
+        self.assertEqual(messages[-1], self.session._messages[0])
 
     def test_full_history_request_messages_returns_copy(self) -> None:
         self.session._messages = [
@@ -1463,6 +1832,11 @@ class ChatSessionHelperTests(unittest.TestCase):
         class NonAdditiveTemplateCounter:
             def count_text_tokens(self, text: str) -> int:
                 return len(text.split())
+
+            def count_completion_tokens(self, prompt: CompletionPrompt) -> int:
+                return self.count_message_tokens(
+                    prompt.to_request_fields()["messages"], add_generation_prompt=True
+                )
 
             def count_message_tokens(
                 self, messages: list[dict[str, str]], *, add_generation_prompt: bool
@@ -1583,13 +1957,7 @@ class ChatSessionHelperTests(unittest.TestCase):
             {"role": "user", "content": "Final question"},
         ]
 
-        forced_recent = [session._messages[-1]]
-        with patch.object(
-            session,
-            "_select_recent_messages_with_debug",
-            return_value=forced_recent,
-        ):
-            messages = session._build_request_messages(session._assets.combined_system_message)
+        messages = session._build_request_messages(session._assets.combined_system_message)
 
         self.assertGreaterEqual(len(messages), 2)
         self.assertEqual(messages[0]["role"], "system")
@@ -1622,10 +1990,13 @@ class ChatSessionHelperTests(unittest.TestCase):
             {"role": "user", "content": "Final question"},
         ]
 
+        previous_messages = list(session._messages)
         with self.assertRaises(ChatCliError) as ctx:
             session._build_request_messages(session._assets.combined_system_message)
 
         self.assertIn("required chat state", ctx.exception.message)
+        self.assertEqual(session._messages, previous_messages)
+        self.assertEqual(session._conversation_summary, "")
 
     def test_build_request_messages_with_reducer_updates_context_status(self) -> None:
         class MockClient(HttpJsonClient):
@@ -1678,13 +2049,7 @@ class ChatSessionHelperTests(unittest.TestCase):
             {"role": "user", "content": "Final question"},
         ]
 
-        forced_recent = [session._messages[-1]]
-        with patch.object(
-            session,
-            "_select_recent_messages_with_debug",
-            return_value=forced_recent,
-        ):
-            messages = session._build_request_messages(session._assets.combined_system_message)
+        messages = session._build_request_messages(session._assets.combined_system_message)
 
         self.assertGreaterEqual(len(messages), 2)
         self.assertEqual(status_bar.updates, ["Context> compressing conversation"])

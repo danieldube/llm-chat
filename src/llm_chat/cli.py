@@ -706,14 +706,7 @@ def entrypoint() -> int:
     try:
         return run()
     except ChatCliError as error:
-        # Print formatted error message with hints
-        print(f"\nerror: {error.message}", file=sys.stderr)
-        if error.hints:
-            print("", file=sys.stderr)
-            for hint in error.hints:
-                print(f"  {hint}", file=sys.stderr)
-        if error.log_path:
-            print(f"\nFor more details, check: {error.log_path}", file=sys.stderr)
+        print(error.format_for_display(prefix="\nerror: "), file=sys.stderr)
         return 1
     except KeyboardInterrupt:
         print("\n\nInterrupted by user", file=sys.stderr)

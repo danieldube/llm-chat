@@ -21,7 +21,12 @@ from pathlib import Path
 from typing import Any, Protocol, cast
 
 from llm_chat.assets import GenerationSettings, RoleplayAssets
-from llm_chat.completion import DEFAULT_STOP_SEQUENCES, CompletionEngine
+from llm_chat.completion import (
+    DEFAULT_STOP_SEQUENCES,
+    CompletionAdmission,
+    CompletionCapacity,
+    CompletionEngine,
+)
 from llm_chat.context import (
     ContextReducer,
     TokenBudgetDecision,
@@ -34,7 +39,7 @@ from llm_chat.memory import MemoryRepository
 from llm_chat.status import ChatStatusBar
 from llm_chat.thinking import ThinkingMemory, ThinkingPlanner
 from llm_chat.timing import StepTimingLogger
-from llm_chat.token_counter import LlamaCppTokenCounter, TokenCounter
+from llm_chat.token_counter import CompletionPrompt, LlamaCppTokenCounter, TokenCounter
 
 
 class ChatClient(Protocol):
@@ -64,6 +69,10 @@ _TRAILING_RULE_COMMENTARY = re.compile(
 REPAIR_TEMPERATURE = 0.2
 
 MessageSnapshot = tuple[tuple[str, str], ...]
+
+
+class _ChatContextError(ChatCliError):
+    """The required chat context could not be prepared."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,11 +135,10 @@ class ChatSession:
             token_counter=self._token_counter,
         )
         self._conversation_summary = initial_summary.strip()
-        self._slot_id = slot_id
         self._completion_engine = CompletionEngine(
             self._client,
             self._generation_settings,
-            slot_id=self._slot_id,
+            slot_id=slot_id,
             stop_sequences=CHAT_COMPLETION_STOP_SEQUENCES,
         )
         self._verbose = verbose
@@ -218,19 +226,34 @@ class ChatSession:
                     continue
                 if user_input == SUMMARIZE_COMMAND:
                     self._discard_background_maintenance()
-                    self._force_summarize_history()
+                    try:
+                        self._force_summarize_history()
+                    except _ChatContextError as error:
+                        print(error.format_for_display(prefix="Summary failed. "), file=sys.stderr)
+                        continue
                     needs_full_render = True
                     continue
                 if user_input == REGENERATE_LAST_COMMAND:
                     self._discard_background_maintenance()
-                    self._regenerate_last_reply()
+                    try:
+                        self._regenerate_last_reply()
+                    except _ChatContextError as error:
+                        print(
+                            error.format_for_display(prefix="Regeneration failed. "),
+                            file=sys.stderr,
+                        )
                     continue
 
                 self._finish_background_maintenance(apply=True)
                 self._messages.append({"role": "user", "content": user_input})
                 self._debug(f"User turn: {user_input}")
                 print()
-                assistant_reply = self._request_reply()
+                try:
+                    assistant_reply = self._request_reply()
+                except _ChatContextError as error:
+                    self._messages.pop()
+                    print(error.format_for_display(prefix="Turn rejected. "), file=sys.stderr)
+                    continue
                 self._messages.append({"role": "assistant", "content": assistant_reply})
                 if self._last_strategy:
                     self._strategy_ledger.append(self._last_strategy)
@@ -310,8 +333,7 @@ class ChatSession:
             maintenance_error = errors[0]
             if isinstance(maintenance_error, ChatCliError):
                 self._debug(
-                    "Background private-thinking maintenance skipped: "
-                    f"{maintenance_error.message}"
+                    f"Background private-thinking maintenance skipped: {maintenance_error.message}"
                 )
                 return
             raise ChatCliError(
@@ -393,9 +415,8 @@ class ChatSession:
                         used_thinking = True
                     finally:
                         self._status_bar.clear("Thinking")
-                visible_history = history_messages
                 history_messages, payload = self._build_generation_payload(
-                    system_message, visible_history
+                    system_message, history_messages
                 )
 
             buffered_reply = used_thinking
@@ -433,7 +454,7 @@ class ChatSession:
                     self._last_strategy = ""
                     direct_history, direct_payload = self._build_generation_payload(
                         system_message,
-                        visible_history,
+                        self._request_messages_with_summary(self._messages),
                         include_private_guidance=False,
                     )
                     reply, finish_reason = self._stream_reply(direct_payload, render=True)
@@ -513,22 +534,14 @@ class ChatSession:
         full_prompt_messages = [{"role": "system", "content": system_message}, *history_messages]
         self._print_request_context(full_prompt_messages)
         self._debug_request_history(full_prompt_messages, history_messages)
-        payload: dict[str, object] = {
-            "model": "local",
-            "stream": True,
-            "messages": full_prompt_messages,
-            **self._generation_request_options(),
-        }
-        if self._slot_id is not None:
-            payload["id_slot"] = self._slot_id
+        payload = self._completion_engine.build_payload(
+            self._completion_prompt(full_prompt_messages)
+        )
         return history_messages, payload
 
-    def _generation_request_options(self) -> dict[str, object]:
-        """Return OpenAI-compatible generation options for llama.cpp chat completions."""
-        return {
-            **self._completion_engine.generation_request_options(),
-            "chat_template_kwargs": {"enable_thinking": False},
-        }
+    @staticmethod
+    def _completion_prompt(messages: list[dict[str, str]]) -> CompletionPrompt:
+        return CompletionPrompt.from_messages(messages, enable_thinking=False)
 
     def _debug_request_history(
         self,
@@ -539,8 +552,8 @@ class ChatSession:
         if self._debug_log_path is None:
             return
         if self._verbose:
-            prompt_tokens = self._token_counter.count_message_tokens(
-                full_prompt_messages, add_generation_prompt=True
+            prompt_tokens = self._token_counter.count_completion_tokens(
+                self._completion_prompt(full_prompt_messages)
             )
             self._log_token_count(prompt_tokens, full_prompt_messages)
         raw_history_tokens = self._messages_token_cost(self._messages)
@@ -557,21 +570,28 @@ class ChatSession:
             f"compression_ratio={compression_ratio:.2f}"
         )
 
-    def _bound_completion_payload(self, payload: dict[str, object]) -> dict[str, object]:
+    def _bound_completion_payload(
+        self,
+        payload: dict[str, object],
+        *,
+        request_name: str,
+        capacity: CompletionCapacity | None = None,
+    ) -> dict[str, object]:
         """Fit a chat completion's final prompt and output into the available context."""
         limit = self._context_max_tokens
         if limit is None and self._debug_log_path is None:
             return payload
-        messages = cast(list[dict[str, str]], payload["messages"])
-        prompt_tokens = self._token_counter.count_message_tokens(
-            messages, add_generation_prompt=True
-        )
+        prompt = CompletionPrompt.from_request_fields(payload)
         requested = cast(int, payload["max_tokens"])
-        allowed = requested if limit is None else min(requested, limit - prompt_tokens)
-        if allowed <= 0:
+        if capacity is None:
+            capacity = self._completion_capacity(payload)
+        prompt_tokens = capacity.prompt_tokens
+        allowed = capacity.output_tokens
+        if not capacity.admitted:
             raise ChatCliError(
-                f"Chat completion has no room for output: {prompt_tokens} prompt tokens "
-                f"with a {limit}-token context limit",
+                f"{request_name} has no room for output: "
+                f"{prompt_tokens} prompt tokens with a {limit}-token context limit "
+                f"({capacity.shortfall} tokens short)",
                 hints=[
                     "Shorten the input or reduce --context-keep-recent-messages",
                     "Raise --context-max-tokens if the server slot has room",
@@ -579,12 +599,19 @@ class ChatSession:
                 ],
             )
         self._debug(
-            "Request envelope: "
-            f"message_count={len(messages)}, total_prompt_tokens={prompt_tokens}, "
+            f"Request envelope: request={request_name}, "
+            f"message_count={len(prompt.messages)}, total_prompt_tokens={prompt_tokens}, "
             f"requested_max_tokens={requested}, generation_max_tokens={allowed}, "
             f"estimated_total_tokens={prompt_tokens + allowed}, context_limit={limit}"
         )
         return {**payload, "max_tokens": allowed}
+
+    def _completion_capacity(self, payload: dict[str, object]) -> CompletionCapacity:
+        return CompletionAdmission(self._token_counter).evaluate(
+            CompletionPrompt.from_request_fields(payload),
+            context_limit=self._context_max_tokens,
+            requested_output=cast(int, payload["max_tokens"]),
+        )
 
     def _log_token_count(
         self,
@@ -656,11 +683,32 @@ class ChatSession:
                 history_messages=history_messages,
                 reply_so_far=reply,
             )
+            capacity = (
+                self._completion_capacity(continuation_payload)
+                if self._context_max_tokens is not None
+                else None
+            )
+            if capacity is not None and not capacity.admitted:
+                # The rolling summary and live turns precede any guidance or repair prompt.
+                request_suffix = history_messages[1 + len(self._messages) :]
+                recovered = self._recover_continuation(system_message, reply, request_suffix)
+                if recovered is not None:
+                    recovered_history, continuation_payload, capacity = recovered
+                    history_messages[:] = recovered_history
+                elif render:
+                    print(
+                        "Reply is incomplete. The continuation cannot fit in the chat context.",
+                        file=sys.stderr,
+                    )
+                    return reply, finish_reason
             with self._step_timing.step(
                 f"request_reply.continuation_generation.{continuation_count}"
             ):
                 continuation_reply, finish_reason = self._stream_reply(
-                    continuation_payload, render=render
+                    continuation_payload,
+                    render=render,
+                    request_name="Reply continuation",
+                    capacity=capacity,
                 )
             if not continuation_reply:
                 break
@@ -675,6 +723,32 @@ class ChatSession:
                 ],
             )
         return reply, finish_reason
+
+    def _recover_continuation(
+        self, system_message: str, reply: str, request_suffix: list[dict[str, str]]
+    ) -> tuple[list[dict[str, str]], dict[str, object], CompletionCapacity] | None:
+        """Try to fit a continuation by summarizing eligible older turns."""
+        if len(self._messages) <= self._context_keep_recent_messages:
+            return None
+        try:
+            summary, recent = self._propose_history_reduction(system_message)
+            history = self._validate_required_context_state(
+                system_message=system_message, request_history=recent, summary_text=summary
+            )
+        except ChatCliError as error:
+            self._debug(f"Reply continuation could not reduce history: {error.message}")
+            return None
+        history.extend(request_suffix)
+        payload = self._build_continuation_payload(
+            system_message=system_message, history_messages=history, reply_so_far=reply
+        )
+        capacity = self._completion_capacity(payload)
+        if not capacity.admitted:
+            return None
+
+        self._conversation_summary = summary
+        self._messages = recent
+        return history, payload, capacity
 
     def _ensure_thinking_reply_shape(
         self,
@@ -699,15 +773,12 @@ class ChatSession:
                 ),
             },
         ]
-        payload = {
-            "model": "local",
-            "stream": True,
-            "messages": [{"role": "system", "content": system_message}, *repair_history],
-            **self._generation_request_options(),
-            "temperature": min(self._generation_settings.temperature, REPAIR_TEMPERATURE),
-        }
-        if self._slot_id is not None:
-            payload["id_slot"] = self._slot_id
+        payload = self._completion_engine.build_payload(
+            self._completion_prompt(
+                [{"role": "system", "content": system_message}, *repair_history]
+            )
+        )
+        payload["temperature"] = min(self._generation_settings.temperature, REPAIR_TEMPERATURE)
         try:
             repaired, finish_reason = self._stream_reply(payload, render=False)
             repaired, _ = self._continue_reply_if_needed(
@@ -780,13 +851,11 @@ class ChatSession:
             {"role": "assistant", "content": reply_so_far},
             {"role": "user", "content": continuation_prompt},
         ]
-        return {
-            "model": "local",
-            "stream": True,
-            "messages": [{"role": "system", "content": system_message}, *continuation_messages],
-            **({"id_slot": self._slot_id} if self._slot_id is not None else {}),
-            **self._generation_request_options(),
-        }
+        return self._completion_engine.build_payload(
+            self._completion_prompt(
+                [{"role": "system", "content": system_message}, *continuation_messages]
+            )
+        )
 
     def _append_reply_segment(self, base: str, segment: str) -> str:
         """Append a continuation segment while avoiding accidental word concatenation."""
@@ -841,23 +910,13 @@ class ChatSession:
         if self._context_max_tokens is None:
             return self._request_messages_with_summary(self._full_history_request_messages())
 
-        system_tokens = self._prompt_token_cost(system_message, [])
-        available_tokens_after_system = self._context_max_tokens - system_tokens
-        self._debug_context_assembly(
-            system_message=system_message,
-            system_tokens=system_tokens,
-            available_tokens_after_system=available_tokens_after_system,
-        )
-        self._ensure_system_prompt_fits_context_window(
-            available_tokens_after_system=available_tokens_after_system,
-            system_tokens=system_tokens,
-        )
-
-        selected_recent = self._select_recent_messages_with_debug(system_message)
         snapshot = self._build_token_budget_snapshot(
             system_message=system_message,
             request_history=self._messages,
         )
+        if self._debug_log_path is not None:
+            self._debug_context_assembly(snapshot)
+            self._select_recent_messages_with_debug(system_message)
         decision = self._token_budget_policy.evaluate(snapshot)
         self._log_token_budget_decision(phase="request", snapshot=snapshot, decision=decision)
 
@@ -876,7 +935,7 @@ class ChatSession:
             )
             return self._validate_required_context_state(
                 system_message=system_message,
-                request_history=selected_recent,
+                request_history=self._messages,
             )
 
         return self._build_request_messages_with_reducer(
@@ -896,11 +955,9 @@ class ChatSession:
 
         keep_count = min(self._context_keep_recent_messages, len(self._messages))
         required_recent_turns = self._messages[-keep_count:] if keep_count else []
-        summary_text = self._conversation_summary.strip() or "(summary pending)"
         snapshot = self._build_token_budget_snapshot(
             system_message=self._assets.combined_system_message,
             request_history=required_recent_turns,
-            summary_text=summary_text,
         )
         decision = self._token_budget_policy.evaluate(snapshot)
         self._log_token_budget_decision(
@@ -909,14 +966,7 @@ class ChatSession:
             decision=decision,
         )
 
-        required_tokens = self._token_counter.count_message_tokens(
-            [
-                {"role": "system", "content": self._assets.combined_system_message},
-                self._build_summary_message(summary_text),
-                *required_recent_turns,
-            ],
-            add_generation_prompt=True,
-        )
+        required_tokens = snapshot.total_tokens
         self._debug(
             "Startup context budget preflight: "
             f"required_tokens={required_tokens}, max_tokens={self._context_max_tokens}, "
@@ -941,22 +991,15 @@ class ChatSession:
             ],
         )
 
-    def _debug_context_assembly(
-        self,
-        *,
-        system_message: str,
-        system_tokens: int,
-        available_tokens_after_system: int,
-    ) -> None:
-        """Write context sizing inputs before selecting messages for the request window."""
-        total_history_messages = len(self._messages)
-        total_history_tokens = self._prompt_token_cost(system_message, self._messages)
+    def _debug_context_assembly(self, snapshot: TokenBudgetSnapshot) -> None:
+        """Report exact prompt size alongside component estimates."""
         self._debug(
             "Context assembly: "
-            f"context_max_tokens={self._context_max_tokens}, system_tokens={system_tokens}, "
-            f"available_tokens_after_system={available_tokens_after_system}, "
-            f"history_messages={total_history_messages}, "
-            f"history_tokens={total_history_tokens}, "
+            f"context_max_tokens={snapshot.context_max_tokens}, "
+            f"prompt_tokens={snapshot.total_tokens}, "
+            f"system_token_estimate={snapshot.system_and_character_tokens}, "
+            f"history_messages={len(self._messages)}, "
+            f"history_token_estimate={snapshot.history_tokens}, "
             f"keep_recent={self._context_keep_recent_messages}"
         )
 
@@ -965,7 +1008,6 @@ class ChatSession:
         *,
         system_message: str,
         request_history: list[dict[str, str]],
-        summary_text: str | None = None,
     ) -> TokenBudgetSnapshot:
         """Build measured token snapshot consumed by TokenBudgetPolicy."""
         if self._context_max_tokens is None:
@@ -976,9 +1018,7 @@ class ChatSession:
         system_and_character_tokens = self._message_token_cost(
             {"role": "system", "content": system_message}
         )
-        resolved_summary = (
-            self._conversation_summary.strip() if summary_text is None else summary_text.strip()
-        )
+        resolved_summary = self._conversation_summary.strip()
         summary_tokens = (
             self._message_token_cost(self._build_summary_message(resolved_summary))
             if resolved_summary
@@ -987,7 +1027,7 @@ class ChatSession:
         history_tokens = self._messages_token_cost(request_history)
         prompt_tokens = self._prompt_token_cost(
             system_message,
-            [self._build_summary_message(resolved_summary), *request_history],
+            self._request_messages_with_summary(request_history),
         )
         return TokenBudgetSnapshot(
             context_max_tokens=self._context_max_tokens,
@@ -1020,7 +1060,7 @@ class ChatSession:
             f"overflow_tokens={decision.overflow_tokens}"
         )
 
-    def _select_recent_messages_with_debug(self, system_message: str) -> list[dict[str, str]]:
+    def _select_recent_messages_with_debug(self, system_message: str) -> None:
         """Select recent messages and log resulting token/budget counters."""
         selected_recent, selected_recent_tokens, remaining_budget, cut_index = (
             self._select_recent_messages(system_message)
@@ -1030,7 +1070,6 @@ class ChatSession:
             f"selected_messages={len(selected_recent)}, selected_tokens={selected_recent_tokens}, "
             f"cut_index={cut_index}, remaining_budget={remaining_budget}"
         )
-        return selected_recent
 
     def _build_request_messages_with_reducer(
         self,
@@ -1041,22 +1080,40 @@ class ChatSession:
         """Use ContextReducer to build rolling summary and reduced request history."""
         older_messages_count = max(0, len(self._messages) - self._context_keep_recent_messages)
         old_summary = self._conversation_summary
+        summary_text, reduced_history = self._propose_history_reduction(system_message)
+        required_state_messages = self._validate_required_context_state(
+            system_message=system_message,
+            request_history=reduced_history,
+            summary_text=summary_text,
+        )
+        required_tokens = self._prompt_token_cost(system_message, required_state_messages)
+        self._conversation_summary = summary_text
+        self._messages = reduced_history
+        self._debug(
+            "Context compression applied: "
+            f"older_messages={older_messages_count}, "
+            f"reduced_history_messages={len(reduced_history)}, "
+            f"summary_updated={summary_text != old_summary}, summary_included=True, "
+            f"threshold_tokens={decision.threshold_tokens}, "
+            f"final_tokens={required_tokens}"
+        )
+        return required_state_messages
+
+    def _propose_history_reduction(self, system_message: str) -> tuple[str, list[dict[str, str]]]:
         self._status_bar.update("Context> compressing conversation")
         try:
             new_summary, reduced_history = self._context_reducer.reduce(
                 system_prompt=system_message,
                 character_profile=self._assets.character_profile,
-                prior_conversation_summary=old_summary,
+                prior_conversation_summary=self._conversation_summary,
                 chat_history=self._messages,
                 summarizer_or_context_limit=self._summarize_context_with_llm,
             )
         finally:
             self._status_bar.clear("Context")
-        self._conversation_summary = new_summary
-
         summary_text = new_summary.strip()
         if not summary_text:
-            raise ChatCliError(
+            raise _ChatContextError(
                 "Context summary is required but was empty after reduction",
                 hints=[
                     (
@@ -1069,45 +1126,32 @@ class ChatSession:
                 ],
             )
 
-        # Drop summarized turns from active history so they are not re-sent in future requests.
-        self._messages = list(reduced_history)
-        required_state_messages = self._validate_required_context_state(
-            system_message=system_message,
-            request_history=self._messages,
-        )
-        required_tokens = self._prompt_token_cost(system_message, required_state_messages)
-
-        self._debug(
-            "Context compression applied: "
-            f"older_messages={older_messages_count}, "
-            f"reduced_history_messages={len(reduced_history)}, "
-            f"summary_updated={new_summary != old_summary}, summary_included=True, "
-            f"threshold_tokens={decision.threshold_tokens}, "
-            f"final_tokens={required_tokens}"
-        )
-        return required_state_messages
+        return summary_text, reduced_history
 
     def _request_messages_with_summary(
-        self, request_history: list[dict[str, str]]
+        self, request_history: list[dict[str, str]], *, summary_text: str | None = None
     ) -> list[dict[str, str]]:
         """Inject rolling summary block as the first request message."""
-        summary_text = self._conversation_summary.strip()
-        return [self._build_summary_message(summary_text), *list(request_history)]
+        summary = self._conversation_summary if summary_text is None else summary_text
+        return [self._build_summary_message(summary), *request_history]
 
     def _validate_required_context_state(
         self,
         *,
         system_message: str,
         request_history: list[dict[str, str]],
+        summary_text: str | None = None,
     ) -> list[dict[str, str]]:
         """Build request messages with summary and enforce required-state fit in bounded mode."""
-        required_state_messages = self._request_messages_with_summary(request_history)
+        required_state_messages = self._request_messages_with_summary(
+            request_history, summary_text=summary_text
+        )
         context_max_tokens = self._context_max_tokens
         if context_max_tokens is None:
             return required_state_messages
 
         required_tokens = self._prompt_token_cost(system_message, required_state_messages)
-        if required_tokens <= context_max_tokens:
+        if required_tokens < context_max_tokens:
             return required_state_messages
 
         self._debug(
@@ -1115,7 +1159,7 @@ class ChatSession:
             f"(required_tokens={required_tokens}, max_tokens={context_max_tokens}, "
             f"required_recent_messages={len(request_history)})"
         )
-        raise ChatCliError(
+        raise _ChatContextError(
             (
                 "Context window is too small for required chat state "
                 "(system prompt, summary, and recent turns)"
@@ -1123,7 +1167,8 @@ class ChatSession:
             hints=[
                 (
                     "Increase --context-max-tokens to at least "
-                    f"{required_tokens} (current: {context_max_tokens})"
+                    f"{required_tokens + 1} to leave room for output "
+                    f"(current: {context_max_tokens})"
                 ),
                 (
                     "Or lower --context-keep-recent-messages to reduce required recent turns "
@@ -1159,7 +1204,7 @@ class ChatSession:
 
         summary_text = new_summary.strip()
         if not summary_text:
-            raise ChatCliError(
+            raise _ChatContextError(
                 "Context summary is required but was empty after manual summarization",
                 hints=[
                     "Retry /summarize; summary generation may have produced empty output",
@@ -1171,6 +1216,11 @@ class ChatSession:
                 ],
             )
 
+        self._validate_required_context_state(
+            system_message=self._assets.combined_system_message,
+            request_history=reduced_history,
+            summary_text=summary_text,
+        )
         self._conversation_summary = summary_text
         self._messages = list(reduced_history)
         self._persist_history()
@@ -1187,32 +1237,6 @@ class ChatSession:
             f"kept {len(reduced_history)} recent messages."
         )
 
-    def _ensure_system_prompt_fits_context_window(
-        self, *, available_tokens_after_system: int, system_tokens: int
-    ) -> None:
-        """Raise when system prompt alone exceeds configured context window."""
-        if available_tokens_after_system > 0:
-            return
-        self._debug(
-            "Context budget too small after system prompt; "
-            f"system_tokens={system_tokens}, max_tokens={self._context_max_tokens}; "
-            "aborting chat request"
-        )
-        raise ChatCliError(
-            "Context window is too small for the configured system prompt",
-            hints=[
-                (
-                    "Increase --context-max-tokens above "
-                    f"{system_tokens} (current: {self._context_max_tokens})"
-                ),
-                "Or shorten roleplay/system_prompt.txt and roleplay/character_profile.txt",
-                (
-                    "If --verbose is enabled, inspect "
-                    "generated/count-tokens-*.md for exact token counts"
-                ),
-            ],
-        )
-
     @staticmethod
     def _build_summary_message(summary_text: str) -> dict[str, str]:
         """Create the synthetic system summary message injected into request context."""
@@ -1226,30 +1250,27 @@ class ChatSession:
 
     def _summarize_context_with_llm(self, prompt: str) -> str:
         """Ask the model to update rolling conversation summary from reduced turns."""
-        payload: dict[str, object] = {
-            "model": "local",
-            "stream": False,
-            "messages": [
+        completion_prompt = self._completion_prompt(
+            [
                 {
                     "role": "system",
                     "content": "You are a precise summarizer for roleplay chat transcripts.",
                 },
                 {"role": "user", "content": prompt},
-            ],
-            **self._generation_request_options(),
-            "temperature": 0.2,
-        }
-        if self._slot_id is not None:
-            payload["id_slot"] = self._slot_id
+            ]
+        )
+        payload = self._completion_engine.build_payload(completion_prompt, stream=False)
+        payload["temperature"] = 0.2
 
-        payload = self._bound_completion_payload(payload)
+        try:
+            payload = self._bound_completion_payload(payload, request_name="Conversation summary")
+        except ChatCliError as error:
+            raise _ChatContextError(error.message, error.hints, error.log_path) from error
         try:
             response = self._client.post_json("/v1/chat/completions", payload)
             choice = response["choices"][0]
             content = self._strip_trailing_stop_sequences(str(choice["message"]["content"]))
-            self._write_context_reduction_debug(prompt=prompt, llm_result=content)
-            if content:
-                return content
+            finish_reason = choice.get("finish_reason")
         # Custom test/runtime clients can return arbitrary objects; normalize every
         # malformed response into the same actionable domain error.
         except Exception as error:  # pylint: disable=broad-exception-caught
@@ -1261,8 +1282,22 @@ class ChatSession:
             self._debug(f"Context summary request failed; using fallback summary ({error})")
             return ""
 
-        self._debug("Context summary request returned empty content; using fallback summary")
-        return ""
+        if finish_reason == "length":
+            truncated = _ChatContextError(
+                "Conversation summary was cut off before completion",
+                hints=[
+                    "Try summarizing earlier so the transcript leaves more room for the summary",
+                    "Check generated/context-reduction-*.md when verbose mode is enabled",
+                ],
+            )
+            self._write_context_reduction_debug(
+                prompt=prompt, llm_result=content, error_message=truncated.message
+            )
+            raise truncated
+        self._write_context_reduction_debug(prompt=prompt, llm_result=content)
+        if not content:
+            self._debug("Context summary request returned empty content; using fallback summary")
+        return content
 
     def _write_context_reduction_debug(
         self,
@@ -1317,17 +1352,21 @@ class ChatSession:
         """Select newest messages quickly, then validate exact fit near the budget boundary."""
         if self._context_max_tokens is None:
             selected = list(self._messages)
-            used_tokens = self._prompt_token_cost(system_message, selected)
+            used_tokens = self._prompt_token_cost(
+                system_message, self._request_messages_with_summary(selected)
+            )
             return selected, used_tokens, 0, 0
         if not self._messages:
-            used_tokens = self._prompt_token_cost(system_message, [])
+            used_tokens = self._prompt_token_cost(
+                system_message, self._request_messages_with_summary([])
+            )
             return [], used_tokens, max(0, self._context_max_tokens - used_tokens), 0
 
         total_messages = len(self._messages)
         forced_keep = min(self._context_keep_recent_messages, total_messages)
         cutoff = total_messages - forced_keep
         selected = list(self._messages[cutoff:])
-        system_tokens = self._prompt_token_cost(system_message, [])
+        system_tokens = self._message_token_cost({"role": "system", "content": system_message})
         estimated_selected_tokens = system_tokens + self._estimated_messages_token_cost(selected)
         cut_index = cutoff
 
@@ -1373,21 +1412,27 @@ class ChatSession:
         cutoff: int,
     ) -> tuple[list[dict[str, str]], int, int]:
         """Reconcile estimated selection against exact prompt counts near the budget boundary."""
-        exact_tokens = self._prompt_token_cost(system_message, selected)
+        exact_tokens = self._prompt_token_cost(
+            system_message, self._request_messages_with_summary(selected)
+        )
         context_max_tokens = self._context_max_tokens
         if context_max_tokens is None:
             return selected, exact_tokens, cut_index
 
-        while exact_tokens > context_max_tokens and cut_index < cutoff:
+        while exact_tokens >= context_max_tokens and cut_index < cutoff:
             selected = selected[1:]
             cut_index += 1
-            exact_tokens = self._prompt_token_cost(system_message, selected)
+            exact_tokens = self._prompt_token_cost(
+                system_message, self._request_messages_with_summary(selected)
+            )
 
         while cut_index > 0:
             candidate = self._messages[cut_index - 1]
             candidate_selected = [candidate, *selected]
-            candidate_tokens = self._prompt_token_cost(system_message, candidate_selected)
-            if candidate_tokens > context_max_tokens:
+            candidate_tokens = self._prompt_token_cost(
+                system_message, self._request_messages_with_summary(candidate_selected)
+            )
+            if candidate_tokens >= context_max_tokens:
                 break
             selected = candidate_selected
             exact_tokens = candidate_tokens
@@ -1423,13 +1468,22 @@ class ChatSession:
     ) -> int:
         """Calculate full prompt tokens exactly as sent to /v1/chat/completions."""
         full_prompt_messages = [{"role": "system", "content": system_message}, *history_messages]
-        return self._messages_token_cost(full_prompt_messages)
+        return self._token_counter.count_completion_tokens(
+            self._completion_prompt(full_prompt_messages)
+        )
 
     def _stream_reply(
-        self, payload: dict[str, object], *, render: bool = True
+        self,
+        payload: dict[str, object],
+        *,
+        render: bool = True,
+        request_name: str = "Chat completion",
+        capacity: CompletionCapacity | None = None,
     ) -> tuple[str, str | None]:
         """Stream assistant text and return reply plus finish reason metadata."""
-        payload = self._bound_completion_payload(payload)
+        payload = self._bound_completion_payload(
+            payload, request_name=request_name, capacity=capacity
+        )
         speaker = self._assets.character_name
         chunks: list[str] = []
         chunk_count = 0

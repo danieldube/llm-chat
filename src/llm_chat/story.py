@@ -19,10 +19,10 @@ from time import perf_counter
 from typing import NamedTuple
 
 from llm_chat.assets import GenerationSettings, StoryAssets
-from llm_chat.completion import CompletionClient, CompletionEngine
+from llm_chat.completion import CompletionAdmission, CompletionClient, CompletionEngine
 from llm_chat.errors import ChatCliError
 from llm_chat.timing import StepTimingLogger
-from llm_chat.token_counter import TokenCounter
+from llm_chat.token_counter import CompletionPrompt, TokenCounter
 
 DEFAULT_STORY_RESERVED_TOKENS = 128
 DEFAULT_STORY_TARGET_USAGE_RATIO = 0.8
@@ -125,6 +125,7 @@ class StoryGenerator:
     ) -> None:
         self._validate_options(options)
         self._dependencies = _StoryDependencies(assets, token_counter)
+        self._admission = CompletionAdmission(token_counter)
         self._options = options
         self._diagnostics = _StoryDiagnostics(options.verbose, options.debug_log_path)
         self._completion_engine = CompletionEngine(
@@ -163,11 +164,12 @@ class StoryGenerator:
                 )
 
             with self._step_timing.step("story.generate.budget"):
-                budget = self.compute_budget(messages)
+                prompt = CompletionPrompt.from_messages(messages)
+                budget = self._compute_prompt_budget(prompt)
 
             with self._step_timing.step("story.generate.payload"):
                 payload = self._completion_engine.build_payload(
-                    messages,
+                    prompt,
                     stream=True,
                     max_tokens=budget.generation_tokens,
                 )
@@ -342,31 +344,30 @@ class StoryGenerator:
         """Build a continuation payload sized to remaining story budget."""
         if remaining_tokens <= 0:
             return None
-        messages = self._continuation_messages(story_so_far)
-        prompt_tokens = self._dependencies.token_counter.count_message_tokens(
-            messages,
-            add_generation_prompt=True,
+        prompt = CompletionPrompt.from_messages(self._continuation_messages(story_so_far))
+        capacity = self._admission.evaluate(
+            prompt,
+            context_limit=self._options.ctx_size,
+            requested_output=remaining_tokens,
+            reserved_tokens=self._options.reserved_tokens,
         )
-        available_generation_tokens = (
-            self._options.ctx_size - prompt_tokens - self._options.reserved_tokens
-        )
-        if available_generation_tokens <= 0:
+        if not capacity.admitted:
             self._debug(
                 "Skipping continuation: continuation prompt leaves no generation room "
-                f"(ctx_size={self._options.ctx_size}, prompt_tokens={prompt_tokens}, "
+                f"(ctx_size={self._options.ctx_size}, prompt_tokens={capacity.prompt_tokens}, "
                 f"reserved_tokens={self._options.reserved_tokens})"
             )
             return None
 
-        continuation_max_tokens = min(remaining_tokens, available_generation_tokens)
+        continuation_max_tokens = capacity.output_tokens
         payload = self._completion_engine.build_payload(
-            messages,
+            prompt,
             stream=True,
             max_tokens=continuation_max_tokens,
         )
         self._debug(
             "Story continuation envelope: "
-            f"prompt_tokens={prompt_tokens}, remaining_tokens={remaining_tokens}, "
+            f"prompt_tokens={capacity.prompt_tokens}, remaining_tokens={remaining_tokens}, "
             f"continuation_max_tokens={continuation_max_tokens}"
         )
         return payload
@@ -419,14 +420,19 @@ class StoryGenerator:
         self, messages: list[dict[str, str]]
     ) -> StoryBudget:
         """Compute story generation tokens from the live context window."""
-        prompt_tokens = self._dependencies.token_counter.count_message_tokens(
-            messages,
-            add_generation_prompt=True,
+        return self._compute_prompt_budget(CompletionPrompt.from_messages(messages))
+
+    def _compute_prompt_budget(self, prompt: CompletionPrompt) -> StoryBudget:
+        requested = self._options.max_tokens_override
+        capacity = self._admission.evaluate(
+            prompt,
+            context_limit=self._options.ctx_size,
+            requested_output=self._options.ctx_size if requested is None else requested,
+            minimum_output=1 if requested is None else requested,
+            reserved_tokens=self._options.reserved_tokens,
         )
-        available_generation_tokens = (
-            self._options.ctx_size - prompt_tokens - self._options.reserved_tokens
-        )
-        if available_generation_tokens <= 0:
+        prompt_tokens = capacity.prompt_tokens
+        if capacity.output_tokens == 0:
             required = prompt_tokens + self._options.reserved_tokens + 1
             raise ChatCliError(
                 "Story prompt is too large for the configured context window",
@@ -440,31 +446,21 @@ class StoryGenerator:
                 ],
             )
 
-        if self._options.max_tokens_override is not None:
-            if self._options.max_tokens_override > available_generation_tokens:
-                raise ChatCliError(
-                    "Requested story max tokens exceed the available context window",
-                    hints=[
-                        (
-                            "Set --story-max-tokens to at most "
-                            f"{available_generation_tokens} for this prompt"
-                        ),
-                        (
-                            "Increase --ctx-size above "
-                            f"{self._options.ctx_size} to allow a longer story"
-                        ),
-                        "Shorten the story setting or facts files to free generation tokens",
-                    ],
-                )
-            generation_tokens = self._options.max_tokens_override
-        else:
-            generation_tokens = available_generation_tokens
+        if not capacity.admitted:
+            raise ChatCliError(
+                "Requested story max tokens exceed the available context window",
+                hints=[
+                    f"Set --story-max-tokens to at most {capacity.output_tokens} for this prompt",
+                    f"Increase --ctx-size above {self._options.ctx_size} to allow a longer story",
+                    "Shorten the story setting or facts files to free generation tokens",
+                ],
+            )
 
         return StoryBudget(
             ctx_size=self._options.ctx_size,
             prompt_tokens=prompt_tokens,
             reserved_tokens=self._options.reserved_tokens,
-            generation_tokens=generation_tokens,
+            generation_tokens=capacity.output_tokens,
         )
 
     def _write_context_snapshot(  # pylint: disable=too-many-locals

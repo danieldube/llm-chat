@@ -15,6 +15,7 @@ from typing import Any, Protocol
 
 from llm_chat.assets import GenerationSettings
 from llm_chat.errors import ChatCliError
+from llm_chat.token_counter import CompletionPrompt, CompletionPromptCounter
 
 DEFAULT_STOP_SEQUENCES = ("<|im_end|>",)
 
@@ -25,6 +26,45 @@ class CompletionClient(Protocol):
     def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any: ...
 
     def post_json(self, path: str, payload: dict[str, Any]) -> Any: ...
+
+
+@dataclass(frozen=True, slots=True)
+class CompletionCapacity:
+    """Measured request capacity and the shortfall against its minimum output."""
+
+    prompt_tokens: int
+    output_tokens: int
+    shortfall: int
+
+    @property
+    def admitted(self) -> bool:
+        return self.shortfall == 0
+
+
+class CompletionAdmission:
+    """Evaluate the exact prompt before a workflow sends a completion."""
+
+    def __init__(self, counter: CompletionPromptCounter) -> None:
+        self._counter = counter
+
+    def evaluate(
+        self,
+        prompt: CompletionPrompt,
+        *,
+        context_limit: int | None,
+        requested_output: int,
+        minimum_output: int = 1,
+        reserved_tokens: int = 0,
+    ) -> CompletionCapacity:
+        prompt_tokens = self._counter.count_completion_tokens(prompt)
+        output = requested_output
+        if context_limit is not None:
+            output = min(output, context_limit - prompt_tokens - reserved_tokens)
+        return CompletionCapacity(
+            prompt_tokens=prompt_tokens,
+            output_tokens=max(0, output),
+            shortfall=max(0, minimum_output - output),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,16 +110,15 @@ class CompletionEngine:
 
     def build_payload(
         self,
-        messages: list[dict[str, str]],
+        prompt: CompletionPrompt,
         *,
         stream: bool = True,
         max_tokens: int | None = None,
     ) -> dict[str, object]:
         """Build an OpenAI-compatible chat-completions payload."""
         payload: dict[str, object] = {
-            "model": "local",
             "stream": stream,
-            "messages": messages,
+            **prompt.to_request_fields(),
             **self.generation_request_options(max_tokens=max_tokens),
         }
         if self._slot_id is not None:

@@ -13,11 +13,17 @@ from llm_chat.assets import GenerationSettings, RoleplayAssets
 from llm_chat.chat import ChatSession
 from llm_chat.status import ChatStatusBar
 from llm_chat.thinking import ThinkingMemory
+from llm_chat.token_counter import CompletionPrompt
 
 
 class _TokenCounter:
     def count_text_tokens(self, text: str) -> int:
         return max(1, len(text.split()))
+
+    def count_completion_tokens(self, prompt: CompletionPrompt) -> int:
+        return self.count_message_tokens(
+            prompt.to_request_fields()["messages"], add_generation_prompt=True
+        )
 
     def count_message_tokens(
         self, messages: list[dict[str, str]], *, add_generation_prompt: bool

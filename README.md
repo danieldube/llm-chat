@@ -129,10 +129,11 @@ Error messages include suggestions and log file locations. Common issues:
 - The required state must fit together: system prompt, character profile, rolling summary, and recent turns.
 - Reduction uses explicit history slicing: summarize `messages[:-keep_recent]`, keep `messages[-keep_recent:]` in the live request window.
 - Summary updates always use the prior rolling summary plus all reducible turns (not a smaller tail sample).
-- Conversation reduction is evaluated only after the submitted user turn is included. The LLM summary is generated only when the exact fully templated request exceeds the configured reduction threshold; typing while under budget never creates a speculative summary.
-- Recent-window selection uses cached per-message token estimates for faster scans, then re-validates the boundary with exact prompt token counts.
-- If that required state does not fit, chat exits with a configuration error instead of truncating or omitting required context.
-- A startup preflight validates the required state budget before the first interactive turn.
+- After you submit a turn, chat counts the fully templated request with that turn included and summarizes eligible older turns if the request crosses the configured reduction threshold. You can also request a summary with `/summarize`. Typing alone does not trigger a conversation summary.
+- When a reply reaches its output limit and the continuation prompt cannot fit, chat tries to summarize eligible older turns and continue the same reply. If it still cannot fit, chat marks an already displayed reply as incomplete and saves the partial text in the transcript.
+- Admission uses the rendered prompt token count directly. Cached recent-window selection runs only for diagnostics.
+- At startup, a preflight checks that the required state fits and exits with a configuration error if it does not.
+- During chat, if a new turn makes the required state too large or a needed summary fails, chat rejects the turn and returns to the input prompt with the transcript intact. The same context failures during `/summarize` or reply regeneration (`/`) leave the existing transcript and rolling summary intact and return to the prompt.
 - With `--verbose`, inspect `generated/context-reduction-*.md`, `generated/context-window-*.md`, and `generated/count-tokens-*.md`.
 
 Context reduction controls:

@@ -11,13 +11,24 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 from llm_chat.assets import GenerationSettings
 from llm_chat.errors import ChatCliError
 from llm_chat.thinking import MAX_THINKING_CONTINUATION_SEGMENTS, ThinkingPlanner
+from llm_chat.token_counter import CompletionPrompt
 
 
 class _TokenCounter:
+    def __init__(self) -> None:
+        self.prompts: list[CompletionPrompt] = []
+
+    def count_completion_tokens(self, prompt: CompletionPrompt) -> int:
+        self.prompts.append(prompt)
+        return self.count_message_tokens(
+            prompt.to_request_fields()["messages"], add_generation_prompt=True
+        )
+
     def count_message_tokens(
         self, messages: list[dict[str, str]], *, add_generation_prompt: bool
     ) -> int:
@@ -25,6 +36,11 @@ class _TokenCounter:
 
 
 class _ContentTokenCounter:
+    def count_completion_tokens(self, prompt: CompletionPrompt) -> int:
+        return self.count_message_tokens(
+            prompt.to_request_fields()["messages"], add_generation_prompt=True
+        )
+
     def count_message_tokens(
         self, messages: list[dict[str, str]], *, add_generation_prompt: bool
     ) -> int:
@@ -66,6 +82,107 @@ def _planner(client: _Client) -> ThinkingPlanner:
 
 
 class ThinkingPlannerCompletionTests(unittest.TestCase):
+    def test_compacts_strategy_memory_before_projecting_final_stage(self) -> None:
+        comparison = (
+            "Strategy 1: Benefit: Direct; Trade-off: Abrupt\n"
+            "Strategy 2: Benefit: Patient; Trade-off: Slow\n"
+            "Strategy 3: Benefit: Passive; Trade-off: Stalled\nSelected strategy: 2"
+        )
+        oversized_strategy = "detail " * 850
+        compacted = "Retain only the unanswered question."
+        latest = {"role": "user", "content": "Latest turn"}
+        old_history = {"role": "assistant", "content": "earlier " * 230}
+        for ledger in ([oversized_strategy], [oversized_strategy, "Recent 1", "Recent 2"]):
+            with self.subTest(ledger_size=len(ledger)):
+                client = _Client(
+                    [
+                        {"choices": [{"message": {"content": text}, "finish_reason": "stop"}]}
+                        for text in (
+                            compacted,
+                            "1. Ask.\n2. Listen.\n3. Wait.",
+                            comparison,
+                            "Listen before replying.",
+                        )
+                    ]
+                )
+                planner = _planner(client)
+                planner._counter = _ContentTokenCounter()
+
+                result = planner.plan(
+                    system_message="Character settings.",
+                    messages=[old_history, latest],
+                    strategy_ledger=ledger,
+                )
+
+                self.assertEqual(result.strategy_summary, compacted)
+                self.assertEqual(result.strategy_ledger, tuple(ledger[1:]))
+                self.assertEqual(result.strategy, "Listen before replying.")
+                self.assertEqual(len(client.payloads), 4)
+                reduction, candidate = (payload["messages"] for payload in client.payloads[:2])
+                self.assertIn(oversized_strategy, reduction[-1]["content"])
+                self.assertNotIn(old_history, reduction)
+                self.assertIn(latest, reduction)
+                self.assertIn(compacted, candidate[-2]["content"])
+                self.assertIn(latest, candidate)
+                self.assertIn(old_history, candidate)
+
+    def test_final_memory_compaction_reselects_history_before_candidate_request(self) -> None:
+        class Counter(_TokenCounter):
+            def count_completion_tokens(self, prompt: CompletionPrompt) -> int:
+                super().count_completion_tokens(prompt)
+                contents = [content for _, content in prompt.messages]
+                if "Old turn" in contents and any("Changed memory" in text for text in contents):
+                    return 1200
+                return 100
+
+        comparison = (
+            "Strategy 1: Benefit: Direct; Trade-off: Abrupt\n"
+            "Strategy 2: Benefit: Patient; Trade-off: Slow\n"
+            "Strategy 3: Benefit: Passive; Trade-off: Stalled\nSelected strategy: 2"
+        )
+        client = _Client(
+            [
+                {"choices": [{"message": {"content": text}, "finish_reason": "stop"}]}
+                for text in ("1. Ask.\n2. Listen.\n3. Wait.", comparison, "Listen before replying.")
+            ]
+        )
+        planner = _planner(client)
+        planner._counter = Counter()
+        messages = [{"role": "user", "content": text} for text in ("Old turn", "Latest turn")]
+
+        with patch.object(planner, "_bound_strategy_memory", return_value=([], "Changed memory")):
+            planner.plan(
+                system_message="Character settings.", messages=messages, strategy_ledger=[]
+            )
+
+        sent = client.payloads[0]["messages"]
+        self.assertNotIn(messages[0], sent)
+        self.assertIn(messages[1], sent)
+
+    def test_third_segment_includes_partial_answer_only_once(self) -> None:
+        client = _Client(
+            [
+                {"choices": [{"message": {"content": "First"}, "finish_reason": "length"}]},
+                {"choices": [{"message": {"content": "Second"}, "finish_reason": "length"}]},
+                {"choices": [{"message": {"content": "Third"}, "finish_reason": "stop"}]},
+            ]
+        )
+        messages = [{"role": "user", "content": "Generate strategies"}]
+        planner = _planner(client)
+        counter = _TokenCounter()
+        planner._counter = counter
+        result = planner._call(messages, 240)
+
+        self.assertEqual(result, "First Second Third")
+        third_prompt = client.payloads[2]["messages"]
+        self.assertEqual(third_prompt[:1], messages)
+        self.assertEqual(len(third_prompt), 3)
+        self.assertEqual(third_prompt[1], {"role": "assistant", "content": "First Second"})
+        self.assertEqual(
+            counter.prompts,
+            [CompletionPrompt.from_request_fields(payload) for payload in client.payloads],
+        )
+
     def test_planner_context_uses_compact_contract_and_keeps_character_profile(
         self,
     ) -> None:
@@ -423,6 +540,8 @@ Fourth line.
             ]
         )
         planner = _planner(client)
+        counter = _TokenCounter()
+        planner._counter = counter
         messages = [{"role": "user", "content": f"old message {index}"} for index in range(60)] + [
             {"role": "user", "content": "latest message"}
         ]
@@ -435,6 +554,12 @@ Fourth line.
 
         candidate_messages = client.payloads[0]["messages"]
         candidate_contents = [message["content"] for message in candidate_messages]
+        candidate_prompt = CompletionPrompt.from_request_fields(client.payloads[0])
+        first_stage_index = counter.prompts.index(candidate_prompt)
+        projection = counter.prompts[first_stage_index - 1]
+        self.assertEqual(
+            projection.messages[: len(candidate_prompt.messages)], candidate_prompt.messages
+        )
         self.assertNotIn("old message 0", candidate_contents)
         self.assertIn("latest message", candidate_contents)
         self.assertLessEqual(
@@ -467,7 +592,7 @@ Fourth line.
         self.assertEqual(reduced_summary, "Keep only unanswered question.")
         self.assertEqual(len(client.payloads), 1)
 
-    def test_strategy_memory_reduction_uses_planning_sized_history(self) -> None:
+    def test_strategy_memory_reduction_trims_history_to_fit_its_own_request(self) -> None:
         candidates = "1. Ask.\n2. Listen.\n3. Wait."
         comparison = (
             "Strategy 1: Benefit: Direct; Trade-off: Abrupt\n"
@@ -491,6 +616,7 @@ Fourth line.
             ]
         )
         planner = _planner(client)
+        planner._counter = _ContentTokenCounter()
         messages = [
             {"role": "user", "content": f"early-{index} " + "detail " * 10} for index in range(100)
         ] + [{"role": "user", "content": "latest message"}]

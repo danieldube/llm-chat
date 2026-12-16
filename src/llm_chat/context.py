@@ -11,7 +11,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from llm_chat.token_counter import TokenCounter
+from llm_chat.assets import RoleplayAssets
+from llm_chat.token_counter import CompletionPrompt, TokenCounter
 
 DEFAULT_REDUCTION_PROMPT = """Summarize the conversation history for future context.
 
@@ -140,7 +141,9 @@ class TokenBudgetPolicy:
             int(snapshot.context_max_tokens * self._reduction_threshold_ratio),
         )
         total_tokens = snapshot.total_tokens
-        requires_reduction = total_tokens > threshold_tokens
+        requires_reduction = (
+            total_tokens > threshold_tokens or total_tokens >= snapshot.context_max_tokens
+        )
         overflow_tokens = max(0, total_tokens - threshold_tokens)
         headroom_tokens = max(0, threshold_tokens - total_tokens)
         return TokenBudgetDecision(
@@ -189,7 +192,7 @@ class ContextReducer:
                 conversation_summary=prior_conversation_summary,
                 chat_history=history,
             )
-            if token_cost is not None and token_cost <= summarizer_or_context_limit:
+            if token_cost is not None and token_cost < summarizer_or_context_limit:
                 return prior_conversation_summary, history
 
         older_turns, recent_turns = self._split_history(history)
@@ -223,10 +226,11 @@ class ContextReducer:
             "No older summary is available in this context window."
         )
 
+        assets = RoleplayAssets(system_prompt=system_prompt, character_profile=character_profile)
         messages = [
             {
                 "role": "system",
-                "content": (f"Character profile:\n{character_profile.strip() or '(none)'}"),
+                "content": assets.combined_system_message,
             },
             {
                 "role": "system",
@@ -234,9 +238,8 @@ class ContextReducer:
             },
             *chat_history,
         ]
-        return self._token_counter.count_message_tokens(
-            [{"role": "system", "content": system_prompt}, *messages],
-            add_generation_prompt=False,
+        return self._token_counter.count_completion_tokens(
+            CompletionPrompt.from_messages(messages, enable_thinking=False)
         )
 
     def _assemble_reduction_prompt(

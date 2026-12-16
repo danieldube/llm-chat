@@ -39,6 +39,16 @@ class ChatCliError(RuntimeError):
 
         return "".join(parts)
 
+    def format_for_display(self, *, prefix: str) -> str:
+        """Format the terminal message with one hint per line."""
+        lines = [f"{prefix}{self.message}"]
+        if self.hints:
+            lines.append("")
+            lines.extend(f"  {hint}" for hint in self.hints)
+        if self.log_path:
+            lines.extend(("", f"For more details, check: {self.log_path}"))
+        return "\n".join(lines)
+
     @classmethod
     def from_exception(
         cls,

@@ -13,11 +13,71 @@ import unittest
 from contextlib import redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
+from unittest.mock import Mock, call
+from urllib.error import HTTPError
 
 from llm_chat.assets import GenerationSettings, RoleplayAssets
 from llm_chat.chat import ChatSession
+from llm_chat.errors import ChatCliError
 from llm_chat.server import HttpJsonClient
-from llm_chat.token_counter import LlamaCppTokenCounter
+from llm_chat.token_counter import CompletionPrompt, LlamaCppTokenCounter
+
+
+class CompletionPromptCounterTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.prompt = CompletionPrompt.from_messages(
+            [{"role": "user", "content": "Hello"}], enable_thinking=False
+        )
+        self.client = Mock(spec=HttpJsonClient)
+        self.counter = LlamaCppTokenCounter(self.client)
+
+    def test_native_count_reuses_prompt_fields_and_caches_result(self) -> None:
+        self.client.post_json.return_value = {"input_tokens": 25}
+
+        self.assertEqual(self.counter.count_completion_tokens(self.prompt), 25)
+        self.assertEqual(self.counter.count_completion_tokens(self.prompt), 25)
+        self.client.post_json.assert_called_once_with(
+            "/v1/chat/completions/input_tokens", self.prompt.to_request_fields()
+        )
+
+    def test_missing_native_endpoint_uses_completion_tokenizer_settings(self) -> None:
+        missing = ChatCliError("Endpoint missing")
+        missing.__cause__ = HTTPError("", 404, "Not Found", {}, None)
+        self.client.post_json.side_effect = [
+            missing,
+            {"prompt": "rendered"},
+            {"tokens": list(range(25))},
+            {"prompt": "next"},
+            {"tokens": [1, 2]},
+        ]
+        next_prompt = CompletionPrompt.from_messages([{"role": "user", "content": "Next"}])
+
+        self.assertEqual(self.counter.count_completion_tokens(self.prompt), 25)
+        self.assertEqual(self.counter.count_completion_tokens(next_prompt), 2)
+        self.assertEqual(
+            self.client.post_json.call_args_list[:3],
+            [
+                call("/v1/chat/completions/input_tokens", self.prompt.to_request_fields()),
+                call("/apply-template", self.prompt.to_request_fields()),
+                call(
+                    "/tokenize",
+                    {
+                        "content": "rendered",
+                        "with_pieces": False,
+                        "add_special": True,
+                        "parse_special": True,
+                    },
+                ),
+            ],
+        )
+        self.assertEqual(self.client.post_json.call_count, 5)
+
+    def test_native_count_failure_propagates(self) -> None:
+        self.client.post_json.side_effect = ChatCliError("Server unavailable")
+
+        with self.assertRaisesRegex(ChatCliError, "Server unavailable"):
+            self.counter.count_completion_tokens(self.prompt)
+        self.client.post_json.assert_called_once()
 
 
 def _mock_apply_template(messages: list[dict[str, str]], add_generation_prompt: bool) -> str:
