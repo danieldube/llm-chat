@@ -1,9 +1,9 @@
-# ADR 0009: Story Mode Uses Budget-Aware Prompting and Continuations
+# Story Mode Uses Budget-Aware Prompting and Continuations
 
-## Status
-Accepted
+* Status: accepted
 
-## Context
+## Context and Problem Statement
+
 Story mode already computes the available generation budget from the live context window (ADR 0007), but some models still stop early before using most of that budget.
 
 In practice this causes short outputs and frequent warnings like:
@@ -14,7 +14,15 @@ warning: story generation ended before using most of the available context windo
 
 Asking users to manually re-run is unreliable and adds friction.
 
-## Decision
+## Considered Options
+
+* Guide story length and continue after eligible early stops.
+* Keep manual retry only: rejected because repeated retries are noisy and inconsistent.
+* Raise warning threshold without continuations: rejected because it does not improve output length.
+* Enforce fixed max continuation count by default: rejected in favor of unlimited default so long as stop conditions are met and budget remains.
+
+## Decision Outcome
+
 Story mode now applies three coordinated policies to improve context usage:
 
 1. Budget-aware length contract in the prompt:
@@ -35,22 +43,18 @@ Configuration changes:
 - `--story-max-continuations` optionally caps continuation passes.
 - Default continuation cap is unlimited when `--story-max-continuations` is not set.
 
-## Consequences
-Positive:
+### Positive Consequences
 
 - Story mode more often uses available context without user retries.
 - Early semantic stops are handled automatically in-process.
 - Users can tune aggressiveness with `--story-min-usage-ratio` and `--story-max-continuations`.
 
-Negative:
+### Negative Consequences
 
 - Continuations increase total request count and latency.
 - Continuation prompts can introduce stylistic drift for some models.
 - Unlimited default continuation requires careful continuation stop checks to avoid runaway loops.
 
-## Alternatives Considered
+## Links
 
-- Keep manual retry only: rejected because repeated retries are noisy and inconsistent.
-- Raise warning threshold without continuations: rejected because it does not improve output length.
-- Enforce fixed max continuation count by default: rejected in favor of unlimited default so long as stop conditions are met and budget remains.
-
+* The original date and deciders were lost.

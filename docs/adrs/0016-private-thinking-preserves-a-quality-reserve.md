@@ -1,19 +1,26 @@
-# ADR 0016: Private Thinking Preserves a Quality Reserve
+# Private Thinking Preserves a Quality Reserve
 
-- Status: Accepted
-- Date: 2026-08-13
-- Supersedes: [ADR 0015](0015-private-thinking-reserves-stage-output-capacity.md)
-- Supplements: [ADR 0011](0011-chat-replies-use-private-strategy-planning.md) and
-  [ADR 0012](0012-private-thinking-uses-a-dedicated-llama-slot.md)
+* Status: superseded by [ADR 0018](0018-bound-private-planning-and-fall-back-to-direct-replies.md)
+* Date: 2026-08-13
 
-## Context
+## Context and Problem Statement
 
 ADR 0015 reserved a minimum completion for each private-planning stage. Large prompts could
 still leave too little free capacity for reliable strategy generation. The private planner
 has its own transient context, so it can trim optional history while the visible reply
 preserves its required context.
 
-## Decision
+## Considered Options
+
+* Reserve prompt and output capacity for private stages.
+* Retain all planning history until hard context exhaustion: rejected because it protects against
+  overflow but not degraded planning quality.
+* Keep a fixed number of recent planner messages: rejected because message length varies too much
+  for a count-only policy to reserve reliable capacity.
+* Apply the planner trim to visible reply context: rejected because the visible reply must retain
+  the chat required-context contract.
+
+## Decision Outcome
 
 The private planner caps rendered prompts at 55% of the per-slot context window. Before
 projecting the foreground plan, it prepares private strategy memory. It summarizes older ledger
@@ -45,27 +52,23 @@ If foreground planning fails, chat makes a direct visible reply and preserves th
 history, rolling conversation summary, and required-context contract from ADR 0001.
 Failed background memory maintenance skips the update.
 
-## Consequences
-
-Positive:
+### Positive Consequences
 
 - Strategy stages have substantial answer capacity even when chat history is long.
 - The final stage is budgeted before earlier private requests consume its capacity.
 - Strategy-memory growth cannot gradually crowd out current-turn planning.
 - Capacity failures remain isolated to optional private thinking.
 
-Negative:
+### Negative Consequences
 
 - The planner can see less history than the visible reply, so it may lose older, non-summarized
   nuance on a turn.
 - The 55% and 15% values are policy constants; changing them requires a code and ADR update.
 - Pathological prompts can still bypass planning rather than risking a low-quality request.
 
-## Alternatives Considered
+## Links
 
-- Retain all planning history until hard context exhaustion: rejected because it protects against
-  overflow but not degraded planning quality.
-- Keep a fixed number of recent planner messages: rejected because message length varies too much
-  for a count-only policy to reserve reliable capacity.
-- Apply the planner trim to visible reply context: rejected because the visible reply must retain
-  the chat required-context contract.
+* Supplements [ADR 0011](0011-chat-replies-use-private-strategy-planning.md) and
+  [ADR 0012](0012-private-thinking-uses-a-dedicated-llama-slot.md).
+* Supersedes [ADR 0015](0015-private-thinking-reserves-stage-output-capacity.md).
+* The original deciders were lost.

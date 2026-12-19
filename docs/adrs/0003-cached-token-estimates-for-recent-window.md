@@ -1,15 +1,20 @@
-# 0003: Cached Token Estimates For Recent-Window Selection
+# Cached Token Estimates For Recent-Window Selection
 
-- Status: Accepted
-- Date: 2026-06-27
+* Status: accepted
+* Date: 2026-06-27
 
-## Context
+## Context and Problem Statement
 
 `llm-chat` performs exact prompt token counting by calling llama.cpp tokenization endpoints.
 
 Recent-window selection previously re-counted progressively larger prompt variants while walking backward through history. This was correct but slow in long chats, especially against remote servers, because each selection pass repeated expensive tokenization work.
 
-## Decision
+## Considered Options
+
+* Cache estimates and reconcile with exact counts.
+* Count each successive candidate prompt exactly.
+
+## Decision Outcome
 
 Recent-window selection now uses a two-phase approach:
 
@@ -24,10 +29,16 @@ Correctness guarantees remain unchanged:
 - Required-state fit behavior is unchanged (`system + summary + required recent turns`).
 - The program still fails fast with actionable errors when required context does not fit.
 
-## Consequences
+### Positive Consequences
 
 - Context-assembly latency no longer grows as quickly with long histories.
 - Repeated selection passes in the same session avoid re-counting unchanged messages.
+
+### Negative Consequences
+
 - A small in-memory cache is maintained per session.
 - Near the budget boundary, exact validation still performs additional token counts to preserve correctness.
 
+## Links
+
+* The original deciders were lost.

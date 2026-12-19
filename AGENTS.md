@@ -22,6 +22,7 @@
 - Context reduction contract is strict: required state must fit in-context together (`system + character profile + rolling summary + recent turns`). Summary input must use `messages[:-keep_recent]` plus the prior summary, and live request history must use `messages[-keep_recent:]`. Do not silently truncate/omit required state; raise `ChatCliError` with actionable hints.
 
 ## Developer workflows
+- Follow the mandatory [ADR workflow](docs/adrs/README.md) when writing or superseding an architectural decision.
 - Setup (from `README.md`):
   - `python3 -m venv .venv && source .venv/bin/activate`
   - `pip install -e .[dev]`

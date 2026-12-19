@@ -1,10 +1,8 @@
-# 0014 - Background Maintenance And A Single Chat Status Bar
+# Background Maintenance And A Single Chat Status Bar
 
-## Status
+* Status: accepted
 
-Accepted.
-
-## Context
+## Context and Problem Statement
 
 Conversation reduction currently runs while assembling the next visible reply, and
 strategy-memory reduction runs at the start of private planning. Both operations add
@@ -16,7 +14,12 @@ Chat mode already reserves two distinct llama.cpp slots when private thinking is
 the visible-reply slot and the private-thinking slot. This permits the two maintenance
 requests to run concurrently without sending overlapping work to one slot.
 
-## Decision
+## Considered Options
+
+* Prepare maintenance during input and aggregate its status.
+* Prepare maintenance synchronously during reply generation.
+
+## Decision Outcome
 
 `ChatSession` owns a two-worker maintenance executor for the lifetime of the interactive
 session. Immediately before each input wait it may submit:
@@ -50,8 +53,6 @@ State-changing commands (`/reset`, `/newchat`, `/switch`, `/summarize`, and rege
 discard snapshot work before mutation. Session shutdown waits for running jobs before slot
 reservations are released.
 
-## Architecture review
-
 The design was reviewed against the following failure modes:
 
 - **Lost or duplicated turns:** snapshot validation and a single commit owner prevent stale
@@ -74,9 +75,15 @@ The main trade-off is speculative conversation-summary work that can be discarde
 next request remains below the reduction threshold. This spends otherwise idle local-model
 capacity to remove user-visible latency without weakening the token-budget policy.
 
-## Consequences
+### Positive Consequences
 
 Users can type while both memory streams are compressed and see one coherent status line.
-Fast typists may briefly wait at the maintenance barrier, but completed work is reused and
-never repeated. Automated or redirected sessions retain clean, stable output without ANSI
-control sequences.
+Completed work is reused, and redirected sessions have no transient ANSI status.
+
+### Negative Consequences
+
+Fast typists may briefly wait at the maintenance barrier.
+
+## Links
+
+* The original date and deciders were lost.

@@ -230,11 +230,12 @@ Private thinking uses its own stage budgets, independent of visible reply settin
 | Strategy condensation | 96 | 48 | 288 |
 | Strategy-memory reduction | 256 | 128 | 768 |
 
-Each attempt includes the initial request and up to two continuations.
-`--thinking-max-tokens` caps the cumulative allowance for each attempt, including
-continuations. It can lower the default cap for a stage. Enabled chat requires an
-explicit override of at least 128. Each request is limited by the target, the remaining
-allowance, and the available context. Continuations need at least one token of output room.
+Each attempt includes the initial request and up to two continuations. The optional
+`--thinking-max-tokens` flag can lower each stage's cumulative cap. Chat with private
+thinking enabled rejects values below 128 before probing or starting the server.
+Story mode and chat with thinking disabled ignore the override.
+Each request is limited by the target, the remaining allowance, and the available
+context. Continuations need at least one token of output room.
 
 These are the request grants with ample context if every preceding response ends with
 `finish_reason="length"`. A confirmed `stop` with usable text ends the attempt
@@ -252,34 +253,38 @@ immediately, including on the last grant.
 On a cutoff, the full granted output limit is charged even when reported usage is
 lower or absent. With a 128-token cap, a cutoff on the first candidate request exhausts
 the attempt. With a 300-token cap and a first grant reduced to 200 by context, a cutoff
-leaves up to 100 for the next request, subject to a fresh context check.
+leaves up to 100 for the next request, subject to a fresh context check. A cutoff
+fails the attempt if either limit is exhausted or the segment contains no usable text.
 
 The cap resets for every stage, memory summarization, and format repair. A foreground
 plan has one shared format repair for completed invalid output. It retries only the
 failed stage and keeps accepted upstream results. Memory maintenance has no format
-repair. Private non-streaming requests now require the server to send a supported
-`finish_reason`. An unconfirmed completion, including a response with an omitted
-finish reason, causes foreground planning to fall back to a direct reply and background
-maintenance to skip the update.
+repair. Private non-streaming requests require `finish_reason="stop"` or `"length"`.
+A blank stop is invalid even after usable partial text. Malformed or unconfirmed
+responses trigger a direct reply in foreground chat and skip the update in background
+maintenance. See [ADR 0018](docs/adrs/0018-bound-private-planning-and-fall-back-to-direct-replies.md)
+for the completion and repair rules.
 
 The prompt ceiling is 55% of the discovered per-slot context, rounded down. The planner
 also reserves the applicable minimum output before posting each request. The initial
 condensation projection reserves one request allowance each for candidates and comparison.
 This preserves useful history on ordinary turns. Longer generated text, repair feedback,
 and partial answers can make the actual prompt larger, so the planner measures again and
-drops oldest optional planning history as needed. The latest turn and any leading
-conversation summary supplied by chat remain in the foreground prompt. Visible conversation
-state is unaffected.
+drops oldest optional planning history as needed. Each stage and repair starts with
+the projected history. Continuations can only shorten that attempt's retained history.
+The latest turn and any leading conversation summary supplied by chat remain in the
+foreground prompt.
 
-The full rendered private strategy memory has a separate ceiling of 15% of the slot,
-rounded down. Memory preparation summarizes older ledger entries with the prior summary
-and retains the newest entries. If that still exceeds the ceiling, it compresses the
-whole result once more and verifies the resulting size. Each summarization can remove
+Foreground planning and background maintenance use the same rendered strategy-memory
+ceiling of 15% of the slot, rounded down. Memory preparation summarizes older ledger
+entries with the prior summary and retains the newest entries. If that exceeds the ceiling,
+it compresses the whole result once more and verifies the size. Each summarization can remove
 optional conversation history to make room for its memory task.
 
 With `--verbose`, `generated/thinking-*.md` records the projected base, actual history
-retained per segment, measured prompt counts, cumulative allowance, granted output, and
-any failures. The next turn tries private thinking again after a direct fallback.
+retained per stage and segment, measured prompt counts, attempt cap, remaining allowance
+before the request, granted output, and failed admissions. The next turn tries private
+thinking again after a direct fallback.
 
 The planner receives the character settings and behavioral constraints, but not the
 visible reply's `Action`/`Response` template. This prevents the private task from
@@ -324,6 +329,8 @@ mypy src
 ```
 
 ### Contributing
+
+Follow the [ADR workflow](docs/adrs/README.md) for architectural decisions.
 
 - Keep changes focused and documented
 - Add or update tests for behavioral changes
