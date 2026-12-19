@@ -38,16 +38,17 @@ class CompletionCapacity:
 
     @property
     def admitted(self) -> bool:
-        return self.shortfall == 0
+        return not self.shortfall
 
 
-class CompletionAdmission:
+# Admission has one operation with explicit, independent budget inputs.
+class CompletionAdmission:  # pylint: disable=too-few-public-methods
     """Evaluate the exact prompt before a workflow sends a completion."""
 
     def __init__(self, counter: CompletionPromptCounter) -> None:
         self._counter = counter
 
-    def evaluate(
+    def evaluate(  # pylint: disable=too-many-arguments
         self,
         prompt: CompletionPrompt,
         *,

@@ -423,7 +423,7 @@ class ChatStreamingTests(unittest.TestCase):
             Client("http://localhost:8080"),
             initial_messages=[{"role": "user", "content": "Old turn"}]
             + [
-                {"role": "assistant" if index % 2 == 0 else "user", "content": "Recent turn"}
+                {"role": "assistant" if not index % 2 else "user", "content": "Recent turn"}
                 for index in range(7)
             ],
             context_max_tokens=7000,

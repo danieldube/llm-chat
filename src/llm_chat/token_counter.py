@@ -64,7 +64,7 @@ class TokenizationClient(Protocol):  # pylint: disable=too-few-public-methods
     def post_json(self, path: str, payload: dict[str, Any]) -> Any: ...
 
 
-class CompletionPromptCounter(Protocol):
+class CompletionPromptCounter(Protocol):  # pylint: disable=too-few-public-methods
     """Measure the prompt used by a completion request."""
 
     def count_completion_tokens(self, prompt: CompletionPrompt) -> int: ...
@@ -87,8 +87,7 @@ class LlamaCppTokenCounter:
         self._client = client
         self._enable_thinking = enable_thinking
         self._text_cache: dict[tuple[str, bool], int] = {}
-        self._messages_cache: dict[str, int] = {}
-        self._completion_cache: dict[str, int] = {}
+        self._prompt_cache: dict[tuple[str, str], int] = {}
         self._has_completion_counter = True
 
     def count_text_tokens(self, text: str) -> int:
@@ -113,31 +112,29 @@ class LlamaCppTokenCounter:
 
     def count_completion_tokens(self, prompt: CompletionPrompt) -> int:
         fields = prompt.to_request_fields()
-        key = self._cache_key(fields)
-        if key not in self._completion_cache:
-            self._completion_cache[key] = self._request_completion_tokens(fields)
-        return self._completion_cache[key]
+        cache_key = ("completion", self._cache_key(fields))
+        if cache_key not in self._prompt_cache:
+            self._prompt_cache[cache_key] = self._request_completion_tokens(fields)
+        return self._prompt_cache[cache_key]
 
     def _request_completion_tokens(self, fields: dict[str, Any]) -> int:
         if self._has_completion_counter:
-            try:
-                response = self._client.post_json(COMPLETION_INPUT_TOKENS_PATH, fields)
-            except ChatCliError as error:
-                cause = error.__cause__
-                if not isinstance(cause, HTTPError) or cause.code not in {404, 405, 501}:
-                    raise
-                self._has_completion_counter = False
-            else:
-                count = response.get("input_tokens") if isinstance(response, dict) else None
-                if type(count) is int and count >= 0:
-                    return count
-                raise _invalid_response_error(
-                    endpoint=COMPLETION_INPUT_TOKENS_PATH,
-                    response=response,
-                    expectation="a non-negative integer input_tokens",
-                )
+            count = self._request_native_completion_tokens(fields)
+            if count is not None:
+                return count
         response = self._client.post_json("/apply-template", fields)
         return self._count_text_tokens(self._extract_rendered_prompt(response), add_special=True)
+
+    def _request_native_completion_tokens(self, fields: dict[str, Any]) -> int | None:
+        try:
+            response = self._client.post_json(COMPLETION_INPUT_TOKENS_PATH, fields)
+        except ChatCliError as error:
+            cause = error.__cause__
+            if not isinstance(cause, HTTPError) or cause.code not in {404, 405, 501}:
+                raise
+            self._has_completion_counter = False
+            return None
+        return _extract_completion_token_count(response)
 
     def count_message_tokens(
         self, messages: list[dict[str, str]], *, add_generation_prompt: bool
@@ -152,15 +149,13 @@ class LlamaCppTokenCounter:
         }
         if self._enable_thinking is not None:
             fields["chat_template_kwargs"] = {"enable_thinking": self._enable_thinking}
-        cache_key = self._cache_key(fields)
-        if cache_key in self._messages_cache:
-            return self._messages_cache[cache_key]
-        response = self._client.post_json("/apply-template", fields)
-        token_count = self._count_text_tokens(
-            self._extract_rendered_prompt(response), add_special=False
-        )
-        self._messages_cache[cache_key] = token_count
-        return token_count
+        cache_key = ("messages", self._cache_key(fields))
+        if cache_key not in self._prompt_cache:
+            response = self._client.post_json("/apply-template", fields)
+            self._prompt_cache[cache_key] = self._count_text_tokens(
+                self._extract_rendered_prompt(response), add_special=False
+            )
+        return self._prompt_cache[cache_key]
 
     @staticmethod
     def _cache_key(fields: dict[str, Any]) -> str:
@@ -197,6 +192,17 @@ def _first_value_of_type(response: Any, keys: tuple[str, ...], value_type: type[
     if not isinstance(response, dict):
         return None
     return next((response[key] for key in keys if isinstance(response.get(key), value_type)), None)
+
+
+def _extract_completion_token_count(response: Any) -> int:
+    count = response.get("input_tokens") if isinstance(response, dict) else None
+    if isinstance(count, int) and not isinstance(count, bool) and count >= 0:
+        return count
+    raise _invalid_response_error(
+        endpoint=COMPLETION_INPUT_TOKENS_PATH,
+        response=response,
+        expectation="a non-negative integer input_tokens",
+    )
 
 
 def _extract_dict_token_count(response: dict[str, Any]) -> int:

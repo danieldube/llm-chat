@@ -79,6 +79,13 @@ class CompletionPromptCounterTests(unittest.TestCase):
             self.counter.count_completion_tokens(self.prompt)
         self.client.post_json.assert_called_once()
 
+    def test_native_count_rejects_boolean(self) -> None:
+        self.client.post_json.return_value = {"input_tokens": True}
+
+        with self.assertRaisesRegex(ChatCliError, "unexpected response format"):
+            self.counter.count_completion_tokens(self.prompt)
+        self.client.post_json.assert_called_once()
+
 
 def _mock_apply_template(messages: list[dict[str, str]], add_generation_prompt: bool) -> str:
     parts: list[str] = []

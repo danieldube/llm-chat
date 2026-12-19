@@ -59,6 +59,7 @@ class _StoryDependencies:
 
     assets: StoryAssets
     token_counter: TokenCounter
+    admission: CompletionAdmission
 
 
 @dataclass(slots=True)
@@ -124,8 +125,9 @@ class StoryGenerator:
         options: StoryGeneratorOptions,
     ) -> None:
         self._validate_options(options)
-        self._dependencies = _StoryDependencies(assets, token_counter)
-        self._admission = CompletionAdmission(token_counter)
+        self._dependencies = _StoryDependencies(
+            assets, token_counter, CompletionAdmission(token_counter)
+        )
         self._options = options
         self._diagnostics = _StoryDiagnostics(options.verbose, options.debug_log_path)
         self._completion_engine = CompletionEngine(
@@ -345,7 +347,7 @@ class StoryGenerator:
         if remaining_tokens <= 0:
             return None
         prompt = CompletionPrompt.from_messages(self._continuation_messages(story_so_far))
-        capacity = self._admission.evaluate(
+        capacity = self._dependencies.admission.evaluate(
             prompt,
             context_limit=self._options.ctx_size,
             requested_output=remaining_tokens,
@@ -424,7 +426,7 @@ class StoryGenerator:
 
     def _compute_prompt_budget(self, prompt: CompletionPrompt) -> StoryBudget:
         requested = self._options.max_tokens_override
-        capacity = self._admission.evaluate(
+        capacity = self._dependencies.admission.evaluate(
             prompt,
             context_limit=self._options.ctx_size,
             requested_output=self._options.ctx_size if requested is None else requested,
@@ -432,7 +434,7 @@ class StoryGenerator:
             reserved_tokens=self._options.reserved_tokens,
         )
         prompt_tokens = capacity.prompt_tokens
-        if capacity.output_tokens == 0:
+        if not capacity.output_tokens:
             required = prompt_tokens + self._options.reserved_tokens + 1
             raise ChatCliError(
                 "Story prompt is too large for the configured context window",
