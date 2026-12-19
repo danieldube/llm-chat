@@ -22,7 +22,7 @@ from llm_chat.chat import ChatSession
 from llm_chat.errors import ChatCliError
 from llm_chat.history import ChatHistoryRepository
 from llm_chat.server import HttpJsonClient
-from llm_chat.thinking import ThinkingResult
+from llm_chat.thinking import ThinkingPlanner, ThinkingResult
 from llm_chat.token_counter import CompletionPrompt
 
 
@@ -531,26 +531,47 @@ class ChatStreamingTests(unittest.TestCase):
         self.assertIn("Alice> Hello world", stream.getvalue())
 
     def test_request_reply_uses_direct_reply_when_private_planning_fails(self) -> None:
-        class _FailingPlanner:
-            def plan(self, **_kwargs: Any) -> Any:
-                raise ChatCliError("Private thinking candidate generation response was cut off")
-
         class MockClient(HttpJsonClient):
             def __init__(self) -> None:
                 super().__init__("http://localhost:8080")
-                self.payload: dict[str, Any] | None = None
+                self.private_payloads: list[dict[str, Any]] = []
+                self.visible_payloads: list[dict[str, Any]] = []
+
+            def post_json(self, path: str, payload: dict[str, Any]) -> Any:
+                self.private_payloads.append(payload)
+                if len(self.private_payloads) == 1:
+                    return {
+                        "choices": [{"message": {"content": "Compacted"}, "finish_reason": "stop"}]
+                    }
+                return {"choices": [{"message": {"content": ""}, "finish_reason": "length"}]}
 
             def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any:
-                self.payload = payload
+                self.visible_payloads.append(payload)
                 yield "A direct reply."
 
         client = MockClient()
+        planner = ThinkingPlanner(
+            client,
+            self.settings,
+            slot_id=1,
+            prompt="Plan",
+            max_tokens=128,
+            context_max_tokens=2000,
+            keep_recent_messages=1,
+            token_counter=self.token_counter,
+            verbose=False,
+            debug_dir=None,
+            status=lambda _: None,
+        )
         session = ChatSession(
             self.assets,
             self.settings,
             client,
+            slot_id=0,
             token_counter=self.token_counter,
-            thinking_planner=_FailingPlanner(),
+            thinking_planner=planner,
+            initial_strategy_ledger=["Older", "Recent"],
+            initial_strategy_summary="Existing strategy memory",
         )
         session._messages.append({"role": "user", "content": "Hi"})
 
@@ -558,11 +579,70 @@ class ChatStreamingTests(unittest.TestCase):
             reply = session._request_reply()
 
         self.assertEqual(reply, "A direct reply.")
-        self.assertIsNotNone(client.payload)
-        messages = client.payload["messages"] if client.payload is not None else []
-        self.assertFalse(
-            any("PRIVATE RESPONSE GUIDANCE" in message["content"] for message in messages)
+        self.assertEqual([p["id_slot"] for p in client.private_payloads], [1, 1])
+        self.assertIn("Compacted", str(client.private_payloads[1]["messages"]))
+        self.assertEqual([p["id_slot"] for p in client.visible_payloads], [0])
+        self.assertNotIn("PRIVATE RESPONSE GUIDANCE", str(client.visible_payloads[0]["messages"]))
+        self.assertEqual(session._strategy_ledger, ["Older", "Recent"])
+        self.assertEqual(session._strategy_summary, "Existing strategy memory")
+        self.assertEqual(session._last_strategy, "")
+
+    def test_background_memory_failure_leaves_snapshot_untouched(self) -> None:
+        class MockClient(HttpJsonClient):
+            def __init__(self) -> None:
+                super().__init__("http://localhost:8080")
+                self.payloads: list[dict[str, Any]] = []
+
+            def post_json(self, path: str, payload: dict[str, Any]) -> Any:
+                self.payloads.append(payload)
+                if len(self.payloads) == 1:
+                    return {
+                        "choices": [
+                            {
+                                "message": {"content": "oversized " * 150},
+                                "finish_reason": "stop",
+                            }
+                        ]
+                    }
+                return {"choices": [{"message": {"content": "Unconfirmed compression"}}]}
+
+        client = MockClient()
+        planner = ThinkingPlanner(
+            client,
+            self.settings,
+            slot_id=1,
+            prompt="Plan",
+            max_tokens=None,
+            context_max_tokens=2000,
+            keep_recent_messages=1,
+            token_counter=self.token_counter,
+            verbose=False,
+            debug_dir=None,
+            status=lambda _: None,
         )
+        messages = [{"role": "user", "content": "Hi"}]
+        session = ChatSession(
+            self.assets,
+            self.settings,
+            client,
+            token_counter=self.token_counter,
+            thinking_planner=planner,
+            initial_messages=messages,
+            initial_strategy_ledger=["Older", "Recent"],
+            initial_strategy_summary="Existing summary",
+        )
+        try:
+            session._start_background_maintenance()
+            session._finish_background_maintenance(apply=True)
+            self.assertEqual(session._strategy_ledger, ["Older", "Recent"])
+            self.assertEqual(session._strategy_summary, "Existing summary")
+            self.assertEqual(session._messages, messages)
+            self.assertEqual([p["id_slot"] for p in client.payloads], [1, 1])
+            self.assertIn(
+                "Compress this private strategy memory", str(client.payloads[1]["messages"])
+            )
+        finally:
+            session._shutdown_background_maintenance()
 
     def test_thinking_reply_validation_rejects_trailing_rule_commentary(self) -> None:
         reply = """Action: I close the file.

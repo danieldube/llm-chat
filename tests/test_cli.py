@@ -52,6 +52,18 @@ class CliValidationTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             parse_args(["--context-reduction-threshold-ratio", "1.2"])
 
+    def test_small_thinking_override_does_not_block_story_or_disabled_chat(self) -> None:
+        for mode, extra in (
+            ("story", ["--story-system-prompt", "story/system_prompt.txt"]),
+            ("chat", ["--disable-thinking"]),
+        ):
+            with (
+                self.subTest(mode=mode),
+                patch(f"llm_chat.cli._run_{mode}_mode", return_value=0) as start,
+            ):
+                self.assertEqual(run([mode, "--thinking-max-tokens", "127", *extra]), 0)
+                self.assertEqual(start.call_args.args[0].thinking_max_tokens, 127)
+
     def test_help_describes_context_budget_and_reduction_threshold_relationship(self) -> None:
         stream = StringIO()
         with self.assertRaises(SystemExit), redirect_stdout(stream):
@@ -479,7 +491,7 @@ class CliValidationTests(unittest.TestCase):
                         "repeat_penalty": 1.1,
                         "presence_penalty": 0.0,
                         "frequency_penalty": 0.0,
-                        "max_tokens": 128,
+                        "max_tokens": 64,
                     }
                 ),
                 encoding="utf-8",
@@ -493,43 +505,69 @@ class CliValidationTests(unittest.TestCase):
                 patch(
                     "llm_chat.cli.discover_remote_default_model",
                     return_value="/workspace/models/only.gguf",
-                ),
-                patch("llm_chat.cli.discover_remote_context_size", return_value=8192),
+                ) as discover_model,
+                patch(
+                    "llm_chat.cli.discover_remote_context_size", return_value=8192
+                ) as discover_context,
                 patch(
                     "llm_chat.cli.SharedLlamaServerGuard.ensure_server_running",
+                    autospec=True,
                     return_value="reused",
-                ),
+                ) as ensure_server,
                 patch("llm_chat.cli.discover_server_slots", return_value=slot_inventory),
                 patch("llm_chat.cli.ChatSession", autospec=True) as chat_session_cls,
                 patch("llm_chat.workflows.ThinkingPlanner", autospec=True) as planner_cls,
                 patch("llm_chat.cli.time.sleep", return_value=None),
             ):
                 chat_session_cls.return_value.run.return_value = None
-                exit_code = run(
-                    [
-                        "--host",
-                        "https://example.com",
-                        "--port",
-                        "8000",
-                        "--llama-cpp-path",
-                        str(root / "missing-llama-cpp"),
-                        "--system-prompt",
-                        str(system_prompt),
-                        "--character-profile",
-                        str(profile),
-                        "--generation-params",
-                        str(generation),
-                        "--thinking-prompt",
-                        str(thinking_prompt),
-                        "--chat-history-dir",
-                        str(history_dir),
-                        "--chat-id",
-                        "new",
-                    ]
-                )
+                argv = [
+                    "--host",
+                    "https://example.com",
+                    "--port",
+                    "8000",
+                    "--llama-cpp-path",
+                    str(root / "missing-llama-cpp"),
+                    "--system-prompt",
+                    str(system_prompt),
+                    "--character-profile",
+                    str(profile),
+                    "--generation-params",
+                    str(generation),
+                    "--thinking-prompt",
+                    str(thinking_prompt),
+                    "--chat-history-dir",
+                    str(history_dir),
+                    "--chat-id",
+                    "new",
+                ]
+                with self.assertRaisesRegex(ChatCliError, "127.*too small"):
+                    run(argv + ["--thinking-max-tokens", "127"])
+                discover_model.assert_not_called()
+                ensure_server.assert_not_called()
+                discover_context.assert_not_called()
+                planner_cls.assert_not_called()
 
-            self.assertEqual(exit_code, 0)
-            self.assertEqual(planner_cls.call_args.kwargs["context_max_tokens"], 8192)
+                for override in (None, 128):
+                    with self.subTest(override=override):
+                        extra = [] if override is None else ["--thinking-max-tokens", str(override)]
+                        self.assertEqual(run(argv + extra), 0)
+                        self.assertEqual(planner_cls.call_args.kwargs["context_max_tokens"], 8192)
+                        self.assertEqual(planner_cls.call_args.kwargs["max_tokens"], override)
+                        self.assertEqual(planner_cls.call_args.kwargs["slot_id"], 1)
+                        self.assertEqual(planner_cls.call_args.args[1].max_tokens, 64)
+                self.assertEqual(discover_model.call_count, 2)
+                self.assertEqual(ensure_server.call_count, 2)
+
+                explicit_context = argv + ["--ctx-size", "16384", "--context-max-tokens", "7000"]
+                self.assertEqual(run(explicit_context), 0)
+                guard = ensure_server.call_args.args[0]
+                self.assertEqual(guard._server_options.ctx_size, 16384)
+                self.assertEqual(chat_session_cls.call_args.kwargs["context_max_tokens"], 7000)
+                self.assertEqual(planner_cls.call_args.kwargs["context_max_tokens"], 8192)
+
+                discover_context.side_effect = ChatCliError("Server did not report a context size")
+                self.assertEqual(run(explicit_context), 0)
+                self.assertEqual(planner_cls.call_args.kwargs["context_max_tokens"], 16384)
 
     def test_remote_mode_skips_auto_discovery_when_model_and_ctx_are_overridden(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:

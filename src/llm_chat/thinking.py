@@ -1,8 +1,5 @@
 """Private, non-streaming strategy planning for roleplay replies."""
 
-# The product contract fixes the planner constructor and its three-stage transaction.
-# Keeping that state together makes slot-pinned, append-only requests auditable; splitting
-# it solely to satisfy the project's intentionally tiny generic lint thresholds obscures it.
 # pylint: disable=too-complex,too-many-arguments
 # pylint: disable=too-many-branches,too-many-nested-blocks
 # pylint: disable=too-many-instance-attributes,too-many-locals,too-many-positional-arguments
@@ -11,8 +8,10 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from enum import StrEnum
+from itertools import count as sequence_count
 from pathlib import Path
 from typing import Any
 
@@ -26,31 +25,58 @@ from llm_chat.token_counter import CompletionPrompt, TokenCounter
 # rather than feeding a partial strategy into the visible-reply prompt.
 MAX_THINKING_CONTINUATION_SEGMENTS = 3
 
-# Private stages have deliberately different products.  Sharing the visible-reply
-# limit (usually hundreds of tokens) makes the later append-only stages consume the
-# whole slot even though a candidate list, comparison, and final instruction should
-# all be compact.  These are targets, not promises: the configured CLI limit remains
-# an upper bound and the measured slot capacity can lower a target, but never below
-# the useful minimum for that stage.
-_THINKING_STAGE_OUTPUT_TARGETS = {
-    "candidate generation": 256,
-    "comparison": 256,
-    "strategy condensation": 96,
-    "strategy-memory reduction": 256,
-}
-_THINKING_STAGE_MINIMUM_OUTPUTS = {
-    "candidate generation": 128,
-    "comparison": 128,
-    "strategy condensation": 48,
-    "strategy-memory reduction": 128,
-}
 
-# Private planning performs better with substantial unused attention capacity.  This
-# is a prompt ceiling, separate from the hard context limit and the per-stage
-# completion reservation below.  It deliberately applies to every private request,
-# including continuations and strategy-memory maintenance.
-THINKING_PROMPT_MAX_RATIO = 0.55
-THINKING_MEMORY_MAX_RATIO = 0.15
+class ThinkingStage(StrEnum):
+    CANDIDATES = "candidate generation"
+    COMPARISON = "comparison"
+    CONDENSATION = "strategy condensation"
+    MEMORY = "strategy-memory reduction"
+
+
+@dataclass(frozen=True, slots=True)
+class StageBudget:
+    target: int
+    minimum: int
+
+
+_STAGE_BUDGETS = {
+    ThinkingStage.CANDIDATES: StageBudget(256, 128),
+    ThinkingStage.COMPARISON: StageBudget(256, 128),
+    ThinkingStage.CONDENSATION: StageBudget(96, 48),
+    ThinkingStage.MEMORY: StageBudget(256, 128),
+}
+MINIMUM_CHAT_THINKING_TOKENS = max(budget.minimum for budget in _STAGE_BUDGETS.values())
+
+
+@dataclass(frozen=True, slots=True)
+class ThinkingBudgetPolicy:  # pylint: disable=too-many-public-methods
+    context_size: int
+    override: int | None
+
+    def prompt_ceiling(self) -> int:
+        return 55 * self.context_size // 100
+
+    def memory_ceiling(self) -> int:
+        return 15 * self.context_size // 100
+
+    @staticmethod
+    def default_cap(stage: ThinkingStage) -> int:
+        return _STAGE_BUDGETS[stage].target * MAX_THINKING_CONTINUATION_SEGMENTS
+
+    def attempt_cap(self, stage: ThinkingStage) -> int:
+        default = self.default_cap(stage)
+        return default if self.override is None else min(default, self.override)
+
+    @staticmethod
+    def stage_budget(stage: ThinkingStage) -> StageBudget:
+        return _STAGE_BUDGETS[stage]
+
+    def request_allowance(self, stage: ThinkingStage, remaining: int) -> int:
+        return min(self.stage_budget(stage).target, remaining)
+
+    def prompt_limit(self, minimum_output: int) -> int:
+        return min(self.prompt_ceiling(), self.context_size - minimum_output)
+
 
 # The private planner needs the character settings and the agency/turn boundaries,
 # but not the full final-reply contract.  Reusing that contract made the planner's
@@ -81,20 +107,8 @@ class ThinkingMemory:
     strategy_ledger: tuple[str, ...]
 
 
-@dataclass(frozen=True, slots=True)
-class _ThinkingRequestBudget:
-    """Measured capacity for one planner request."""
-
-    prompt_tokens: int
-    configured_max_tokens: int
-    stage_target_tokens: int
-    minimum_output_tokens: int
-    effective_max_tokens: int
-    context_max_tokens: int
-
-
 class ThinkingPlanner:
-    """Plans a compact private instruction in three append-only requests."""
+    """Plans a compact private instruction in three independently budgeted stages."""
 
     def __init__(
         self,
@@ -103,7 +117,7 @@ class ThinkingPlanner:
         *,
         slot_id: int,
         prompt: str,
-        max_tokens: int,
+        max_tokens: int | None,
         context_max_tokens: int,
         keep_recent_messages: int,
         token_counter: TokenCounter,
@@ -112,12 +126,11 @@ class ThinkingPlanner:
         status: Callable[[str], None],
     ) -> None:
         self._client, self._settings, self._slot_id = client, settings, slot_id
-        self._prompt, self._max_tokens = prompt, max_tokens
-        self._context_max_tokens, self._keep = context_max_tokens, keep_recent_messages
+        self._prompt, self._keep = prompt, keep_recent_messages
+        self._policy = ThinkingBudgetPolicy(context_max_tokens, max_tokens)
         self._counter, self._verbose = token_counter, verbose
         self._debug_dir, self._status = debug_dir, status
-        self._attempt = 0
-        self._request_diagnostics: list[str] = []
+        self._artifact_ids = sequence_count(1)
 
     def plan(
         self,
@@ -127,8 +140,6 @@ class ThinkingPlanner:
         strategy_ledger: list[str],
         strategy_summary: str = "",
     ) -> ThinkingResult:
-        self._request_diagnostics = []
-        planner_context = self._planner_context(system_message)
         candidate_task = (
             "Generate exactly three plausible immediate response strategies. "
             "Each strategy must use only facts established by the latest user message "
@@ -155,207 +166,222 @@ class ThinkingPlanner:
             "for the visible reply. Use only the selected strategy; do not add "
             "new premises, explanations, or commentary about the strategy."
         )
-        candidates = ""
-        previous_comparison = ""
-        comparison_feedback = ""
-        for attempt in range(2):
-            self._attempt += 1
-            comparison = ""
-            strategy = ""
-            base: list[dict[str, str]] = []
-            stage = "context reduction"
-            try:
-                ledger, summary = self._reduce(
-                    strategy_ledger, strategy_summary, planner_context, messages
-                )
-                ledger, summary = self._bound_strategy_memory(
-                    ledger, summary, planner_context, messages
-                )
-                planning_messages = self._compact_planning_messages(
-                    planner_context,
-                    messages,
-                    summary,
-                    ledger,
-                    candidate_task,
-                    comparison_task,
-                    condensation_task,
-                )
-                base = self._planning_base(planner_context, planning_messages, summary, ledger)
-                if not candidates:
-                    stage = "candidate generation"
-                    self._status("Thinking> generating strategies")
-                    candidates = self._call(
-                        base + [{"role": "user", "content": candidate_task}],
-                        self._max_tokens,
-                        stage="candidate generation",
-                    )
-                    self._require_complete_candidates(candidates)
-
-                stage = "comparison"
-                self._status("Thinking> comparing strategies")
-                comparison_messages = base + [
-                    {"role": "user", "content": candidate_task},
-                    {"role": "assistant", "content": candidates},
-                    {"role": "user", "content": comparison_task},
-                ]
-                if previous_comparison:
-                    comparison_messages.extend(
-                        [
-                            {"role": "assistant", "content": previous_comparison},
-                            {
-                                "role": "user",
-                                "content": (
-                                    "The previous comparison was rejected because: "
-                                    f"{comparison_feedback}. Rewrite only the comparison in "
-                                    "the exact requested format."
-                                ),
-                            },
-                        ]
-                    )
-                comparison = self._call(
-                    comparison_messages,
-                    self._max_tokens,
-                    stage="comparison",
-                )
-                self._require_complete_comparison(comparison)
-
-                stage = "strategy condensation"
-                self._status("Thinking> condensing selected strategy")
-                strategy = self._call(
-                    base
-                    + [
-                        {"role": "user", "content": candidate_task},
-                        {"role": "assistant", "content": candidates},
-                        {"role": "user", "content": comparison_task},
-                        {"role": "assistant", "content": comparison},
-                        {
-                            "role": "user",
-                            "content": condensation_task,
-                        },
-                    ],
-                    self._max_tokens,
-                    stage="strategy condensation",
-                )
-                self._artifact(attempt + 1, base, candidates, comparison, strategy)
-                return ThinkingResult(
-                    strategy=strategy, strategy_summary=summary, strategy_ledger=tuple(ledger)
-                )
-            except ChatCliError as error:
-                self._artifact(
-                    attempt + 1,
-                    base or [{"role": "system", "content": planner_context}, *messages],
-                    candidates=candidates,
-                    comparison=comparison,
-                    strategy=strategy,
-                    failure=str(error),
-                )
-                # A context-budget or continuation failure will be identical on
-                # an unchanged retry.  Preserve its actionable diagnostics rather
-                # than masking it with the generic retry error.
-                raise
-            except ValueError as error:
-                artifact_path = self._artifact(
-                    attempt + 1,
-                    base or [{"role": "system", "content": planner_context}, *messages],
-                    candidates=candidates,
-                    comparison=comparison,
-                    strategy=strategy,
-                    failure=str(error),
-                )
-                if stage == "candidate generation":
-                    candidates = ""
-                elif stage == "comparison":
-                    previous_comparison = comparison
-                    comparison_feedback = str(error)
-                if attempt:
-                    raise ChatCliError(
-                        f"Private thinking {stage} failed after retry: {error}",
-                        hints=[
-                            "Try a model that reliably follows the requested numbered format",
-                            "Inspect the thinking artifact for the rejected planner output",
-                            "Use --disable-thinking to use direct replies",
-                        ],
-                        log_path=artifact_path,
-                    ) from error
-                if stage == "comparison":
-                    self._status(
-                        "Thinking> comparison format was invalid; retrying comparison once"
-                    )
-                else:
-                    self._status(f"Thinking> {stage} output was invalid; retrying once")
-        raise AssertionError("unreachable")
-
-    def _compact_planning_messages(
-        self,
-        planner_context: str,
-        messages: list[dict[str, str]],
-        summary: str,
-        ledger: list[str],
-        candidate_task: str,
-        comparison_task: str,
-        condensation_task: str,
-    ) -> list[dict[str, str]]:
-        """Keep the newest useful history while reserving room for every plan stage."""
-        selected = list(messages)
-        projected_tail = [
-            {"role": "user", "content": candidate_task},
-            {"role": "assistant", "content": ""},
-            {"role": "user", "content": comparison_task},
-            {"role": "assistant", "content": ""},
-            {"role": "user", "content": condensation_task},
-        ]
-        output_allowance = self._stage_target("candidate generation") + self._stage_target(
-            "comparison"
+        diagnostics: list[str] = []
+        answers: dict[ThinkingStage, str] = {}
+        base: list[dict[str, str]] | None = None
+        repair_used = False
+        stage_tasks = (
+            (
+                ThinkingStage.CANDIDATES,
+                "generating strategies",
+                candidate_task,
+                self._require_complete_candidates,
+            ),
+            (
+                ThinkingStage.COMPARISON,
+                "comparing strategies",
+                comparison_task,
+                self._require_complete_comparison,
+            ),
+            (ThinkingStage.CONDENSATION, "condensing selected strategy", condensation_task, None),
         )
-        ceiling = int(self._context_max_tokens * THINKING_PROMPT_MAX_RATIO)
-        while True:
-            base = self._planning_base(planner_context, selected, summary, ledger)
-            prompt = CompletionPrompt.from_messages(base + projected_tail, enable_thinking=False)
-            projected_tokens = self._counter.count_completion_tokens(prompt) + output_allowance
-            if projected_tokens <= ceiling or len(selected) <= 1:
-                break
-            selected.pop(0)
-        if projected_tokens > ceiling:
+        tail: list[dict[str, str]] = []
+        try:
+            planner_context, ledger, summary = self._prepare_memory(
+                system_message, messages, strategy_ledger, strategy_summary, diagnostics
+            )
+            prefix = self._planner_prefix(planner_context)
+            history = messages[:-1]
+            if history and history[0]["role"] == "system":
+                prefix.append(history[0])
+                history = history[1:]
+            required_tail = [
+                *messages[-1:],
+                {"role": "system", "content": self._memory(summary, ledger)},
+            ]
+            projected_tail = [
+                *required_tail,
+                {"role": "user", "content": candidate_task},
+                {"role": "assistant", "content": ""},
+                {"role": "user", "content": comparison_task},
+                {"role": "assistant", "content": ""},
+                {"role": "user", "content": condensation_task},
+            ]
+            history = self._project_history(prefix, history, projected_tail, diagnostics)
+            base = [*prefix, *history, *required_tail]
+            for stage, status, task, validate in stage_tasks:
+                self._status(f"Thinking> {status}")
+                tail.append({"role": "user", "content": task})
+                repair: list[dict[str, str]] = []
+                while True:
+                    answer = self._call(
+                        required_tail + tail + repair,
+                        stage=stage,
+                        prefix=prefix,
+                        history=history,
+                        diagnostics=diagnostics,
+                    )
+                    answers[stage] = answer
+                    try:
+                        self._require_nonblank(answer)
+                        if validate is not None:
+                            validate(answer)
+                    except ValueError as error:
+                        if repair_used:
+                            raise ChatCliError(
+                                f"Private thinking {stage} failed after retry: {error}",
+                                hints=[
+                                    "Try a model that follows the requested format",
+                                    "Use --disable-thinking to use direct replies",
+                                ],
+                            ) from error
+                        self._plan_artifact(repair_used, base, answers, diagnostics, str(error))
+                        repair_used = True
+                        if stage == ThinkingStage.COMPARISON:
+                            self._status(
+                                "Thinking> comparison format was invalid; retrying comparison once"
+                            )
+                            if answer:
+                                repair.append({"role": "assistant", "content": answer})
+                            repair.append(
+                                {
+                                    "role": "user",
+                                    "content": (
+                                        f"The previous comparison was rejected because: {error}. "
+                                        "Rewrite only the comparison in the exact requested format."
+                                    ),
+                                }
+                            )
+                        else:
+                            self._status(f"Thinking> {stage} output was invalid; retrying once")
+                    else:
+                        tail.append({"role": "assistant", "content": answer})
+                        break
+        except ChatCliError as error:
+            path = self._plan_artifact(repair_used, base, answers, diagnostics, str(error))
+            if path is not None and error.log_path is None:
+                raise ChatCliError(error.message, hints=error.hints, log_path=path) from error
+            raise
+        self._plan_artifact(repair_used, base, answers, diagnostics)
+        return ThinkingResult(answers[ThinkingStage.CONDENSATION], summary, tuple(ledger))
+
+    def _plan_artifact(
+        self,
+        repair_used: bool,
+        base: list[dict[str, str]] | None,
+        answers: dict[ThinkingStage, str],
+        diagnostics: list[str],
+        failure: str = "",
+    ) -> Path | None:
+        return self._artifact(
+            2 if repair_used else 1,
+            base,
+            answers.get(ThinkingStage.CANDIDATES, ""),
+            answers.get(ThinkingStage.COMPARISON, ""),
+            answers.get(ThinkingStage.CONDENSATION, ""),
+            failure,
+            diagnostics=diagnostics,
+        )
+
+    @staticmethod
+    def _require_nonblank(text: str) -> None:
+        if not text:
+            raise ValueError("planner returned empty response")
+
+    def _project_history(
+        self,
+        prefix: list[dict[str, str]],
+        history: list[dict[str, str]],
+        tail: list[dict[str, str]],
+        diagnostics: list[str],
+    ) -> list[dict[str, str]]:
+        """Reserve one first-pass grant each for the projected assistant outputs."""
+        reserve = sum(
+            self._policy.request_allowance(stage, self._policy.attempt_cap(stage))
+            for stage in (ThinkingStage.CANDIDATES, ThinkingStage.COMPARISON)
+        )
+        limit = self._policy.prompt_limit(
+            self._policy.stage_budget(ThinkingStage.CONDENSATION).minimum
+        )
+        dropped, _, count = self._fit_prompt(prefix, history, tail, limit - reserve)
+        projected = count + reserve
+        diagnostics.append(
+            f"- projected planning context: kept_optional={len(history) - dropped}/{len(history)}, "
+            f"projected_final={projected}, ceiling={limit}"
+        )
+        if projected > limit:
             raise ChatCliError(
                 "Private thinking cannot preserve its quality reserve "
-                f"({projected_tokens} projected tokens exceed the "
-                f"{ceiling}-token planning ceiling)",
+                f"({projected} projected tokens with required context exceed the "
+                f"{limit}-token planning ceiling)",
                 hints=[
-                    "Shorten the thinking prompt or roleplay assets",
-                    "Reduce --context-keep-recent-messages to shorten the chat request",
+                    "Shorten the thinking prompt, roleplay assets, or conversation summary",
                     "Increase --ctx-size if the server supports a larger per-slot context window",
                 ],
             )
-        if len(selected) != len(messages):
+        if dropped:
             self._status("Thinking> reducing conversation context for planning quality")
-        self._request_diagnostics.append(
-            "- planning context: "
-            f"kept_messages={len(selected)}/{len(messages)}, projected_final={projected_tokens}, "
-            f"ceiling={ceiling} ({THINKING_PROMPT_MAX_RATIO:.0%} of context)"
-        )
-        return selected
+        return history[dropped:]
 
-    def _planning_base(
-        self, planner_context: str, messages: list[dict[str, str]], summary: str, ledger: list[str]
-    ) -> list[dict[str, str]]:
+    def _fit_prompt(
+        self,
+        prefix: Sequence[dict[str, str]],
+        history: Sequence[dict[str, str]],
+        tail: Sequence[dict[str, str]],
+        limit: int,
+    ) -> tuple[int, CompletionPrompt, int]:
+        """Find a measured fit by dropping an optional prefix of conversation history."""
+
+        def measure(dropped: int) -> tuple[int, CompletionPrompt, int]:
+            prompt = CompletionPrompt.from_messages(
+                [*prefix, *history[dropped:], *tail], enable_thinking=False
+            )
+            return dropped, prompt, self._counter.count_completion_tokens(prompt)
+
+        available = len(history)
+        fit = measure(0)
+        if fit[2] <= limit or not available:
+            return fit
+
+        oversized, dropped = 0, 1
+        while True:
+            fit = measure(dropped)
+            if fit[2] <= limit:
+                break
+            if dropped == available:
+                # The required-only prompt was measured even if no sampled suffix fit.
+                return fit
+            oversized, dropped = dropped, min(2 * dropped, available)
+
+        # Counts can be nonmonotonic. Retain a measured fit and refine only this interval.
+        while fit[0] - oversized > 1:
+            middle = (fit[0] + oversized) // 2
+            candidate = measure(middle)
+            if candidate[2] <= limit:
+                fit = candidate
+            else:
+                oversized = middle
+        return fit
+
+    def _planner_prefix(self, planner_context: str) -> list[dict[str, str]]:
         return [
             {"role": "system", "content": self._prompt},
             {"role": "system", "content": planner_context},
-            *messages,
-            {"role": "system", "content": self._memory(summary, ledger)},
         ]
 
     def _bound_strategy_memory(
-        self, ledger: list[str], summary: str, system: str, messages: list[dict[str, str]]
+        self,
+        ledger: list[str],
+        summary: str,
+        system: str,
+        messages: list[dict[str, str]],
+        diagnostics: list[str] | None = None,
     ) -> tuple[list[str], str]:
         """Limit private memory so it cannot crowd out the current decision."""
         if not ledger and not summary:
             return ledger, summary
-        memory_ceiling = int(self._context_max_tokens * THINKING_MEMORY_MAX_RATIO)
-        memory_tokens = self._counter.count_message_tokens(
-            [{"role": "system", "content": self._memory(summary, ledger)}],
-            add_generation_prompt=False,
-        )
+        memory_ceiling = self._policy.memory_ceiling()
+        memory_tokens = self._memory_tokens(summary, ledger)
         if memory_tokens <= memory_ceiling:
             return ledger, summary
         self._status("Thinking> reducing strategy context for planning quality")
@@ -365,14 +391,13 @@ class ThinkingPlanner:
             "Compress this private strategy memory into only unresolved "
             "constraints and anti-repetition guidance. Omit superseded details.\n"
             + self._memory(summary, ledger),
+            diagnostics,
         )
-        compacted_tokens = self._counter.count_message_tokens(
-            [{"role": "system", "content": self._memory(compacted, [])}],
-            add_generation_prompt=False,
-        )
+        compacted_tokens = self._memory_tokens(compacted, [])
         if compacted_tokens > memory_ceiling:
             raise ChatCliError(
-                "Private strategy memory remains too large for the planning quality reserve",
+                "Private strategy memory remains too large after compression "
+                f"({compacted_tokens} tokens > {memory_ceiling}-token memory ceiling)",
                 hints=[
                     "Shorten previous private strategy guidance",
                     "Increase --ctx-size if the server supports a larger per-slot context window",
@@ -380,6 +405,12 @@ class ThinkingPlanner:
                 ],
             )
         return [], compacted
+
+    def _memory_tokens(self, summary: str, ledger: list[str]) -> int:
+        return self._counter.count_message_tokens(
+            [{"role": "system", "content": self._memory(summary, ledger)}],
+            add_generation_prompt=False,
+        )
 
     @staticmethod
     def _planner_context(system_message: str) -> str:
@@ -406,16 +437,42 @@ class ThinkingPlanner:
         strategy_summary: str = "",
     ) -> ThinkingMemory:
         """Compact a copied strategy-memory snapshot without mutating caller state."""
-        ledger, summary = self._reduce(
-            strategy_ledger,
-            strategy_summary,
-            system_message,
-            messages,
-        )
+        diagnostics: list[str] = []
+        try:
+            _, ledger, summary = self._prepare_memory(
+                system_message, messages, strategy_ledger, strategy_summary, diagnostics
+            )
+        except ChatCliError as error:
+            path = self._artifact(None, None, failure=str(error), diagnostics=diagnostics)
+            if path is not None and error.log_path is None:
+                raise ChatCliError(error.message, hints=error.hints, log_path=path) from error
+            raise
+        if diagnostics:
+            self._artifact(None, None, diagnostics=diagnostics)
         return ThinkingMemory(strategy_summary=summary, strategy_ledger=tuple(ledger))
 
+    def _prepare_memory(
+        self,
+        system_message: str,
+        messages: list[dict[str, str]],
+        ledger: list[str],
+        summary: str,
+        diagnostics: list[str],
+    ) -> tuple[str, list[str], str]:
+        planner_context = self._planner_context(system_message)
+        ledger, summary = self._reduce(ledger, summary, planner_context, messages, diagnostics)
+        ledger, summary = self._bound_strategy_memory(
+            ledger, summary, planner_context, messages, diagnostics
+        )
+        return planner_context, ledger, summary
+
     def _reduce(
-        self, ledger: list[str], summary: str, system: str, messages: list[dict[str, str]]
+        self,
+        ledger: list[str],
+        summary: str,
+        system: str,
+        messages: list[dict[str, str]],
+        diagnostics: list[str] | None = None,
     ) -> tuple[list[str], str]:
         if len(ledger) <= self._keep:
             return list(ledger), summary.strip()
@@ -427,27 +484,34 @@ class ThinkingPlanner:
             "Summarize older private strategies compactly. "
             f"Previous summary: {summary or '(none)'}\nStrategies:\n"
             + "\n".join(f"- {x}" for x in older),
+            diagnostics,
         )
 
     def _summarize_strategy_memory(
-        self, system: str, messages: list[dict[str, str]], task: str
+        self,
+        system: str,
+        messages: list[dict[str, str]],
+        task: str,
+        diagnostics: list[str] | None,
     ) -> str:
         """Fit optional history around the actual strategy-memory request."""
-        stage = "strategy-memory reduction"
-        ceiling = min(
-            int(self._context_max_tokens * THINKING_PROMPT_MAX_RATIO),
-            self._context_max_tokens - _THINKING_STAGE_MINIMUM_OUTPUTS[stage],
+        stage = ThinkingStage.MEMORY
+        result = self._call(
+            [{"role": "user", "content": task}],
+            stage=stage,
+            prefix=self._planner_prefix(system),
+            history=messages,
+            diagnostics=diagnostics,
         )
-        prefix = [
-            {"role": "system", "content": self._prompt},
-            {"role": "system", "content": system},
-        ]
-        for start in range(len(messages) + 1):
-            request = [*prefix, *messages[start:], {"role": "user", "content": task}]
-            prompt = CompletionPrompt.from_messages(request, enable_thinking=False)
-            if self._counter.count_completion_tokens(prompt) <= ceiling:
-                break
-        return self._call(request, self._max_tokens, stage=stage)
+        if not result:
+            raise ChatCliError(
+                f"Private thinking {stage} returned empty completed memory",
+                hints=[
+                    "Try a model that reliably summarizes strategy memory",
+                    "Use --disable-thinking",
+                ],
+            )
+        return result
 
     def _memory(self, summary: str, ledger: list[str]) -> str:
         rows = (
@@ -462,153 +526,174 @@ class ThinkingPlanner:
     def _call(
         self,
         messages: list[dict[str, str]],
-        max_tokens: int,
         *,
-        stage: str = "planning",
+        stage: ThinkingStage,
+        prefix: Sequence[dict[str, str]] = (),
+        history: Sequence[dict[str, str]] = (),
+        diagnostics: list[str] | None = None,
     ) -> str:
-        """Return a finished planning response, requesting continuations when needed."""
-        response_messages = list(messages)
-        response_parts: list[str] = []
-        for segment_number in range(1, MAX_THINKING_CONTINUATION_SEGMENTS + 1):
-            value, finish_reason, budget = self._request(
-                response_messages,
-                max_tokens,
-                stage=stage,
-            )
-            response_parts.append(value)
-            if finish_reason != "length":
-                return self._join_segments(response_parts)
-
-            if segment_number == MAX_THINKING_CONTINUATION_SEGMENTS:
-                raise ChatCliError(
-                    f"Private thinking {stage} response was cut off before completion "
-                    f"(prompt={budget.prompt_tokens}, output_limit={budget.effective_max_tokens}, "
-                    f"context={budget.context_max_tokens})",
-                    hints=[
-                        "The chat will use a direct reply for this turn",
-                        "Shorten the thinking prompt or roleplay assets if this repeats",
-                        "Increase --ctx-size only if the server's actual context window "
-                        "is too small",
-                    ],
-                )
-
-            self._status(
-                "Thinking> continuing planning response "
-                f"{segment_number}/{MAX_THINKING_CONTINUATION_SEGMENTS - 1}"
-            )
-            response_messages = [
-                *messages,
-                {"role": "assistant", "content": self._join_segments(response_parts)},
-                {
-                    "role": "user",
-                    "content": (
-                        "Continue exactly where your previous response stopped. "
-                        "Do not repeat any prior text; finish the requested answer."
-                    ),
-                },
-            ]
-        raise AssertionError("unreachable")
-
-    def _stage_target(self, stage: str) -> int:
-        """Return the configured upper bound for a stage's compact output."""
-        return min(self._max_tokens, _THINKING_STAGE_OUTPUT_TARGETS.get(stage, self._max_tokens))
-
-    def _request(
-        self, messages: list[dict[str, str]], max_tokens: int, *, stage: str
-    ) -> tuple[str, str | None, _ThinkingRequestBudget]:
-        prompt = CompletionPrompt.from_messages(messages, enable_thinking=False)
-        stage_target = min(max_tokens, _THINKING_STAGE_OUTPUT_TARGETS.get(stage, max_tokens))
-        minimum_output = _THINKING_STAGE_MINIMUM_OUTPUTS.get(stage, stage_target)
-        if stage_target < minimum_output:
+        """Return a confirmed completion within one stage attempt."""
+        if diagnostics is None:
+            diagnostics = []
+        cap = remaining = self._policy.attempt_cap(stage)
+        minimum = self._policy.stage_budget(stage).minimum
+        if remaining < minimum:
             raise ChatCliError(
-                f"--thinking-max-tokens ({max_tokens}) is too small for {stage} "
-                f"(minimum: {minimum_output})",
+                f"--thinking-max-tokens ({remaining}) is too small for {stage} "
+                f"(minimum: {minimum})",
                 hints=[
-                    f"Set --thinking-max-tokens to at least {minimum_output}",
-                    "Use --disable-thinking to generate direct replies instead",
-                    "Keep the default thinking limit for structured private planning",
+                    f"Set --thinking-max-tokens to at least {minimum}",
+                    "Use --disable-thinking",
                 ],
             )
-        quality_ceiling = int(self._context_max_tokens * THINKING_PROMPT_MAX_RATIO)
+        partial = ""
+        initial_history_count = len(history)
+        for segment in range(1, MAX_THINKING_CONTINUATION_SEGMENTS + 1):
+            continuation = []
+            if partial:
+                continuation = [
+                    {"role": "assistant", "content": partial},
+                    {
+                        "role": "user",
+                        "content": (
+                            "Continue exactly where your previous response stopped. "
+                            "Do not repeat any prior text; finish the requested answer."
+                        ),
+                    },
+                ]
+            detail = f"{stage} segment {segment}/{MAX_THINKING_CONTINUATION_SEGMENTS}"
+            dropped, prompt, _ = self._fit_prompt(
+                prefix, history, messages + continuation, self._policy.prompt_limit(minimum)
+            )
+            history = history[dropped:]
+            value, finish_reason, grant = self._request(
+                prompt,
+                stage=stage,
+                detail=detail,
+                kept_optional=len(history),
+                available_optional=initial_history_count,
+                allowance=self._policy.request_allowance(stage, remaining),
+                minimum=minimum,
+                remaining=remaining,
+                diagnostics=diagnostics,
+            )
+            if finish_reason == "stop":
+                # A blank final segment cannot confirm the preceding partial answer.
+                return self._join_segments(partial, value).strip() if value.strip() else ""
+
+            remaining -= grant
+            limits = []
+            if not remaining:
+                limits.append("cumulative allowance exhausted")
+            if segment == MAX_THINKING_CONTINUATION_SEGMENTS:
+                limits.append("segment limit exhausted")
+            if limits:
+                hints = [
+                    "Shorten the thinking prompt, roleplay assets, or requested planning output",
+                    "Increase --ctx-size if the server supports a larger per-slot context window",
+                ]
+                default_cap = self._policy.default_cap(stage)
+                if cap < default_cap and not remaining:
+                    hints.append(f"Raise --thinking-max-tokens up to {default_cap} for this stage")
+                raise ChatCliError(
+                    f"Private thinking {detail} was cut off before completion "
+                    f"({', '.join(limits)}, cap={cap}, remaining={remaining}, last grant={grant})",
+                    hints=hints,
+                )
+            if not value.strip():
+                raise ChatCliError(
+                    f"Private thinking {detail} cutoff made no progress "
+                    f"(cap={cap}, remaining={remaining}, last grant={grant})",
+                    hints=[
+                        "Check the llama-server log",
+                        "Try a model that reliably produces planning text",
+                    ],
+                )
+            partial = self._join_segments(partial, value)
+            minimum = 1
+            self._status(
+                f"Thinking> continuing planning response {segment}/"
+                f"{MAX_THINKING_CONTINUATION_SEGMENTS - 1}"
+            )
+        raise AssertionError("unreachable")
+
+    def _request(
+        self,
+        prompt: CompletionPrompt,
+        *,
+        stage: ThinkingStage,
+        detail: str,
+        kept_optional: int,
+        available_optional: int,
+        allowance: int,
+        minimum: int,
+        remaining: int,
+        diagnostics: list[str],
+    ) -> tuple[str, str, int]:
+        context = self._policy.context_size
         capacity = CompletionAdmission(self._counter).evaluate(
             prompt,
-            context_limit=self._context_max_tokens,
-            requested_output=stage_target,
-            minimum_output=minimum_output,
+            context_limit=context,
+            requested_output=allowance,
+            minimum_output=minimum,
         )
-        count = capacity.prompt_tokens
-        if count > quality_ceiling:
+        count, grant = capacity.prompt_tokens, capacity.output_tokens
+        ceiling = self._policy.prompt_ceiling()
+        admitted = count <= ceiling and capacity.admitted
+        diagnostics.append(
+            f"- {detail}: cap={self._policy.attempt_cap(stage)}, remaining={remaining}, "
+            f"prompt={count}, configured_override={self._policy.override}, "
+            f"stage_target={self._policy.stage_budget(stage).target}, minimum_output={minimum}, "
+            f"effective_output={grant if admitted else 0}, context={context}, "
+            f"kept_optional={kept_optional}/{available_optional}, admitted={admitted}"
+        )
+        if not admitted:
+            reason = (
+                f"{count} prompt tokens > {ceiling} quality ceiling"
+                if count > ceiling
+                else f"{count} prompt + {minimum} required output > {context} context tokens"
+            )
             raise ChatCliError(
-                "Private thinking request would exceed its planning quality ceiling "
-                f"({count} prompt tokens > {quality_ceiling}, "
-                f"{THINKING_PROMPT_MAX_RATIO:.0%} of context)",
+                f"Private thinking {detail} cannot fit its measured required prompt ({reason})",
                 hints=[
-                    "Shorten the thinking prompt or roleplay assets",
-                    "Reduce --context-keep-recent-messages to shorten the chat request",
+                    "Shorten the thinking prompt, roleplay assets, or strategy memory",
                     "Increase --ctx-size if the server supports a larger per-slot context window",
                 ],
             )
-        effective_max_tokens = capacity.output_tokens
-        if not capacity.admitted:
-            raise ChatCliError(
-                f"Thinking {stage} request cannot reserve a useful response "
-                f"({count} prompt + {minimum_output} required output > "
-                f"{self._context_max_tokens} context tokens)",
-                hints=[
-                    (
-                        "Increase --ctx-size to at least "
-                        f"{count + minimum_output} for the server's per-slot context window"
-                    ),
-                    (
-                        "Lower --context-keep-recent-messages to reduce the chat history "
-                        "sent to the planner"
-                    ),
-                    "Shorten the thinking prompt, roleplay assets, or strategy memory",
-                ],
-            )
-        budget = _ThinkingRequestBudget(
-            prompt_tokens=count,
-            configured_max_tokens=max_tokens,
-            stage_target_tokens=stage_target,
-            minimum_output_tokens=minimum_output,
-            effective_max_tokens=effective_max_tokens,
-            context_max_tokens=self._context_max_tokens,
-        )
-        self._request_diagnostics.append(
-            f"- {stage}: prompt={count}, configured_output={max_tokens}, "
-            f"stage_target={stage_target}, minimum_output={minimum_output}, "
-            f"effective_output={effective_max_tokens}, context={self._context_max_tokens}"
-        )
         options = self._settings.to_request_options()
-        options.update(
-            {
-                "temperature": min(0.35, self._settings.temperature),
-                "max_tokens": effective_max_tokens,
-            }
-        )
+        options.update(temperature=min(0.35, self._settings.temperature), max_tokens=grant)
         response = self._client.post_json(
             "/v1/chat/completions",
-            {
-                "stream": False,
-                **prompt.to_request_fields(),
-                "id_slot": self._slot_id,
-                **options,
-            },
+            {"stream": False, **prompt.to_request_fields(), "id_slot": self._slot_id, **options},
         )
         try:
-            value = response["choices"][0]["message"]["content"]
-        except (KeyError, IndexError, TypeError, AttributeError) as error:
-            raise ValueError("planner returned malformed response") from error
-        if not isinstance(value, str) or not (value := value.strip()):
-            raise ValueError("planner returned empty response")
-        choice = response["choices"][0]
-        finish_reason = choice.get("finish_reason") if isinstance(choice, dict) else None
-        return value, finish_reason if isinstance(finish_reason, str) else None, budget
+            choices = response["choices"]
+            if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+                raise ValueError("expected a first choice in the choices list")
+            choice = choices[0]
+            finish_reason = choice.get("finish_reason")
+            if finish_reason not in ("stop", "length"):
+                raise ValueError(f"unconfirmed finish_reason {finish_reason!r}")
+            message = choice.get("message")
+            value = message.get("content") if isinstance(message, dict) else None
+            if finish_reason == "stop" and not isinstance(value, str):
+                raise ValueError("missing or non-string completed content")
+        except (KeyError, IndexError, TypeError, AttributeError, ValueError) as error:
+            raise ChatCliError(
+                f"Private thinking {detail} returned an invalid completion ({error})",
+                hints=[
+                    "Check that llama-server reports a supported finish_reason",
+                    "Check the llama-server log",
+                ],
+            ) from error
+        return value if isinstance(value, str) else "", finish_reason, grant
 
     @staticmethod
-    def _join_segments(segments: list[str]) -> str:
-        """Join continuation segments without running words together."""
-        return " ".join(segment.strip() for segment in segments if segment.strip())
+    def _join_segments(previous: str, value: str) -> str:
+        """Preserve boundary whitespace, using a space when neither side supplies it."""
+        if previous and not (previous[-1].isspace() or value[0].isspace()):
+            return previous + " " + value
+        return previous + value
 
     @staticmethod
     def _require_complete_candidates(candidates: str) -> None:
@@ -651,22 +736,25 @@ class ThinkingPlanner:
 
     def _artifact(
         self,
-        attempt: int,
-        base: list[dict[str, str]],
+        attempt: int | None,
+        base: list[dict[str, str]] | None,
         candidates: str = "",
         comparison: str = "",
         strategy: str = "",
         failure: str = "",
+        *,
+        diagnostics: list[str] | None = None,
     ) -> Path | None:
         if not self._verbose or self._debug_dir is None:
             return None
-        self._debug_dir.mkdir(parents=True, exist_ok=True)
-        text = (
-            f"# Thinking attempt {attempt}\n\n- slot: {self._slot_id}\n\n"
-            f"## Base context\n\n{self._format_base_context(base)}\n"
+        heading = (
+            f"Thinking attempt {attempt}" if attempt is not None else "Thinking memory maintenance"
         )
-        if self._request_diagnostics:
-            text += "\n## Request budgets\n\n" + "\n".join(self._request_diagnostics) + "\n"
+        text = f"# {heading}\n\n- slot: {self._slot_id}\n"
+        if base is not None:
+            text += f"\n## Projected base context\n\n{self._format_base_context(base)}\n"
+        if diagnostics:
+            text += "\n## Request budgets\n\n" + "\n".join(diagnostics) + "\n"
         if candidates or comparison or strategy:
             text += (
                 f"\n## Candidates\n\n{candidates}\n\n## Comparison\n\n{comparison}\n\n"
@@ -674,8 +762,13 @@ class ThinkingPlanner:
             )
         if failure:
             text += f"\n## Failure\n\n{failure}\n"
-        artifact_path = self._debug_dir / f"thinking-{self._attempt:04d}.md"
-        artifact_path.write_text(text, encoding="utf-8")
+        artifact_path = self._debug_dir / f"thinking-{next(self._artifact_ids):04d}.md"
+        try:
+            self._debug_dir.mkdir(parents=True, exist_ok=True)
+            artifact_path.write_text(text, encoding="utf-8")
+        except (OSError, UnicodeError):
+            # Verbose diagnostics must not override a plan or maintenance result.
+            return None
         return artifact_path
 
     @staticmethod

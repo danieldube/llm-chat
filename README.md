@@ -148,7 +148,7 @@ llm-chat --context-reduction-threshold-ratio 0.85 # Start reducing before hard l
 - Local mode still starts `llama-server` when needed; after readiness checks, context-window discovery follows the same path as remote mode.
 - If `--context-max-tokens` is omitted, it is derived from the detected context window.
 - Each chat completion uses the lower of `--context-max-tokens` and the server's per-slot window. Its rendered prompt and requested output share that budget, so the client caps output at the remaining space.
-- Use `--ctx-size` to override auto-discovery explicitly.
+- Use `--ctx-size` to override the visible context setting explicitly. On a reused server, private thinking uses the reported per-slot window when available and falls back to the explicit setting if discovery fails.
 - If the server does not expose usable `/props` context metadata and `--ctx-size` is omitted, startup fails with an actionable configuration error.
 - `--context-reduction-threshold-ratio` is evaluated against `--context-max-tokens` using the exact prompt count returned by the server's active chat template.
 - Example: `3000 * 0.85 = 2550`; reduction starts once prompt context exceeds 2550 tokens.
@@ -207,8 +207,9 @@ llm-chat --enable-memory
 ## Private thinking
 
 Chat mode privately plans each reply by generating three immediate strategies, comparing
-them, and sending only a short selected instruction to the visible reply request. The
-planning text is never printed or persisted beyond compact strategy memory. It is on by
+them, and sending only a short selected instruction to the visible reply request. Chat
+displays the visible reply, and chat history stores only compact strategy memory from
+the planner. Private thinking is on by
 default for chat and requires two available llama.cpp slots; use `--disable-thinking` to
 restore direct replies. Configure it with `--thinking-prompt`,
 `--thinking-keep-recent-messages`, and `--thinking-max-tokens`. It automatically uses the
@@ -220,30 +221,65 @@ When `--verbose` is enabled, rejected guided replies and repairs are recorded in
 Strategy memory is reduced separately from conversation memory and, when both need compression,
 both reserved slots work in parallel while input remains editable.
 
-Thinking output is budgeted by stage: candidate generation and comparison target 256 tokens,
-strategy-memory reduction targets 256 tokens, and the final condensed instruction targets 96
-tokens. `--thinking-max-tokens` is an upper bound for these targets and must still be large
-enough for the stage's documented minimum. Each request counts its actual prompt against the
-server's per-slot context window, then reserves the stage minimum before it is sent. There is
-no separate thinking-context setting to tune.
+Private thinking uses its own stage budgets, independent of visible reply settings.
 
-Private planning also preserves a quality reserve: its prompt may use at most 55% of the
-per-slot context window, leaving at least 45% free for reasoning and completion. Before
-candidate generation, the planner projects the largest request (the final condensation stage,
-including candidate and comparison output allowances) and removes the oldest planning history
-until that ceiling is met. The latest message is always retained. Private strategy memory is
-separately limited to 15% of the slot; oversized memory is re-condensed to unresolved
-constraints and anti-repetition guidance. If the required current context still cannot meet
-these limits, private thinking safely falls back to a direct reply for that turn.
+| Stage | Request target | Initial minimum | Default attempt cap |
+|---|---:|---:|---:|
+| Candidate generation | 256 | 128 | 768 |
+| Comparison | 256 | 128 | 768 |
+| Strategy condensation | 96 | 48 | 288 |
+| Strategy-memory reduction | 256 | 128 | 768 |
 
-With `--verbose`, `generated/thinking-*.md` records the measured prompt, configured upper
-bound, stage target, minimum reservation, effective request limit, server context size, and
-the projected planning-context ceiling.
-For example, an `effective_output=256` value with a larger configured limit is expected: 256
-is the candidate/comparison stage target. If a stage is repeatedly cut off or cannot reserve its
-minimum output, the artifact records the failure and chat produces a direct reply for that turn.
-The next turn tries private thinking again. Planner-only history may be reduced under the quality
-policy, but visible conversation state is never dropped to make a planner request fit.
+Each attempt includes the initial request and up to two continuations.
+`--thinking-max-tokens` caps the cumulative allowance for each attempt, including
+continuations. It can lower the default cap for a stage. Enabled chat requires an
+explicit override of at least 128. Each request is limited by the target, the remaining
+allowance, and the available context. Continuations need at least one token of output room.
+
+These are the request grants with ample context if every preceding response ends with
+`finish_reason="length"`. A confirmed `stop` with usable text ends the attempt
+immediately, including on the last grant.
+
+| Override | Candidate generation, comparison, or memory reduction (each) | Strategy condensation |
+|---|---|---|
+| Unset | 256 + 256 + 256 | 96 + 96 + 96 |
+| 128 | 128 | 96 + 32 |
+| 256 | 256 | 96 + 96 + 64 |
+| 300 | 256 + 44 | 96 + 96 + 96 |
+| 512 | 256 + 256 | 96 + 96 + 96 |
+| 1024 | 256 + 256 + 256 | 96 + 96 + 96 |
+
+On a cutoff, the full granted output limit is charged even when reported usage is
+lower or absent. With a 128-token cap, a cutoff on the first candidate request exhausts
+the attempt. With a 300-token cap and a first grant reduced to 200 by context, a cutoff
+leaves up to 100 for the next request, subject to a fresh context check.
+
+The cap resets for every stage, memory summarization, and format repair. A foreground
+plan has one shared format repair for completed invalid output. It retries only the
+failed stage and keeps accepted upstream results. Memory maintenance has no format
+repair. Private non-streaming requests now require the server to send a supported
+`finish_reason`. An unconfirmed completion, including a response with an omitted
+finish reason, causes foreground planning to fall back to a direct reply and background
+maintenance to skip the update.
+
+The prompt ceiling is 55% of the discovered per-slot context, rounded down. The planner
+also reserves the applicable minimum output before posting each request. The initial
+condensation projection reserves one request allowance each for candidates and comparison.
+This preserves useful history on ordinary turns. Longer generated text, repair feedback,
+and partial answers can make the actual prompt larger, so the planner measures again and
+drops oldest optional planning history as needed. The latest turn and any leading
+conversation summary supplied by chat remain in the foreground prompt. Visible conversation
+state is unaffected.
+
+The full rendered private strategy memory has a separate ceiling of 15% of the slot,
+rounded down. Memory preparation summarizes older ledger entries with the prior summary
+and retains the newest entries. If that still exceeds the ceiling, it compresses the
+whole result once more and verifies the resulting size. Each summarization can remove
+optional conversation history to make room for its memory task.
+
+With `--verbose`, `generated/thinking-*.md` records the projected base, actual history
+retained per segment, measured prompt counts, cumulative allowance, granted output, and
+any failures. The next turn tries private thinking again after a direct fallback.
 
 The planner receives the character settings and behavioral constraints, but not the
 visible reply's `Action`/`Response` template. This prevents the private task from

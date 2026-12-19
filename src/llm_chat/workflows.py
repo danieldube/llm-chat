@@ -225,7 +225,7 @@ class ChatModeWorkflow:  # pylint: disable=too-few-public-methods
                 context.generation_settings,
                 slot_id=runtime.thinking_slot_id,
                 prompt=thinking_prompt,
-                max_tokens=args.thinking_max_tokens or context.generation_settings.max_tokens,
+                max_tokens=args.thinking_max_tokens,
                 # The private planner shares the server's per-slot context window.
                 # Every request measures its own available completion room, so a
                 # second manually tuned planner budget would only make that less
