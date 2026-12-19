@@ -11,12 +11,14 @@ import json
 import multiprocessing
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout, suppress
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import StringIO
 from pathlib import Path
+from threading import Event, Thread
 from unittest.mock import patch
 
-from llm_chat.cli import DEFAULT_MODEL, parse_args, run
+from llm_chat.cli import DEFAULT_MODEL, entrypoint, parse_args, run
 from llm_chat.errors import ChatCliError
 from llm_chat.history import ChatHistoryRepository
 from llm_chat.server import SlotInfo, SlotInventory
@@ -51,6 +53,18 @@ class CliValidationTests(unittest.TestCase):
     def test_parse_args_rejects_context_reduction_threshold_ratio_above_one(self) -> None:
         with self.assertRaises(SystemExit):
             parse_args(["--context-reduction-threshold-ratio", "1.2"])
+
+    def test_small_thinking_override_does_not_block_story_or_disabled_chat(self) -> None:
+        for mode, extra in (
+            ("story", ["--story-system-prompt", "story/system_prompt.txt"]),
+            ("chat", ["--disable-thinking"]),
+        ):
+            with (
+                self.subTest(mode=mode),
+                patch(f"llm_chat.cli._run_{mode}_mode", return_value=0) as start,
+            ):
+                self.assertEqual(run([mode, "--thinking-max-tokens", "127", *extra]), 0)
+                self.assertEqual(start.call_args.args[0].thinking_max_tokens, 127)
 
     def test_help_describes_context_budget_and_reduction_threshold_relationship(self) -> None:
         stream = StringIO()
@@ -479,7 +493,7 @@ class CliValidationTests(unittest.TestCase):
                         "repeat_penalty": 1.1,
                         "presence_penalty": 0.0,
                         "frequency_penalty": 0.0,
-                        "max_tokens": 128,
+                        "max_tokens": 64,
                     }
                 ),
                 encoding="utf-8",
@@ -493,43 +507,142 @@ class CliValidationTests(unittest.TestCase):
                 patch(
                     "llm_chat.cli.discover_remote_default_model",
                     return_value="/workspace/models/only.gguf",
-                ),
-                patch("llm_chat.cli.discover_remote_context_size", return_value=8192),
+                ) as discover_model,
+                patch(
+                    "llm_chat.cli.discover_remote_context_size", return_value=8192
+                ) as discover_context,
                 patch(
                     "llm_chat.cli.SharedLlamaServerGuard.ensure_server_running",
+                    autospec=True,
                     return_value="reused",
-                ),
+                ) as ensure_server,
                 patch("llm_chat.cli.discover_server_slots", return_value=slot_inventory),
                 patch("llm_chat.cli.ChatSession", autospec=True) as chat_session_cls,
                 patch("llm_chat.workflows.ThinkingPlanner", autospec=True) as planner_cls,
                 patch("llm_chat.cli.time.sleep", return_value=None),
             ):
                 chat_session_cls.return_value.run.return_value = None
-                exit_code = run(
-                    [
-                        "--host",
-                        "https://example.com",
-                        "--port",
-                        "8000",
-                        "--llama-cpp-path",
-                        str(root / "missing-llama-cpp"),
-                        "--system-prompt",
-                        str(system_prompt),
-                        "--character-profile",
-                        str(profile),
-                        "--generation-params",
-                        str(generation),
-                        "--thinking-prompt",
-                        str(thinking_prompt),
-                        "--chat-history-dir",
-                        str(history_dir),
-                        "--chat-id",
-                        "new",
-                    ]
-                )
+                argv = [
+                    "--host",
+                    "https://example.com",
+                    "--port",
+                    "8000",
+                    "--llama-cpp-path",
+                    str(root / "missing-llama-cpp"),
+                    "--system-prompt",
+                    str(system_prompt),
+                    "--character-profile",
+                    str(profile),
+                    "--generation-params",
+                    str(generation),
+                    "--thinking-prompt",
+                    str(thinking_prompt),
+                    "--chat-history-dir",
+                    str(history_dir),
+                    "--chat-id",
+                    "new",
+                ]
+                with self.assertRaisesRegex(ChatCliError, "127.*too small"):
+                    run(argv + ["--thinking-max-tokens", "127"])
+                discover_model.assert_not_called()
+                ensure_server.assert_not_called()
+                discover_context.assert_not_called()
+                planner_cls.assert_not_called()
 
-            self.assertEqual(exit_code, 0)
-            self.assertEqual(planner_cls.call_args.kwargs["context_max_tokens"], 8192)
+                for override in (None, 128):
+                    with self.subTest(override=override):
+                        extra = [] if override is None else ["--thinking-max-tokens", str(override)]
+                        self.assertEqual(run(argv + extra), 0)
+                        self.assertEqual(planner_cls.call_args.kwargs["context_max_tokens"], 8192)
+                        self.assertEqual(planner_cls.call_args.kwargs["max_tokens"], override)
+                        self.assertEqual(planner_cls.call_args.kwargs["slot_id"], 1)
+                        self.assertEqual(planner_cls.call_args.args[1].max_tokens, 64)
+                self.assertEqual(discover_model.call_count, 2)
+                self.assertEqual(ensure_server.call_count, 2)
+
+                explicit_context = argv + ["--ctx-size", "16384", "--context-max-tokens", "7000"]
+                self.assertEqual(run(explicit_context), 0)
+                guard = ensure_server.call_args.args[0]
+                self.assertEqual(guard._server_options.ctx_size, 16384)
+                self.assertEqual(chat_session_cls.call_args.kwargs["context_max_tokens"], 7000)
+                self.assertEqual(planner_cls.call_args.kwargs["context_max_tokens"], 8192)
+
+                discover_context.side_effect = ChatCliError("Server did not report a context size")
+                self.assertEqual(run(explicit_context), 0)
+                self.assertEqual(planner_cls.call_args.kwargs["context_max_tokens"], 16384)
+
+    def test_reused_server_props_timeout_keeps_explicit_thinking_context_size(self) -> None:  # pylint: disable=too-complex
+        props_requested = Event()
+        release_response = Event()
+        model = "/workspace/models/test.gguf"
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802  # pylint: disable=invalid-name
+                if self.path == "/health":
+                    payload = {"status": "ok"}
+                elif self.path == "/props":
+                    # The first request validates the model on the reused server.
+                    if props_requested.is_set():
+                        release_response.wait(timeout=5)
+                    props_requested.set()
+                    payload = {"model_path": model, "n_ctx": 4096}
+                elif self.path == "/slots":
+                    payload = [{"id": 0, "is_processing": False}, {"id": 1, "is_processing": False}]
+                else:
+                    self.send_error(404)
+                    return
+
+                data = json.dumps(payload).encode()
+                with suppress(BrokenPipeError, ConnectionResetError):
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+
+        with (
+            tempfile.TemporaryDirectory() as tmp_dir,
+            ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server,
+        ):
+            root = Path(tmp_dir)
+            profile = root / "character_profile.txt"
+            profile.write_text("Name: Alice\nRole: Assistant", encoding="utf-8")
+            argv = [
+                "llm-chat",
+                "--host",
+                f"http://127.0.0.1:{server.server_port}",
+                "--model",
+                model,
+                "--ctx-size",
+                "16384",
+                "--request-timeout",
+                "0.25",
+                "--character-profile",
+                str(profile),
+                "--log-file",
+                str(root / "llama-server.log"),
+                "--chat-history-dir",
+                str(root / "chats"),
+                "--chat-id",
+                "new",
+            ]
+            thread = Thread(target=server.serve_forever)
+            thread.start()
+            try:
+                errors = StringIO()
+                with (
+                    patch("sys.argv", argv),
+                    patch("llm_chat.cli.ChatSession", autospec=True) as session,
+                    patch("llm_chat.workflows.ThinkingPlanner", autospec=True) as planner,
+                    redirect_stderr(errors),
+                ):
+                    self.assertEqual(entrypoint(), 0, errors.getvalue())
+                session.return_value.run.assert_called_once()
+                self.assertEqual(planner.call_args.kwargs["context_max_tokens"], 16384)
+            finally:
+                release_response.set()
+                server.shutdown()
+                thread.join()
 
     def test_remote_mode_skips_auto_discovery_when_model_and_ctx_are_overridden(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:

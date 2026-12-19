@@ -117,6 +117,23 @@ class BackgroundMaintenanceTests(unittest.TestCase):
             release.set()
             session._shutdown_background_maintenance()
 
+    def test_completed_compression_cannot_replace_a_newer_snapshot(self) -> None:
+        planner = _Planner(lambda **_: ThinkingMemory("stale summary", ("newest",)))
+        session = self._session(planner=planner)
+        session._messages = [{"role": "user", "content": "Current turn"}]
+        session._strategy_ledger = ["oldest", "newest"]
+        session._strategy_summary = "Existing summary"
+
+        try:
+            session._start_background_maintenance()
+            self.assertIsNotNone(session._maintenance_batch)
+            session._strategy_ledger.append("New strategy")
+            session._finish_background_maintenance(apply=True)
+            self.assertEqual(session._strategy_ledger, ["oldest", "newest", "New strategy"])
+            self.assertEqual(session._strategy_summary, "Existing summary")
+        finally:
+            session._shutdown_background_maintenance()
+
     def test_under_budget_history_never_starts_conversation_compression(self) -> None:
         session = self._session()
         session._messages = [

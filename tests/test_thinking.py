@@ -2,8 +2,9 @@
 
 # These are deliberately white-box planner transaction tests: private state and
 # validation helpers are exercised directly without widening the production API.
-# pylint: disable=protected-access,too-few-public-methods,too-many-locals
+# pylint: disable=protected-access,too-many-lines,too-many-locals
 # pylint: disable=too-many-public-methods,no-self-use
+# pylint: disable=too-complex,too-many-statements,too-many-nested-blocks
 
 from __future__ import annotations
 
@@ -15,7 +16,12 @@ from unittest.mock import patch
 
 from llm_chat.assets import GenerationSettings
 from llm_chat.errors import ChatCliError
-from llm_chat.thinking import MAX_THINKING_CONTINUATION_SEGMENTS, ThinkingPlanner
+from llm_chat.thinking import (
+    MAX_THINKING_CONTINUATION_SEGMENTS,
+    ThinkingBudgetPolicy,
+    ThinkingPlanner,
+    ThinkingStage,
+)
 from llm_chat.token_counter import CompletionPrompt
 
 
@@ -65,14 +71,16 @@ class _Client:
             raise AssertionError(path)
 
 
-def _planner(client: _Client) -> ThinkingPlanner:
+def _planner(
+    client: _Client, *, context: int = 2_000, override: int | None = None
+) -> ThinkingPlanner:
     return ThinkingPlanner(
         client,
-        GenerationSettings(0.7, 0.9, 0.05, 1.1, 0.0, 0.0, 240),
+        GenerationSettings(0.7, 0.9, 0.05, 1.1, 0.0, 0.0, 64),
         slot_id=1,
         prompt="Plan concisely.",
-        max_tokens=240,
-        context_max_tokens=2_000,
+        max_tokens=override,
+        context_max_tokens=context,
         keep_recent_messages=2,
         token_counter=_TokenCounter(),
         verbose=False,
@@ -171,17 +179,17 @@ class ThinkingPlannerCompletionTests(unittest.TestCase):
         planner = _planner(client)
         counter = _TokenCounter()
         planner._counter = counter
-        result = planner._call(messages, 240)
+        result = planner._call(messages, stage=ThinkingStage.CANDIDATES)
 
         self.assertEqual(result, "First Second Third")
         third_prompt = client.payloads[2]["messages"]
         self.assertEqual(third_prompt[:1], messages)
         self.assertEqual(len(third_prompt), 3)
         self.assertEqual(third_prompt[1], {"role": "assistant", "content": "First Second"})
-        self.assertEqual(
-            counter.prompts,
-            [CompletionPrompt.from_request_fields(payload) for payload in client.payloads],
-        )
+        for payload in client.payloads:
+            prompt = CompletionPrompt.from_request_fields(payload)
+            self.assertIn(prompt, counter.prompts)
+            self.assertLessEqual(len(prompt.messages) * 10 + 1 + payload["max_tokens"], 2000)
 
     def test_planner_context_uses_compact_contract_and_keeps_character_profile(
         self,
@@ -269,8 +277,7 @@ Name: Mira"""
 
     def test_plan_preserves_context_budget_error_without_an_unchanged_retry(self) -> None:
         client = _Client([])
-        planner = _planner(client)
-        planner._context_max_tokens = 1
+        planner = _planner(client, context=1)
         statuses: list[str] = []
         planner._status = statuses.append
 
@@ -477,7 +484,9 @@ Fourth line.
             ]
         )
 
-        result = _planner(client)._call([{"role": "user", "content": "Generate strategies"}], 240)
+        result = _planner(client)._call(
+            [{"role": "user", "content": "Generate strategies"}], stage=ThinkingStage.CANDIDATES
+        )
 
         self.assertEqual(result, "Strategy 3: investigate the envelope first.")
         self.assertEqual(len(client.payloads), 2)
@@ -507,8 +516,7 @@ Fourth line.
                 },
             ]
         )
-        planner = _planner(client)
-        planner._max_tokens = 600
+        planner = _planner(client, override=600)
 
         planner.plan(
             system_message="Character settings.",
@@ -555,16 +563,12 @@ Fourth line.
         candidate_messages = client.payloads[0]["messages"]
         candidate_contents = [message["content"] for message in candidate_messages]
         candidate_prompt = CompletionPrompt.from_request_fields(client.payloads[0])
-        first_stage_index = counter.prompts.index(candidate_prompt)
-        projection = counter.prompts[first_stage_index - 1]
-        self.assertEqual(
-            projection.messages[: len(candidate_prompt.messages)], candidate_prompt.messages
-        )
+        self.assertIn(candidate_prompt, counter.prompts)
         self.assertNotIn("old message 0", candidate_contents)
         self.assertIn("latest message", candidate_contents)
         self.assertLessEqual(
             planner._counter.count_message_tokens(candidate_messages, add_generation_prompt=True),
-            int(planner._context_max_tokens * 0.55),
+            planner._policy.prompt_ceiling(),
         )
 
     def test_plan_recondenses_strategy_memory_that_exceeds_its_reserve(self) -> None:
@@ -635,13 +639,11 @@ Fourth line.
         client = _Client(
             [{"choices": [{"message": {"content": "Done."}, "finish_reason": "stop"}]}]
         )
-        planner = _planner(client)
-        planner._context_max_tokens = 200
+        planner = _planner(client, context=200)
 
         planner._call(
             [{"role": "user", "content": "Generate strategies"}],
-            240,
-            stage="candidate generation",
+            stage=ThinkingStage.CANDIDATES,
         )
 
         # _TokenCounter counts this one-message prompt as 11 tokens.  The
@@ -651,24 +653,21 @@ Fourth line.
         self.assertEqual(client.payloads[0]["chat_template_kwargs"], {"enable_thinking": False})
 
     def test_request_rejects_capacity_below_stage_minimum(self) -> None:
-        planner = _planner(_Client([]))
-        planner._context_max_tokens = 138
+        planner = _planner(_Client([]), context=138)
 
         # The one-message prompt costs 11 tokens. Candidate generation requires
         # 128 output tokens, so 139 is the smallest valid context window.
         with self.assertRaisesRegex(ChatCliError, r"prompt \+ 128 required output > 138"):
             planner._call(
                 [{"role": "user", "content": "Generate strategies"}],
-                240,
-                stage="candidate generation",
+                stage=ThinkingStage.CANDIDATES,
             )
 
     def test_request_rejects_configured_limit_below_stage_minimum(self) -> None:
         with self.assertRaisesRegex(ChatCliError, r"thinking-max-tokens \(64\) is too small"):
-            _planner(_Client([]))._call(
+            _planner(_Client([]), override=64)._call(
                 [{"role": "user", "content": "Generate strategies"}],
-                64,
-                stage="candidate generation",
+                stage=ThinkingStage.CANDIDATES,
             )
 
     def test_call_rejects_a_planning_response_that_remains_cut_off(self) -> None:
@@ -680,4 +679,575 @@ Fourth line.
         )
 
         with self.assertRaisesRegex(ChatCliError, "cut off before completion"):
-            _planner(client)._call([{"role": "user", "content": "Generate strategies"}], 240)
+            _planner(client)._call(
+                [{"role": "user", "content": "Generate strategies"}], stage=ThinkingStage.CANDIDATES
+            )
+
+
+class ThinkingBudgetPolicyTests(unittest.TestCase):
+    def test_integer_ceilings(self) -> None:
+        policy = ThinkingBudgetPolicy(100, None)
+        self.assertEqual(policy.prompt_ceiling(), 55)
+        self.assertEqual(policy.memory_ceiling(), 15)
+        self.assertEqual(policy.prompt_limit(48), 52)
+
+    def test_stage_caps_and_initial_allowances(self) -> None:
+        rows = [
+            (None, 768, 288),
+            (128, 128, 128),
+            (256, 256, 256),
+            (300, 300, 288),
+            (512, 512, 288),
+            (1024, 768, 288),
+        ]
+        for override, long_cap, short_cap in rows:
+            with self.subTest(override=override):
+                policy = ThinkingBudgetPolicy(2000, override)
+                for stage in ThinkingStage:
+                    short = stage == ThinkingStage.CONDENSATION
+                    cap = short_cap if short else long_cap
+                    self.assertEqual(policy.attempt_cap(stage), cap)
+                    self.assertEqual(
+                        policy.request_allowance(stage, cap), min(96 if short else 256, cap)
+                    )
+
+
+def _response(content: Any, reason: str = "stop", **extra: Any) -> dict[str, Any]:
+    return {"choices": [{"message": {"content": content}, "finish_reason": reason}], **extra}
+
+
+_CANDIDATES = "1. Ask.\n2. Listen.\n3. Wait."
+_COMPARISON = (
+    "Strategy 1: Benefit: Direct; Trade-off: Abrupt\n"
+    "Strategy 2: Benefit: Patient; Trade-off: Slow\n"
+    "Strategy 3: Benefit: Passive; Trade-off: Stalled\nSelected strategy: 2"
+)
+_LATEST = {"role": "user", "content": "Latest turn"}
+
+
+class ThinkingAttemptTests(unittest.TestCase):
+    def test_exact_grants_with_success_or_cutoff_on_final_segment(self) -> None:
+        rows = [
+            (None, [256, 256, 256], [96, 96, 96]),
+            (128, [128], [96, 32]),
+            (256, [256], [96, 96, 64]),
+            (300, [256, 44], [96, 96, 96]),
+            (512, [256, 256], [96, 96, 96]),
+            (1024, [256, 256, 256], [96, 96, 96]),
+            (257, [256, 1], [96, 96, 65]),
+        ]
+        for override, long_grants, short_grants in rows:
+            for stage in ThinkingStage:
+                grants = short_grants if stage == ThinkingStage.CONDENSATION else long_grants
+                for reason in ("stop", "length"):
+                    with self.subTest(override=override, stage=stage, reason=reason):
+                        client = _Client(
+                            [_response("partial", "length")] * (len(grants) - 1)
+                            + [_response("final" if reason == "stop" else "", reason)]
+                        )
+                        planner = _planner(client, override=override)
+                        if reason == "stop":
+                            self.assertTrue(planner._call([_LATEST], stage=stage).endswith("final"))
+                        else:
+                            conditions = "cumulative allowance exhausted"
+                            if len(grants) == 3:
+                                conditions += ", segment limit exhausted"
+                            with self.assertRaisesRegex(ChatCliError, conditions):
+                                planner._call([_LATEST], stage=stage)
+                        self.assertEqual([p["max_tokens"] for p in client.payloads], grants)
+                        self.assertEqual([p["id_slot"] for p in client.payloads], [1] * len(grants))
+
+    def test_context_clamp_charges_the_full_grant(self) -> None:
+        class Counter(_TokenCounter):
+            def count_completion_tokens(self, prompt: CompletionPrompt) -> int:
+                return 150
+
+        for override, context, expected in [(300, 350, [200, 100]), (None, 300, [150] * 3)]:
+            with self.subTest(override=override):
+                client = _Client(
+                    [_response("partial", "length", usage={"completion_tokens": 1})] * len(expected)
+                )
+                planner = _planner(client, context=context, override=override)
+                planner._counter = Counter()
+                reason = "cumulative allowance exhausted" if override else "segment limit exhausted"
+                with self.assertRaisesRegex(ChatCliError, reason) as caught:
+                    planner._call([_LATEST], stage=ThinkingStage.CANDIDATES)
+                self.assertIn(f"remaining={0 if override else 318}", str(caught.exception))
+                self.assertEqual([p["max_tokens"] for p in client.payloads], expected)
+
+    def test_stop_with_exact_initial_minimum_for_direct_condensation(self) -> None:
+        client = _Client([_response("Done")])
+        self.assertEqual(
+            _planner(client, override=48)._call([_LATEST], stage=ThinkingStage.CONDENSATION),
+            "Done",
+        )
+        self.assertEqual([p["max_tokens"] for p in client.payloads], [48])
+
+    def test_invalid_envelope_and_unconfirmed_stop_never_repair(self) -> None:
+        for response in (
+            {},
+            {"choices": []},
+            {"choices": [None]},
+            {"choices": [{"message": {"content": "x"}}]},
+            _response("x", None),
+            _response("x", "tool_calls"),
+            _response(7),
+            _response(None),
+        ):
+            with self.subTest(response=response):
+                client = _Client([response])
+                with self.assertRaisesRegex(ChatCliError, "candidate generation segment 1"):
+                    _planner(client).plan(
+                        system_message="Character", messages=[_LATEST], strategy_ledger=[]
+                    )
+                self.assertEqual(len(client.payloads), 1)
+
+    def test_token_count_and_completion_transport_failures_bypass_format_repair(self) -> None:
+        for failure in ("token counting failed", "completion transport failed"):
+            with self.subTest(failure=failure):
+                client = _Client([_response(_CANDIDATES)])
+                planner = _planner(client)
+                error = ChatCliError(failure)
+                if failure == "token counting failed":
+                    target, method = planner._counter, "count_completion_tokens"
+                else:
+                    target, method = client, "post_json"
+                with (
+                    patch.object(target, method, side_effect=error) as failed_call,
+                    self.assertRaises(ChatCliError) as caught,
+                ):
+                    planner.plan(system_message="Character", messages=[_LATEST], strategy_ledger=[])
+                self.assertIs(caught.exception, error)
+                failed_call.assert_called_once()
+                self.assertEqual(client.payloads, [])
+
+    def test_blank_comparison_repair_includes_feedback_without_rejected_text(self) -> None:
+        client = _Client(
+            [_response(_CANDIDATES), _response(" "), _response(_COMPARISON), _response("Wait")]
+        )
+        _planner(client).plan(system_message="Character", messages=[_LATEST], strategy_ledger=[])
+        original, repair = (p["messages"] for p in client.payloads[1:3])
+        self.assertEqual(repair[:-1], original)
+        self.assertEqual(repair[-1]["role"], "user")
+        self.assertIn("rejected because: planner returned empty response", repair[-1]["content"])
+
+    def test_empty_cutoff_cannot_trigger_format_repair(self) -> None:
+        for override, reason in ((None, "no progress"), (128, "allowance exhausted")):
+            with self.subTest(override=override):
+                client = _Client([_response(" ", "length")])
+                with self.assertRaisesRegex(ChatCliError, reason):
+                    _planner(client, override=override).plan(
+                        system_message="Character",
+                        messages=[_LATEST],
+                        strategy_ledger=[],
+                    )
+                self.assertEqual(len(client.payloads), 1)
+
+    def test_preserves_newline_on_either_side_of_boundary(self) -> None:
+        for split in (7, 8):
+            with self.subTest(split=split):
+                client = _Client(
+                    [_response(_CANDIDATES[:split], "length"), _response(_CANDIDATES[split:])]
+                )
+                result = _planner(client)._call([_LATEST], stage=ThinkingStage.CANDIDATES)
+                self.assertEqual(result, _CANDIDATES)
+                self.assertEqual(client.payloads[1]["messages"][-2]["content"], _CANDIDATES[:split])
+
+    def test_candidate_repair_after_continuation_shares_repair_with_comparison(self) -> None:
+        client = _Client(
+            [
+                _response("invalid", "length"),
+                _response("partial ending"),
+                _response(_CANDIDATES),
+                _response("invalid comparison"),
+            ]
+        )
+        planner = _planner(client, override=300)
+        with self.assertRaisesRegex(
+            ChatCliError, "comparison failed after retry.*Benefit/Trade-off"
+        ):
+            planner.plan(system_message="Character", messages=[_LATEST], strategy_ledger=[])
+        self.assertEqual([p["max_tokens"] for p in client.payloads], [256, 44, 256, 256])
+        first, continuation, repaired, comparison = (p["messages"] for p in client.payloads)
+        self.assertEqual(continuation[:-2], first)
+        self.assertEqual(repaired, first)
+        self.assertEqual(comparison[:-2], first)
+
+    def test_blank_final_segment_retries_only_condensation_without_feedback(self) -> None:
+        client = _Client(
+            [
+                _response(_CANDIDATES),
+                _response(_COMPARISON),
+                _response("unfinished", "length"),
+                _response(" "),
+                _response("Wait before responding."),
+            ]
+        )
+        result = _planner(client).plan(
+            system_message="Character", messages=[_LATEST], strategy_ledger=[]
+        )
+        self.assertEqual(result.strategy, "Wait before responding.")
+        self.assertEqual([p["max_tokens"] for p in client.payloads], [256, 256, 96, 96, 96])
+        self.assertEqual(client.payloads[2], client.payloads[4])
+
+
+class ThinkingPromptFitTests(unittest.TestCase):
+    def test_exact_quality_ceiling_and_one_above(self) -> None:
+        # A continuation needs one token, so the quality ceiling binds in a 100-token slot.
+        for count in (55, 56):
+            with self.subTest(count=count):
+                client = _Client([_response("partial", "length"), _response("done")])
+                planner = _planner(client, context=100, override=90)
+
+                class SegmentCounter(_TokenCounter):
+                    continuation_count: int
+
+                    def count_completion_tokens(self, prompt: CompletionPrompt) -> int:
+                        return self.continuation_count if len(prompt.messages) > 1 else 50
+
+                counter = SegmentCounter()
+                counter.continuation_count = count
+                planner._counter = counter
+                if count == 55:
+                    self.assertEqual(
+                        planner._call([_LATEST], stage=ThinkingStage.CONDENSATION), "partial done"
+                    )
+                    self.assertEqual([p["max_tokens"] for p in client.payloads], [50, 40])
+                else:
+                    with self.assertRaisesRegex(ChatCliError, "56 prompt tokens > 55"):
+                        planner._call([_LATEST], stage=ThinkingStage.CONDENSATION)
+                    self.assertEqual(len(client.payloads), 1)
+
+    def test_projection_accepts_equality_and_rejects_one_token_more(self) -> None:
+        for count in (38, 39):
+            with self.subTest(count=count):
+
+                class Counter(_TokenCounter):
+                    prompt_count: int
+
+                    def count_completion_tokens(self, prompt: CompletionPrompt) -> int:
+                        return self.prompt_count
+
+                client = _Client([])
+                planner = _planner(client, context=1000)
+                counter = Counter()
+                counter.prompt_count = count
+                planner._counter = counter
+                if count == 38:
+                    self.assertEqual(planner._project_history([], [], [_LATEST], []), [])
+                else:
+                    with self.assertRaisesRegex(ChatCliError, "551 projected tokens.*550-token"):
+                        planner._project_history([], [], [_LATEST], [])
+
+    def test_exponential_search_measures_at_most_sixteen_suffixes(self) -> None:
+        planner = _planner(_Client([]))
+        counter = _TokenCounter()
+        planner._counter = counter
+        history = [{"role": "user", "content": str(i)} for i in range(64)]
+        dropped, prompt, count = planner._fit_prompt([], history, [_LATEST], 101)
+        self.assertEqual(dropped, 55)
+        self.assertEqual(count, 101)
+        self.assertIn(prompt, counter.prompts)
+        self.assertLessEqual(len(counter.prompts), 16)
+        self.assertEqual(len(counter.prompts), len(set(counter.prompts)))
+
+    def test_nonmonotonic_counts_return_a_verified_fit_or_measured_required_prompt(self) -> None:
+        class Counter(_TokenCounter):
+            counts: dict[int, int]
+
+            def count_completion_tokens(self, prompt: CompletionPrompt) -> int:
+                self.prompts.append(prompt)
+                return self.counts[len(prompt.messages) - 1]
+
+        counter = Counter()
+        planner = _planner(_Client([]))
+        planner._counter = counter
+        history = [{"role": "user", "content": str(i)} for i in range(6)]
+        counter.counts = {6: 10, 5: 10, 4: 10, 3: 1, 2: 2, 1: 10, 0: 12}
+        self.assertEqual(planner._fit_prompt([], history, [_LATEST], 5)[::2], (3, 1))
+        counter.counts[2] = 10
+        self.assertEqual(planner._fit_prompt([], history, [_LATEST], 5)[::2], (3, 1))
+        counter.counts[3] = 10
+        counter.prompts.clear()
+        self.assertEqual(planner._fit_prompt([], history, [_LATEST], 5)[::2], (6, 12))
+        self.assertEqual(len(counter.prompts), len(history) + 1)
+        self.assertEqual(len(counter.prompts), len(set(counter.prompts)))
+        counter.prompts.clear()
+        self.assertEqual(planner._fit_prompt([], [], [_LATEST], 5)[::2], (0, 12))
+        self.assertEqual(len(counter.prompts), 1)
+
+    def test_only_optional_history_shrinks_on_repair_and_continuation(self) -> None:
+        old = {"role": "user", "content": "Old turn"}
+        summary = {"role": "system", "content": "CONVERSATION MEMORY:\nVisible summary"}
+        rejected = "Rejected comparison"
+        partial = "Strategy 1: Benefit: Direct; Trade-off: Abrupt\n"
+        counter = _TokenCounter()
+
+        class Counter(_TokenCounter):
+            def count_completion_tokens(self, prompt: CompletionPrompt) -> int:
+                counter.prompts.append(prompt)
+                contents = [content for _, content in prompt.messages]
+                if old["content"] in contents and rejected in contents:
+                    return 1101
+                return 100
+
+        class Client(_Client):
+            def post_json(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+                prompt = CompletionPrompt.from_request_fields(payload)
+                if counter.prompts[-1] != prompt or prompt.enable_thinking is not False:
+                    raise AssertionError("final admission did not measure the submitted prompt")
+                if 100 + payload["max_tokens"] > 2000:
+                    raise AssertionError("request exceeds the slot")
+                return super().post_json(path, payload)
+
+        client = Client(
+            [
+                _response(_CANDIDATES),
+                _response(rejected),
+                _response(partial, "length"),
+                _response(_COMPARISON[len(partial) :]),
+                _response("Wait"),
+            ]
+        )
+        planner = _planner(client)
+        planner._counter = Counter()
+        transcript = [summary, old, _LATEST]
+        result = planner.plan(system_message="Character", messages=transcript, strategy_ledger=[])
+        self.assertEqual(result.strategy, "Wait")
+        self.assertEqual(transcript, [summary, old, _LATEST])
+        self.assertEqual([p["max_tokens"] for p in client.payloads], [256, 256, 256, 256, 96])
+        for index, payload in enumerate(client.payloads):
+            messages = payload["messages"]
+            contents = [msg["content"] for msg in messages]
+            self.assertEqual(messages.count(summary), 1)
+            self.assertEqual(messages.count(_LATEST), 1)
+            self.assertEqual(messages.count(old), int(index in (0, 1, 4)))
+            self.assertEqual(contents.count(rejected), int(index in (2, 3)))
+            self.assertEqual(
+                sum("previous comparison was rejected" in t for t in contents), int(index in (2, 3))
+            )
+            self.assertEqual(contents.count(partial), int(index == 3))
+
+    def test_comparison_continuation_shrinks_history_until_the_stage_finishes(self) -> None:
+        old = {"role": "user", "content": "Old turn"}
+        first_segment, second_segment, third_segment = _COMPARISON.split("\n", 2)
+
+        class Counter(_TokenCounter):
+            def count_completion_tokens(self, prompt: CompletionPrompt) -> int:
+                contents = [content for _, content in prompt.messages]
+                if old["content"] in contents and first_segment + "\n" in contents:
+                    return 1101
+                return 100
+
+        client = _Client(
+            [
+                _response(_CANDIDATES),
+                _response(first_segment + "\n", "length"),
+                _response(second_segment + "\n", "length"),
+                _response(third_segment),
+                _response("Wait"),
+            ]
+        )
+        planner = _planner(client)
+        planner._counter = Counter()
+
+        result = planner.plan(
+            system_message="Character", messages=[old, _LATEST], strategy_ledger=[]
+        )
+
+        self.assertEqual(result.strategy, "Wait")
+        self.assertEqual([p["max_tokens"] for p in client.payloads], [256, 256, 256, 256, 96])
+        for index, payload in enumerate(client.payloads):
+            self.assertEqual(payload["messages"].count(old), int(index in (0, 1, 4)))
+            self.assertEqual(payload["messages"].count(_LATEST), 1)
+        self.assertEqual(
+            client.payloads[3]["messages"][-2]["content"],
+            first_segment + "\n" + second_segment + "\n",
+        )
+
+    def test_comparison_continuation_rejects_required_tail_without_posting(self) -> None:
+        summary = {"role": "system", "content": "CONVERSATION MEMORY:\nVisible summary"}
+
+        class Counter(_TokenCounter):
+            def count_completion_tokens(self, prompt: CompletionPrompt) -> int:
+                if ("assistant", "Large partial answer") in prompt.messages:
+                    return 1101
+                return 100
+
+        client = _Client([_response(_CANDIDATES), _response("Large partial answer", "length")])
+        planner = _planner(client)
+        planner._counter = Counter()
+        with tempfile.TemporaryDirectory() as directory:
+            planner._verbose = True
+            planner._debug_dir = Path(directory)
+            with self.assertRaisesRegex(
+                ChatCliError, "comparison segment 2.*required prompt.*1101"
+            ) as caught:
+                planner.plan(
+                    system_message="Character", messages=[summary, _LATEST], strategy_ledger=[]
+                )
+            artifact = caught.exception.log_path
+            self.assertIsNotNone(artifact)
+            diagnostics = artifact.read_text(encoding="utf-8")
+            self.assertIn("## Projected base context", diagnostics)
+            self.assertIn("projected_final=612", diagnostics)
+            self.assertIn(
+                "comparison segment 2/3: cap=768, remaining=512, prompt=1101", diagnostics
+            )
+            self.assertIn(
+                "effective_output=0, context=2000, kept_optional=0/0, admitted=False", diagnostics
+            )
+        self.assertEqual(len(client.payloads), 2)
+        for payload in client.payloads:
+            self.assertEqual(payload["messages"].count(summary), 1)
+            self.assertEqual(payload["messages"].count(_LATEST), 1)
+
+
+class ThinkingMemoryTests(unittest.TestCase):
+    def test_foreground_and_background_share_preparation_and_fresh_memory_allowances(self) -> None:
+        ledger = ["older guidance", "recent one", "recent two"]
+        summary = "previous " * 330
+        oversized = "unresolved " * 330
+        system = "visible contract " * 2000 + "\n\nCharacter profile:\nName: Alice"
+        memory_responses = [
+            _response("older", "length"),
+            _response(oversized),
+            _response("compressed", "length"),
+            _response("memory"),
+        ]
+        foreground = _Client(
+            memory_responses
+            + [
+                _response(_CANDIDATES),
+                _response(_COMPARISON),
+                _response("Wait"),
+            ]
+        )
+        background = _Client(memory_responses.copy())
+        foreground_planner = _planner(foreground, override=300)
+        background_planner = _planner(background, override=300)
+        for planner in (foreground_planner, background_planner):
+            planner._counter = _ContentTokenCounter()
+        args = {
+            "system_message": system,
+            "messages": [_LATEST],
+            "strategy_ledger": ledger,
+            "strategy_summary": summary,
+        }
+
+        plan = foreground_planner.plan(**args)
+        memory = background_planner.compact_memory(**args)
+
+        self.assertEqual(plan.strategy_summary, memory.strategy_summary)
+        self.assertEqual(plan.strategy_ledger, memory.strategy_ledger)
+        self.assertEqual(memory.strategy_summary, "compressed memory")
+        self.assertEqual(memory.strategy_ledger, ())
+        self.assertEqual(ledger, ["older guidance", "recent one", "recent two"])
+        self.assertEqual(foreground.payloads[:4], background.payloads)
+        self.assertEqual([p["max_tokens"] for p in background.payloads], [256, 44, 256, 44])
+        first_task = background.payloads[0]["messages"][-1]["content"]
+        self.assertIn(summary, first_task)
+        self.assertIn(ledger[0], first_task)
+        self.assertNotIn(ledger[1], first_task)
+        second_task = background.payloads[2]["messages"][-1]["content"]
+        self.assertIn(oversized.strip(), second_task)
+        self.assertTrue(all(entry in second_task for entry in ledger[1:]))
+        self.assertNotIn("visible contract", str(foreground.payloads))
+        self.assertIn("Name: Alice", str(foreground.payloads))
+
+    def test_rendered_memory_boundary_and_failed_recount(self) -> None:
+        class Counter(_TokenCounter):
+            def count_completion_tokens(self, prompt: CompletionPrompt) -> int:
+                return 24
+
+            factor = 1
+
+            def count_message_tokens(self, messages, *, add_generation_prompt):
+                if add_generation_prompt or len(messages) != 1 or messages[0]["role"] != "system":
+                    raise AssertionError("count the complete rendered memory as one system message")
+                content = messages[0]["content"]
+                if "RECENT CONDENSED STRATEGIES:" not in content:
+                    raise AssertionError("expected rendered memory labels")
+                return self.factor * (15 if "fits" in content else 16)
+
+        for summary, result in (
+            ("", ""),
+            ("fits", "fits"),
+            ("oversized", "fits"),
+            ("oversized", "still oversized"),
+        ):
+            with self.subTest(summary=summary, result=result):
+                client = _Client([_response(result)] if summary == "oversized" else [])
+                counter = Counter()
+                # Allow the larger slot to meet the 128-token compression minimum.
+                context = 200 if summary == "oversized" else 100
+                counter.factor = context // 100
+                planner = _planner(client, context=context)
+                planner._counter = counter
+                args = {
+                    "system_message": "Character",
+                    "messages": [_LATEST],
+                    "strategy_ledger": [],
+                    "strategy_summary": summary,
+                }
+                if result == "still oversized":
+                    with self.assertRaisesRegex(ChatCliError, "32 tokens > 30-token"):
+                        planner.compact_memory(**args)
+                else:
+                    self.assertEqual(planner.compact_memory(**args).strategy_summary, result)
+                self.assertEqual(len(client.payloads), int(summary == "oversized"))
+
+    def test_memory_can_drop_latest_turn_while_foreground_protects_it(self) -> None:
+        class Counter(_TokenCounter):
+            def count_completion_tokens(self, prompt: CompletionPrompt) -> int:
+                return 1101 if ("user", _LATEST["content"]) in prompt.messages else 100
+
+        client = _Client([_response("Summary"), _response("Summary")])
+        planner = _planner(client)
+        planner._counter = Counter()
+        args = {
+            "system_message": "Character",
+            "messages": [_LATEST],
+            "strategy_ledger": ["older", "recent 1", "recent 2"],
+        }
+
+        self.assertEqual(planner.compact_memory(**args).strategy_summary, "Summary")
+        with self.assertRaisesRegex(ChatCliError, "projected tokens with required context"):
+            planner.plan(**args)
+        self.assertEqual(len(client.payloads), 2)
+        for payload in client.payloads:
+            self.assertNotIn(_LATEST, payload["messages"])
+
+    def test_unavailable_artifact_directory_does_not_override_memory_result(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            blocked = Path(directory) / "not-a-directory"
+            blocked.touch()
+            for reason in ("stop", "unsupported"):
+                with self.subTest(reason=reason):
+                    client = _Client([_response("Summary", reason)])
+                    planner = _planner(client)
+                    planner._verbose = True
+                    planner._debug_dir = blocked
+                    args = {
+                        "system_message": "Character",
+                        "messages": [_LATEST],
+                        "strategy_ledger": ["older", "recent 1", "recent 2"],
+                    }
+                    if reason == "stop":
+                        self.assertEqual(planner.compact_memory(**args).strategy_summary, "Summary")
+                    else:
+                        with self.assertRaisesRegex(ChatCliError, "unconfirmed finish_reason"):
+                            planner.compact_memory(**args)
+                    self.assertEqual(len(client.payloads), 1)
+
+    def test_blank_completed_memory_fails_in_both_paths_without_retry(self) -> None:
+        for operation in ("plan", "compact_memory"):
+            with self.subTest(operation=operation):
+                client = _Client([_response(" ")])
+                with self.assertRaisesRegex(ChatCliError, "strategy-memory reduction.*empty"):
+                    getattr(_planner(client), operation)(
+                        system_message="Character",
+                        messages=[_LATEST],
+                        strategy_ledger=["older", "recent 1", "recent 2"],
+                    )
+                self.assertEqual(len(client.payloads), 1)

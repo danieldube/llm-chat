@@ -8,33 +8,42 @@
 
 ## Context
 
-ADR 0015 reserved a useful minimum completion for each private-planning stage. That prevents
-hard context-window overflow but still permits large prompts to leave too little free capacity
-for reliable strategy generation. Its prohibition on planner-side history trimming also conflicts
-with the fact that planning is optional: the visible reply and its required context are separate
-from the planner's transient working context.
+ADR 0015 reserved a minimum completion for each private-planning stage. Large prompts could
+still leave too little free capacity for reliable strategy generation. The private planner
+has its own transient context, so it can trim optional history while the visible reply
+preserves its required context.
 
 ## Decision
 
-The private planner may use at most 55% of its per-slot context window for a prompt, preserving
-at least 45% as a quality reserve for reasoning and completion. Before candidate generation, it
-projects the largest append-only request: base planner context, the final condensation task, and
-the candidate and comparison output targets. It removes oldest planning-history messages until
-that projection fits, always retaining the latest message.
+The private planner caps rendered prompts at 55% of the per-slot context window. Before
+projecting the foreground plan, it prepares private strategy memory. It summarizes older ledger
+entries with the prior summary and keeps the newest entries. If the rendered memory still exceeds
+15% of the slot, it compresses the whole result once and verifies the new size. Each memory
+request fits its own prompt and can trim optional conversation history to make room.
 
-Private strategy memory is limited to 15% of the same slot. When it exceeds that limit, the
-planner re-condenses it to unresolved constraints and anti-repetition guidance. Within a planning
-transaction, strategy-memory reduction first uses the planning-sized history, then the resulting
-context is projected again.
+The planner then projects the condensation prompt using the prepared memory, all three stage
+tasks, and one first-request allowance each for candidate generation and comparison. It drops
+the oldest optional history as needed. Each actual request is measured with the active chat
+template and can trim history again to meet both the prompt ceiling and its minimum output
+reservation. The foreground plan keeps the latest message, the leading conversation summary
+when supplied, and the stage inputs required for the request.
 
-ADR 0015's stage-specific targets and minimum completion reservations remain in force. Every
-actual request, including strategy-memory maintenance and continuations, is counted with the
-active chat template and checked against the 55% prompt ceiling as well as its hard output
-reservation.
+Each stage attempt and each memory summarization has its own cumulative output cap and can
+make up to three requests. The default cap is three times the per-request target, which is 256
+tokens for candidates, comparison, and memory, and 96 for condensation. An explicit
+`--thinking-max-tokens` lowers the cap when it is below the default. The first request reserves
+128 tokens for candidates, comparison, or memory, and 48 for condensation. Continuations
+reserve at least one token. The grant for any request is bounded by the stage target, the
+remaining allowance, and the available context. On a length cutoff, the full grant counts
+toward the cap. A confirmed stop with usable output ends the attempt.
 
-If a request cannot meet these limits, private thinking is skipped for that turn and chat makes a
-direct visible reply. It does not alter the visible chat history, rolling conversation summary, or
-the required-context contract from ADR 0001.
+A foreground plan shares one format repair for completed invalid output. The repair retries
+only the failed stage with a fresh cap and keeps accepted upstream answers. Memory
+summarization has no format repair.
+
+If foreground planning fails, chat makes a direct visible reply and preserves the visible
+history, rolling conversation summary, and required-context contract from ADR 0001.
+Failed background memory maintenance skips the update.
 
 ## Consequences
 

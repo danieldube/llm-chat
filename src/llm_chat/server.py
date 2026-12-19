@@ -423,6 +423,14 @@ class HttpJsonClient:
                 f"{method} {path} failed with HTTP {error.code}: {message}",
                 hints=hints,
             ) from error
+        except TimeoutError as error:
+            raise ChatCliError(
+                f"{method} {path} timed out after {self._timeout_seconds:g}s",
+                hints=[
+                    "Check generated/llama-server.log for server errors or slow requests",
+                    "Increase --request-timeout if the server needs more time to respond",
+                ],
+            ) from error
         except URLError as error:
             raise ChatCliError(
                 f"Cannot reach llama-server at {self._base_url}",

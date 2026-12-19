@@ -42,6 +42,7 @@ from llm_chat.story import (
     DEFAULT_STORY_TARGET_USAGE_RATIO,
     StoryGenerator,
 )
+from llm_chat.thinking import MINIMUM_CHAT_THINKING_TOKENS
 from llm_chat.timing import StepTimingLogger
 from llm_chat.token_counter import LlamaCppTokenCounter
 from llm_chat.workflows import (
@@ -324,7 +325,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--thinking-max-tokens",
         type=positive_int,
         default=None,
-        help="Maximum tokens for each thinking stage",
+        help="Cumulative token cap for each thinking stage attempt, including continuations",
     )
     parser.add_argument(
         "--story-system-prompt",
@@ -498,6 +499,16 @@ def _build_llm_runtime(
             # slot.  Keep the thinking slot aligned with a reused server rather
             # than retaining the pre-discovery default.
             per_slot_ctx_size = detected_ctx_size
+        elif thinking_enabled and server_status == "reused":
+            # A reused server may have been started with a smaller context than --ctx-size.
+            # Keep the explicit setting for visible chat and for servers without /props metadata.
+            try:
+                per_slot_ctx_size = discover_remote_context_size(base_client)
+            except ChatCliError as error:
+                log_step(
+                    f"Using --ctx-size for private thinking because context discovery failed: "
+                    f"{error.message}"
+                )
 
         resolved_context_max_tokens = context_max_tokens
         if resolved_context_max_tokens is None:
@@ -657,6 +668,17 @@ def _run_chat_mode(
 def run(argv: list[str] | None = None) -> int:
     """Run the CLI application."""
     args = parse_args(argv)
+    limit = args.thinking_max_tokens
+    planning_enabled = args.mode == "chat" and not args.disable_thinking and not args.list_chats
+    if planning_enabled and limit is not None and limit < MINIMUM_CHAT_THINKING_TOKENS:
+        raise ChatCliError(
+            f"--thinking-max-tokens ({limit}) is too small for private chat planning "
+            f"(minimum: {MINIMUM_CHAT_THINKING_TOKENS})",
+            hints=[
+                f"Set --thinking-max-tokens to at least {MINIMUM_CHAT_THINKING_TOKENS}",
+                "Use --disable-thinking to generate direct replies",
+            ],
+        )
     verbose = args.verbose
     debug_log_path: Path | None = None
     if verbose:
