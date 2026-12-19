@@ -67,6 +67,9 @@ llm-chat story --story-max-continuations 2       # Cap follow-up continuation pa
 - Default continuation behavior is unlimited (`--story-max-continuations` unset).
 - If output still underuses the budget after continuations, a warning suggests re-running.
 
+See how story mode budgets its first request and follow-ups in the
+[story mode state diagram](docs/token-budgeting.md#story-mode).
+
 ### Memory (Character Long-Term Facts)
 
 Add persistent character facts to `roleplay/memories.md`:
@@ -125,6 +128,9 @@ Error messages include suggestions and log file locations. Common issues:
 
 ### Context Reduction And Summaries
 
+The [token budgeting state diagrams](docs/token-budgeting.md) show how chat
+checks context, summarizes older messages, and sizes each reply.
+
 - When context trimming is active, a rolling summary is always included in the request window.
 - The required state must fit together: system prompt, character profile, rolling summary, and recent turns.
 - Reduction uses explicit history slicing: summarize `messages[:-keep_recent]`, keep `messages[-keep_recent:]` in the live request window.
@@ -150,9 +156,9 @@ llm-chat --context-reduction-threshold-ratio 0.85 # Start reducing before hard l
 - Each chat completion uses the lower of `--context-max-tokens` and the server's per-slot window. Its rendered prompt and requested output share that budget, so the client caps output at the remaining space.
 - Use `--ctx-size` to override the visible context setting explicitly. On a reused server, private thinking uses the reported per-slot window when available and falls back to the explicit setting if discovery fails.
 - If the server does not expose usable `/props` context metadata and `--ctx-size` is omitted, startup fails with an actionable configuration error.
-- `--context-reduction-threshold-ratio` is evaluated against `--context-max-tokens` using the exact prompt count returned by the server's active chat template.
+- `--context-reduction-threshold-ratio` is applied to the effective hard limit after the per-slot cap. Chat compares the threshold with the exact prompt count from the server's active chat template.
 - Example: `3000 * 0.85 = 2550`; reduction starts once prompt context exceeds 2550 tokens.
-- `1.0` keeps legacy behavior (reduce only when needed near hard context ceiling).
+- With a ratio of `1.0`, chat triggers reduction during turn preparation only when the base prompt reaches the hard limit.
 
 ### "Required file not found"
 Create the file or use custom paths:
@@ -218,10 +224,12 @@ turn falls back to a direct reply instead of ending the chat. The same fallback 
 thinking-guided visible reply remains malformed after one clean, lower-variance repair attempt.
 When `--verbose` is enabled, rejected guided replies and repairs are recorded in
 `generated/guided-reply-*.md`; private planner artifacts use `generated/thinking-*.md`.
-Strategy memory is reduced separately from conversation memory and, when both need compression,
-both reserved slots work in parallel while input remains editable.
+Strategy memory can be reduced on the private slot while input remains editable.
+Conversation summaries are prepared after a turn is submitted or when a command requests one.
 
 Private thinking uses its own stage budgets, independent of visible reply settings.
+The [private thinking state diagram](docs/token-budgeting.md#private-thinking)
+shows how each request spends that allowance.
 
 | Stage | Request target | Initial minimum | Default attempt cap |
 |---|---:|---:|---:|
