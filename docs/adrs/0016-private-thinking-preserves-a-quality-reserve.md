@@ -23,8 +23,8 @@ preserves its required context.
 ## Decision Outcome
 
 The private planner caps rendered prompts at 55% of the per-slot context window. Before
-projecting the foreground plan, it prepares private strategy memory. It summarizes older ledger
-entries with the prior summary and keeps the newest entries. If the rendered memory still exceeds
+projecting the foreground plan, it prepares strategy memory. It summarizes older strategy ledger
+entries with the prior strategy summary and keeps the newest entries. If the rendered strategy memory still exceeds
 15% of the slot, it compresses the whole result once and verifies the new size. Each memory
 request fits its own prompt and can trim optional conversation history to make room.
 
@@ -50,7 +50,7 @@ summarization has no format repair.
 
 If foreground planning fails, chat makes a direct visible reply and preserves the visible
 history, rolling conversation summary, and required-context contract from ADR 0001.
-Failed background memory maintenance skips the update.
+Failed background strategy-memory maintenance skips the update.
 
 ### Positive Consequences
 

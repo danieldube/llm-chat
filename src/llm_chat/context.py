@@ -180,7 +180,7 @@ class ContextReducer:
         chat_history: list[dict[str, str]],
         summarizer_or_context_limit: Any,
     ) -> tuple[str, list[dict[str, str]]]:
-        """Return updated summary and reduced history when context overflows."""
+        """Return the rolling summary and retained messages after context reduction."""
         history = list(chat_history)
         if len(history) <= self._keep_recent_messages:
             return prior_conversation_summary, history
@@ -195,14 +195,14 @@ class ContextReducer:
             if token_cost is not None and token_cost < summarizer_or_context_limit:
                 return prior_conversation_summary, history
 
-        older_turns, recent_turns = self._split_history(history)
-        prompt = self._assemble_reduction_prompt(prior_conversation_summary, older_turns)
+        older_messages, recent_messages = self._split_history(history)
+        prompt = self._assemble_reduction_prompt(prior_conversation_summary, older_messages)
 
         summarized = self._summarize_with_context(prompt, summarizer_or_context_limit)
         if not summarized:
-            summarized = self._fallback_summary(prior_conversation_summary, older_turns)
+            summarized = self._fallback_summary(prior_conversation_summary, older_messages)
 
-        return summarized.strip(), recent_turns
+        return summarized.strip(), recent_messages
 
     def _split_history(
         self, history: list[dict[str, str]]
@@ -245,18 +245,18 @@ class ContextReducer:
     def _assemble_reduction_prompt(
         self,
         prior_summary: str,
-        summarizable_turns: list[dict[str, str]],
+        eligible_messages: list[dict[str, str]],
     ) -> str:
-        rendered_turns = self._render_turns(summarizable_turns)
+        rendered_messages = self._render_messages(eligible_messages)
         return self._reduction_prompt.format(
             prior_summary=prior_summary.strip() or "(none)",
-            summarizable_turns=rendered_turns or "(none)",
+            summarizable_turns=rendered_messages or "(none)",
         )
 
     @staticmethod
-    def _render_turns(turns: list[dict[str, str]]) -> str:
+    def _render_messages(messages: list[dict[str, str]]) -> str:
         lines: list[str] = []
-        for message in turns:
+        for message in messages:
             role = message.get("role", "unknown")
             speaker = (
                 "User" if role == "user" else "Assistant" if role == "assistant" else role.title()
@@ -279,18 +279,16 @@ class ContextReducer:
         result = summarizer_callable(prompt)
         return str(result).strip() if result is not None else ""
 
-    def _fallback_summary(
-        self, prior_summary: str, summarizable_turns: list[dict[str, str]]
-    ) -> str:
+    def _fallback_summary(self, prior_summary: str, eligible_messages: list[dict[str, str]]) -> str:
         lines = ["# Conversation Summary"]
         if prior_summary.strip():
             lines.append(f"- Previous summary: {' '.join(prior_summary.split())}")
-        for turn in summarizable_turns:
-            role = turn.get("role", "unknown")
+        for message in eligible_messages:
+            role = message.get("role", "unknown")
             speaker = (
                 "User" if role == "user" else "Assistant" if role == "assistant" else role.title()
             )
-            content = self._truncate_text(turn.get("content", "").strip(), 40)
+            content = self._truncate_text(message.get("content", "").strip(), 40)
             if content:
                 lines.append(f"- {speaker}: {content}")
 

@@ -127,7 +127,7 @@ He prefers reading to socializing.
 
 
 class MemoryDatabaseInitTests(unittest.TestCase):
-    """Test memory database initialization."""
+    """Test character fact index initialization."""
 
     def test_startup_creates_db_file_and_schema(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -230,7 +230,7 @@ class MemoryDatabaseInitTests(unittest.TestCase):
 
 
 class MemoryRetrievalTests(unittest.TestCase):
-    """Test memory retrieval."""
+    """Test character fact retrieval."""
 
     def setUp(self) -> None:
         self.tmp_dir = tempfile.TemporaryDirectory()
@@ -250,12 +250,12 @@ class MemoryRetrievalTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.tmp_dir.cleanup()
 
-    def test_exact_term_returns_expected_memory(self) -> None:
+    def test_exact_term_returns_expected_character_fact(self) -> None:
         results = self.repo.retrieve_memories("Berlin", top_k=5)
         self.assertGreater(len(results), 0)
         self.assertIn("Berlin", results[0])
 
-    def test_natural_language_question_retrieves_relevant_memory(self) -> None:
+    def test_natural_language_question_retrieves_relevant_character_fact(self) -> None:
         self.repo.upsert_memories([MemoryRecord(id="born", content="Born in 1990")])
         results = self.repo.retrieve_memories("When are you born?", top_k=5)
         self.assertTrue(any(item == "Born in 1990" for item in results))
@@ -284,7 +284,7 @@ class MemoryRetrievalTests(unittest.TestCase):
 class MemoryPromptInjectionTests(unittest.TestCase):
     """Test memory prompt injection."""
 
-    def test_pack_memories_with_budget(self) -> None:
+    def test_pack_character_facts_within_budget(self) -> None:
         """Test that memory packing respects token budget."""
         assets = RoleplayAssets(
             system_prompt="You are helpful",
@@ -409,8 +409,8 @@ class MemoryPromptInjectionTests(unittest.TestCase):
 
             self.assertTrue(debug_log.exists())
             trace = debug_log.read_text(encoding="utf-8")
-            self.assertIn("Memory retrieval query=", trace)
-            self.assertIn("Retrieved 3 candidate memories", trace)
+            self.assertIn("Character fact retrieval query=", trace)
+            self.assertIn("Retrieved 3 candidate character facts", trace)
             self.assertIn("Inserted[1]: short memory", trace)
             self.assertIn(
                 "Dropped[1]: This memory is intentionally very long to exceed the budget quickly",
@@ -429,7 +429,7 @@ class MemoryErrorHandlingTests(unittest.TestCase):
         with self.assertRaises(ChatCliError) as ctx:
             repo.initialize()
         error = ctx.exception
-        self.assertIn("memory database", error.message.lower())
+        self.assertIn("character fact index", error.message.lower())
         self.assertGreater(len(error.hints), 0)
 
     def test_retrieval_degradation_on_error(self) -> None:
@@ -445,7 +445,7 @@ class MemoryErrorHandlingTests(unittest.TestCase):
             with self.assertRaises(ChatCliError) as ctx:
                 _ = repo.retrieve_memories("test", top_k=5)
             error = ctx.exception
-            self.assertIn("Memory retrieval failed", error.message)
+            self.assertIn("Character fact retrieval failed", error.message)
             self.assertGreaterEqual(len(error.hints), 2)
 
 

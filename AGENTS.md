@@ -19,9 +19,10 @@
 - Generation config is strict: `GenerationSettings.from_json_file()` requires all seven keys and `max_tokens > 0`.
 - Character naming depends on parsing `^Name:` from profile text (`RoleplayAssets.character_name`); keep this format if editing roleplay files.
 - Terminal clearing only happens when both stdin/stdout are TTY (`clear_terminal()`), so non-interactive runs should avoid escape-noise.
-- Context reduction contract is strict: required state must fit in-context together (`system + character profile + rolling summary + recent turns`). Summary input must use `messages[:-keep_recent]` plus the prior summary, and live request history must use `messages[-keep_recent:]`. Do not silently truncate/omit required state; raise `ChatCliError` with actionable hints.
+- Context reduction must preserve the required conversation context (system prompt, character profile, rolling summary, and recent messages). The rolling summary update uses the prior rolling summary and `messages[:-keep_recent]`. The reduced prompt retains `messages[-keep_recent:]`. A keep count of zero retains no recent messages and makes all messages eligible for reduction. Raise `ChatCliError` with actionable hints when the required conversation context cannot fit.
 
 ## Developer workflows
+- Use the [domain language glossary](docs/domain-language.md) in documentation and behavior discussions.
 - Follow the mandatory [ADR workflow](docs/adrs/README.md) when writing or superseding an architectural decision.
 - Setup (from `README.md`):
   - `python3 -m venv .venv && source .venv/bin/activate`
@@ -75,8 +76,8 @@
   ```
 
 - **Verbose Mode**: `--verbose` flag threads through `run()` to enable startup progress logging ("Loading assets...", "Starting server..."). Useful for diagnosing which step fails or hangs.
-- **Context Budget Failures**: If required context state cannot fit into `--context-max-tokens`, fail fast with a clear configuration error. Error text should report what must be increased/reduced (for example: raise `--context-max-tokens`, lower `--context-keep-recent-messages`, shorten roleplay assets).
-- **Startup Preflight**: Validate required context fit before the first interactive turn so misconfigured budgets fail immediately rather than after user input.
+- **Context Budget Failures**: If the required conversation context cannot fit within the context limit, fail fast with a clear configuration error. Error text should report what must be increased/reduced (for example: raise `--context-max-tokens`, lower `--context-keep-recent-messages`, shorten roleplay assets).
+- **Startup Preflight**: Validate that the required conversation context leaves output room before accepting the first user message so misconfigured budgets fail immediately rather than after user input.
 
 - **entrypoint() Behavior**:
   - Formats `ChatCliError` messages, hints, and log references for user readability

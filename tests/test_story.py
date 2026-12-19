@@ -141,10 +141,10 @@ class StoryGeneratorTests(unittest.TestCase):
         with self.assertRaises(ChatCliError) as ctx:
             generator.compute_budget(generator.build_messages())
 
-        self.assertIn("Story prompt is too large", ctx.exception.message)
+        self.assertIn("Story prompt leaves no output room", ctx.exception.message)
         self.assertGreaterEqual(len(ctx.exception.hints), 3)
 
-    def test_story_prompt_contains_no_chat_memory_or_history(self) -> None:
+    def test_story_prompt_excludes_character_facts_and_retained_chat_messages(self) -> None:
         generator = StoryGenerator(
             self.assets,
             self.settings,
@@ -221,7 +221,7 @@ class StoryGeneratorTests(unittest.TestCase):
             self.assertIn("- reserved_tokens: 25", budget)
             self.assertIn("- final_generation_tokens: 143", budget)
 
-    def test_story_generation_warns_when_budget_usage_is_too_low(self) -> None:
+    def test_story_generation_warns_below_the_story_usage_target(self) -> None:
         generator = StoryGenerator(
             self.assets,
             self.settings,
@@ -239,7 +239,7 @@ class StoryGeneratorTests(unittest.TestCase):
         self.assertEqual(stdout.getvalue(), "Once upon a generated time.\n")
         warning_output = stderr.getvalue()
         self.assertIn(
-            "warning: story generation ended before using most of the available context window",
+            "warning: story generation ended below the story usage target",
             warning_output,
         )
         self.assertIn("hint: re-run the app", warning_output)

@@ -60,10 +60,10 @@ class MemoryRecord:
 
 
 def parse_memory_markdown(content: str) -> list[MemoryRecord]:
-    """Parse roleplay/memories.md into atomic memory records.
+    """Parse roleplay/memories.md into individual character fact records.
 
     Supports bullet points and paragraph blocks.
-    Each memory gets a deterministic ID based on content hash.
+    Each character fact gets a deterministic ID based on content hash.
     """
     memories: list[MemoryRecord] = []
     lines = content.split("\n")
@@ -156,10 +156,10 @@ class MemoryRepository:
             conn.commit()
             conn.close()
             if self._verbose:
-                print(f"[*] Memory database initialized: {self._db_path}", file=sys.stderr)
+                print(f"[*] Character fact index initialized: {self._db_path}", file=sys.stderr)
         except Exception as error:
             raise ChatCliError(
-                f"Failed to initialize memory database: {error}",
+                f"Failed to initialize character fact index: {error}",
                 hints=[
                     f"Check that the directory {self._db_path.parent} is writable",
                     "Try deleting the corrupted database and restarting",
@@ -197,10 +197,10 @@ class MemoryRepository:
             conn.commit()
             conn.close()
             if self._verbose:
-                print(f"[*] Upserted {len(memories)} memories", file=sys.stderr)
+                print(f"[*] Saved {len(memories)} character facts", file=sys.stderr)
         except Exception as error:
             raise ChatCliError(
-                f"Failed to save memories to database: {error}",
+                f"Failed to save character facts to the index: {error}",
                 hints=[
                     "Check database file permissions",
                     "Ensure the database is not locked by another process",
@@ -236,13 +236,14 @@ class MemoryRepository:
             conn.close()
             if self._verbose:
                 print(
-                    f"[*] Added {inserted} new memories ({len(memories) - inserted} already known)",
+                    f"[*] Added {inserted} new character facts "
+                    f"({len(memories) - inserted} already known)",
                     file=sys.stderr,
                 )
             return inserted
         except Exception as error:
             raise ChatCliError(
-                f"Failed to add new memories to database: {error}",
+                f"Failed to add new character facts to the index: {error}",
                 hints=[
                     "Check database file permissions",
                     "Ensure the database is not locked by another process",
@@ -251,7 +252,7 @@ class MemoryRepository:
             ) from error
 
     def retrieve_memories(self, query: str, top_k: int = 5) -> list[str]:
-        """Retrieve top-k memories via FTS5 ranking."""
+        """Retrieve the top character facts by FTS5 rank."""
         fts_query = self._to_fts_query(query)
         if not fts_query:
             return []
@@ -275,10 +276,10 @@ class MemoryRepository:
             return results
         except sqlite3.Error as error:
             raise ChatCliError(
-                f"Memory retrieval failed: {error}",
+                f"Character fact retrieval failed: {error}",
                 hints=[
-                    "Check that generated/memories.db is readable and not corrupted",
-                    "Try deleting generated/memories.db to rebuild from roleplay/memories.md",
+                    f"Check that the character fact index at {self._db_path} is readable",
+                    "If the index is corrupted, rebuild it from the character facts file",
                     "Simplify special characters in queries if this persists",
                 ],
             ) from error

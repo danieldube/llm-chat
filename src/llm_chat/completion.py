@@ -30,7 +30,7 @@ class CompletionClient(Protocol):
 
 @dataclass(frozen=True, slots=True)
 class CompletionCapacity:
-    """Measured request capacity and the shortfall against its minimum output."""
+    """Rendered prompt tokens, output grant, and shortfall against the required minimum."""
 
     prompt_tokens: int
     output_tokens: int
@@ -58,13 +58,14 @@ class CompletionAdmission:  # pylint: disable=too-few-public-methods
         reserved_tokens: int = 0,
     ) -> CompletionCapacity:
         prompt_tokens = self._counter.count_completion_tokens(prompt)
-        output = requested_output
+        available_output = requested_output
         if context_limit is not None:
-            output = min(output, context_limit - prompt_tokens - reserved_tokens)
+            output_room = context_limit - prompt_tokens - reserved_tokens
+            available_output = min(requested_output, output_room)
         return CompletionCapacity(
             prompt_tokens=prompt_tokens,
-            output_tokens=max(0, output),
-            shortfall=max(0, minimum_output - output),
+            output_tokens=max(0, available_output),
+            shortfall=max(0, minimum_output - available_output),
         )
 
 

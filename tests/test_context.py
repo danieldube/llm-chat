@@ -89,7 +89,7 @@ class ContextReducerTests(unittest.TestCase):
         self.assertIn("# Stable Facts", new_summary)
         self.assertEqual(new_history, [{"role": "assistant", "content": "I will be there."}])
 
-    def test_reduce_uses_all_older_turns_for_summary_source(self) -> None:
+    def test_reduction_uses_all_eligible_older_messages_for_the_rolling_summary(self) -> None:
         captured_prompt: str | None = None
 
         def summarize(prompt: str) -> str:

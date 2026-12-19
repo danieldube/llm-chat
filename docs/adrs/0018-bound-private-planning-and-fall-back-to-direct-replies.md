@@ -17,16 +17,16 @@ direct fallback and leaves some continuation and repair behavior implicit.
 
 Bound private planning and fall back to a direct reply so chat remains usable when
 an optional plan fails. By default, chat generates three candidates, compares them,
-and condenses the selected strategy into a private instruction. Chat saves only
+and condenses the selected strategy into private guidance. Chat saves only
 compact strategy memory. `--disable-thinking` uses direct replies on every turn.
 
-**Budget.** Each stage attempt, including each memory summarization, has one initial
+**Budget.** Each stage attempt, including each strategy-memory summarization, has one initial
 request and up to two continuations. Candidates, comparison, and memory use
 256-token targets and 128-token initial minima. Condensation uses 96 and 48.
 The cap defaults to three times the target. Optional `--thinking-max-tokens` can
 only lower it. Chat with planning enabled rejects a supplied value below 128
 before probing or launching the server. Each grant is bounded by the stage target,
-remaining cap, and available per-slot context. Continuations need at least one token.
+remaining attempt allowance, and output room. Continuations need at least one token.
 Direct planner calls apply the individual stage minimum. Visible reply settings
 do not affect private budgets.
 
@@ -63,8 +63,8 @@ Continuations can only shorten the retained history. Template counts can be nonm
 so keep a measured fit without promising the longest possible suffix. If the required
 prompt cannot fit, fail before sending it and report the measured and allowed counts.
 
-**Memory.** Foreground and background share preparation. Summarize older ledger
-entries with the prior summary and retain the newest entries. Count nonempty
+**Strategy memory.** Foreground and background share preparation. Summarize older
+strategy ledger entries with the prior strategy summary and retain the newest entries. Count nonempty
 memory as one rendered system message, including labels and template overhead,
 without a generation prompt. If it exceeds 15% of per-slot context, rounded down,
 compress the whole result once into a summary with an empty ledger and verify the
@@ -76,12 +76,12 @@ keeping its planner prefix, memory task, and prior strategy data.
 ### Positive Consequences
 
 * A failed plan uses direct generation with the original visible context. Failed
-  maintenance leaves memory intact, and successful results still require a matching snapshot.
+  maintenance leaves strategy memory intact, and successful results still require a matching snapshot.
 
 ### Negative Consequences
 
 * Optional planning history may shrink, and servers without a supported finish
-  reason fall back to direct replies or skip background memory updates.
+  reason fall back to direct replies or skip background strategy-memory updates.
 
 ## Links
 

@@ -11,11 +11,11 @@ llama.cpp can reuse cached prompt prefixes when their rendered content stays sta
 
 ## Decision Outcome
 
-Chat keeps system/profile/retrieved memory first, then reduced conversation and latest
+Chat keeps system prompt, character profile, and retrieved character facts first, then reduced conversation and latest
 user input, with private guidance directly after that user input. Thinking puts strategy
 summary and ledger after conversation context. Earlier guidance is deliberately excluded
 from visible history. This llama.cpp KV-prefix ordering is distinct from ADR 0003's
-token-estimate cache; retrieved memory remains in its established system placement.
+token-estimate cache; retrieved character facts remain in its established system placement.
 
 ## Links
 

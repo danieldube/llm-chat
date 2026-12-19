@@ -23,7 +23,7 @@ private strategy ledger.
   structured intermediate outputs and makes the final stage the most likely to fail.
 * Permit one-token responses whenever the prompt fits: rejected because a technically valid
   request is not a usable planning response.
-* Silently drop conversation turns or strategy memory at the planner boundary: rejected
+* Silently drop conversation messages or strategy memory at the planner boundary: rejected
   because it violates the required-context contract and hides continuity loss.
 
 ## Decision Outcome
@@ -63,7 +63,7 @@ and effective output limits for every request.
 
 - Private planning is intentionally capped below a large `--thinking-max-tokens` setting;
   that option is now an upper bound rather than a per-stage target.
-- A pathological combination of roleplay assets, retained chat turns, and strategy memory may
+- A pathological combination of roleplay assets, retained chat messages, and strategy memory may
   skip private planning for a turn. The diagnostic artifact identifies the stage and capacity;
   chat context is never silently dropped at the planner boundary.
 
