@@ -11,12 +11,14 @@ import json
 import multiprocessing
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout, suppress
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import StringIO
 from pathlib import Path
+from threading import Event, Thread
 from unittest.mock import patch
 
-from llm_chat.cli import DEFAULT_MODEL, parse_args, run
+from llm_chat.cli import DEFAULT_MODEL, entrypoint, parse_args, run
 from llm_chat.errors import ChatCliError
 from llm_chat.history import ChatHistoryRepository
 from llm_chat.server import SlotInfo, SlotInventory
@@ -568,6 +570,79 @@ class CliValidationTests(unittest.TestCase):
                 discover_context.side_effect = ChatCliError("Server did not report a context size")
                 self.assertEqual(run(explicit_context), 0)
                 self.assertEqual(planner_cls.call_args.kwargs["context_max_tokens"], 16384)
+
+    def test_reused_server_props_timeout_keeps_explicit_thinking_context_size(self) -> None:  # pylint: disable=too-complex
+        props_requested = Event()
+        release_response = Event()
+        model = "/workspace/models/test.gguf"
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802  # pylint: disable=invalid-name
+                if self.path == "/health":
+                    payload = {"status": "ok"}
+                elif self.path == "/props":
+                    # The first request validates the model on the reused server.
+                    if props_requested.is_set():
+                        release_response.wait(timeout=5)
+                    props_requested.set()
+                    payload = {"model_path": model, "n_ctx": 4096}
+                elif self.path == "/slots":
+                    payload = [{"id": 0, "is_processing": False}, {"id": 1, "is_processing": False}]
+                else:
+                    self.send_error(404)
+                    return
+
+                data = json.dumps(payload).encode()
+                with suppress(BrokenPipeError, ConnectionResetError):
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+
+        with (
+            tempfile.TemporaryDirectory() as tmp_dir,
+            ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server,
+        ):
+            root = Path(tmp_dir)
+            profile = root / "character_profile.txt"
+            profile.write_text("Name: Alice\nRole: Assistant", encoding="utf-8")
+            argv = [
+                "llm-chat",
+                "--host",
+                f"http://127.0.0.1:{server.server_port}",
+                "--model",
+                model,
+                "--ctx-size",
+                "16384",
+                "--request-timeout",
+                "0.25",
+                "--character-profile",
+                str(profile),
+                "--log-file",
+                str(root / "llama-server.log"),
+                "--chat-history-dir",
+                str(root / "chats"),
+                "--chat-id",
+                "new",
+            ]
+            thread = Thread(target=server.serve_forever)
+            thread.start()
+            try:
+                errors = StringIO()
+                with (
+                    patch("sys.argv", argv),
+                    patch("llm_chat.cli.ChatSession", autospec=True) as session,
+                    patch("llm_chat.workflows.ThinkingPlanner", autospec=True) as planner,
+                    redirect_stderr(errors),
+                ):
+                    self.assertEqual(entrypoint(), 0, errors.getvalue())
+                session.return_value.run.assert_called_once()
+                self.assertEqual(planner.call_args.kwargs["context_max_tokens"], 16384)
+            finally:
+                release_response.set()
+                server.shutdown()
+                thread.join()
 
     def test_remote_mode_skips_auto_discovery_when_model_and_ctx_are_overridden(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:

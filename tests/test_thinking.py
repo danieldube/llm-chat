@@ -963,10 +963,15 @@ class ThinkingPromptFitTests(unittest.TestCase):
         planner = _planner(_Client([]))
         planner._counter = counter
         history = [{"role": "user", "content": str(i)} for i in range(6)]
-        counter.counts = {6: 10, 5: 10, 4: 10, 3: 1, 2: 2, 0: 12}
+        counter.counts = {6: 10, 5: 10, 4: 10, 3: 1, 2: 2, 1: 10, 0: 12}
         self.assertEqual(planner._fit_prompt([], history, [_LATEST], 5)[::2], (3, 1))
         counter.counts[2] = 10
+        self.assertEqual(planner._fit_prompt([], history, [_LATEST], 5)[::2], (3, 1))
+        counter.counts[3] = 10
+        counter.prompts.clear()
         self.assertEqual(planner._fit_prompt([], history, [_LATEST], 5)[::2], (6, 12))
+        self.assertEqual(len(counter.prompts), len(history) + 1)
+        self.assertEqual(len(counter.prompts), len(set(counter.prompts)))
         counter.prompts.clear()
         self.assertEqual(planner._fit_prompt([], [], [_LATEST], 5)[::2], (0, 12))
         self.assertEqual(len(counter.prompts), 1)

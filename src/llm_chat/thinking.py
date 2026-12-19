@@ -344,13 +344,20 @@ class ThinkingPlanner:
             return fit
 
         oversized, dropped = 0, 1
+        sampled = set()
         while True:
             fit = measure(dropped)
             if fit[2] <= limit:
                 break
             if dropped == available:
-                # The required-only prompt was measured even if no sampled suffix fit.
+                # Rendered counts can be nonmonotonic, so a skipped suffix may fit.
+                for skipped in range(1, available):
+                    if skipped not in sampled:
+                        candidate = measure(skipped)
+                        if candidate[2] <= limit:
+                            return candidate
                 return fit
+            sampled.add(dropped)
             oversized, dropped = dropped, min(2 * dropped, available)
 
         # Counts can be nonmonotonic. Retain a measured fit and refine only this interval.
