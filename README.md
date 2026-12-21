@@ -339,8 +339,15 @@ mypy src
 
 ### Contributing
 
-Follow the [ADR workflow](docs/adrs/README.md) for architectural decisions and use
-the [domain language glossary](docs/domain-language.md) when documenting behavior.
+Each increment must include an [ADR](docs/adrs/README.md#when-an-adr-is-required)
+for every decision you would explain to its reviewer or justify in a code comment.
+Follow the [ADR workflow](docs/adrs/README.md) and use the
+[domain language glossary](docs/domain-language.md) when documenting behavior.
+
+- Use code comments only to explain why. For decisions, reference the ADR by
+  number and keep the rationale in the ADR.
+- Never use a comment to explain what the code does. If the behavior is
+  unclear, improve the names or simplify the code until it is clear.
 
 - Keep changes focused and documented
 - Add or update tests for behavioral changes

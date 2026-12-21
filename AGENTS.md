@@ -23,7 +23,10 @@
 
 ## Developer workflows
 - Use the [domain language glossary](docs/domain-language.md) in documentation and behavior discussions.
-- Follow the mandatory [ADR workflow](docs/adrs/README.md) when writing or superseding an architectural decision.
+- Follow the mandatory [ADR workflow](docs/adrs/README.md) for every increment. Include an ADR in the same increment for each decision you would explain to a reviewer or justify in a code comment.
+- Use code comments only to explain why. For decisions, reference the ADR by number and keep the rationale in the ADR.
+- Never comment on what the code does. If its behavior is unclear, improve the names or structure until the code speaks for itself.
+- Aim for 30 lines per ADR, including headings, metadata, and blank lines. Use precise wording and short bullets. Go longer only when necessary.
 - Setup (from `README.md`):
   - `python3 -m venv .venv && source .venv/bin/activate`
   - `pip install -e .[dev]`

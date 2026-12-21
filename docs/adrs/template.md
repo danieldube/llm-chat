@@ -1,45 +1,27 @@
 # [Decision title]
 
-* Status: [proposed | accepted | rejected]
-* Deciders: [participants, if known]
-* Date: [YYYY-MM-DD, if known]
+* Status: proposed
 
-Technical Story: [issue or background, if applicable]
+## Context
 
-## Context and Problem Statement
-
-[Describe the problem and relevant context.]
-
-## Decision Drivers
-
-* [Constraint or priority]
+* [What problem or constraint requires a decision?]
 
 ## Considered Options
 
-* [Option supported by the decision record]
+* [Which options did we consider?]
 
 ## Decision Outcome
 
-[Name the chosen option and explain why it was chosen.]
+* [What did we choose and why?]
 
-### Positive Consequences
+## Consequences
 
-* [Benefit]
-
-### Negative Consequences
-
-* [Cost or trade-off]
-
-## Pros and Cons of the Options
-
-### [Option]
-
-* [Benefit or drawback]
+* [Main benefit]
+* [Main cost or risk]
 
 ## Links
 
-* Supersedes [ADR NNNN](NNNN-example.md), if applicable.
+* Supersedes [ADR NNNN](NNNN-example.md)
 
-<!-- Status, metadata, technical story, decision drivers, consequences, pros/cons,
-     and links are optional unless required by the repository workflow.
-     For migrated decisions, state when historical information was lost. -->
+<!-- Aim for 30 lines total. Remove this comment and unused sections.
+     Keep the Supersedes link only when replacing an ADR. -->

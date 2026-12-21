@@ -1,16 +1,46 @@
 # Architecture Decision Records
 
-Use the [domain language glossary](../domain-language.md) for shared terminology.
+## When an ADR is required
 
-Use the repository's [MADR template](template.md) for every new ADR. Use the next
-numbered filename, list it here, and mark the approved decision accepted before
-merging it to `main`.
+Each increment must include an ADR for every decision made in that increment
+if you answer yes to either question.
 
-After this format migration, ADRs accepted on `main` are immutable, including their
-status and formatting.
-To replace it, add an ADR that links to it under **Links** as **Supersedes**.
-Update this index when the replacement is accepted. If historical information
-was lost, state that in the replacement.
+* Would you explain the decision to the reviewer of this increment?
+* Would you add a code comment to explain why you made the decision?
+
+Use code comments only to explain why. For a decision, put the rationale in
+the ADR and reference it by number in the comment, for example `# See ADR 0019`.
+
+Never use a comment to explain what the code does. Rename or restructure
+the code until its behavior is clear.
+
+## Writing a new ADR
+
+ADRs 0001–0018 predate these guidelines and do not consistently follow them.
+Use the [MADR template](template.md) as your writing example instead.
+
+* Aim for one page (30 lines). Count every Markdown line, including headings,
+  metadata, and blank lines.
+* Go longer only if cutting more would obscure the decision, its rationale,
+  or an important trade-off.
+* Use precise, concise wording and the [domain glossary](../domain-language.md).
+* Prefer short bullets to paragraphs. Make each point once.
+* Link to implementation details. Omit unused sections and template comments.
+
+## Review and acceptance
+
+* Before requesting review, verify that the increment includes every required
+  ADR and that relevant code comments reference the correct ADR numbers.
+* Use the template for every new ADR. Choose the next numbered filename and
+  add it to the index below.
+* Before merging to `main`, check the line count, cut unnecessary wording,
+  and mark the approved decision as accepted.
+* Never edit an accepted ADR on `main`, including its status or formatting.
+* To replace a decision, link to it under **Links** as **Supersedes** in the
+  new ADR. Note any lost historical information in the replacement.
+  Update the index when the replacement is accepted.
+
+## Index
 
 * [0001 - Required Context Must Fit](0001-required-context-must-fit.md)
 * [0002 - Summary Generation Is Not Token-Capped](0002-summary-not-token-capped.md)
