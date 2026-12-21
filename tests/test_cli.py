@@ -42,6 +42,14 @@ def _acquire_chat_lock_in_child(
 class CliValidationTests(unittest.TestCase):
     """Test CLI argument parsing and validation."""
 
+    def test_cli_rejects_zero_recent_messages(self) -> None:
+        with redirect_stderr(StringIO()) as stderr, self.assertRaises(SystemExit) as error:
+            parse_args(["--context-keep-recent-messages", "0"])
+        self.assertEqual(error.exception.code, 2)
+        self.assertIn(
+            "--context-keep-recent-messages: value must be a positive integer", stderr.getvalue()
+        )
+
     def test_parse_args_rejects_non_positive_port(self) -> None:
         with self.assertRaises(SystemExit):
             parse_args(["--port", "0"])

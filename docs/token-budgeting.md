@@ -55,12 +55,16 @@ stateDiagram-v2
 - Chat triggers reduction when the base prompt exceeds the reduction threshold or
   reaches the context limit. If reduction is unnecessary or there are no older
   messages to summarize, chat checks the current messages as-is.
-- Reduction combines the prior rolling summary with all messages outside the
-  most recent `--context-keep-recent-messages` messages. With a keep count of
-  zero, all conversation messages are eligible. The rolling summary request uses
-  the general `max_tokens` and must fit its own prompt and output. Some model failures,
-  such as an empty summary response, use a local fallback summary. Chat
-  adopts the full summary only if the resulting prompt leaves output room.
+- The CLI requires a positive integer for `--context-keep-recent-messages`.
+  Reduction preserves that many recent messages and combines the older messages
+  with the prior rolling summary.
+- The rolling summary request needs at least one token of output room. Its output
+  grant is the general `max_tokens` capped by the summary prompt's remaining
+  output room. For example, with 100 tokens left and `max_tokens=512`, the
+  request can generate up to 100 tokens. If the server reports
+  `finish_reason="length"`, chat rejects the summary even if it contains text.
+  An empty response without a length cutoff triggers a local fallback summary.
+  Chat adopts a summary only if the resulting conversation prompt leaves output room.
 - An invalid summary or a selected prompt with no output room rejects the new
   turn and leaves the prior retained messages and rolling summary intact. The
   `/summarize` command requests reduction independently of the threshold.

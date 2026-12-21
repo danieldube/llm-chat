@@ -13,6 +13,22 @@ from llm_chat.context import ContextReducer, TokenBudgetPolicy, TokenBudgetSnaps
 class ContextReducerTests(unittest.TestCase):
     """Verify prompt assembly and history reduction behavior."""
 
+    def test_zero_retention_summarizes_every_message(self) -> None:
+        summary, retained = ContextReducer(keep_recent_messages=0).reduce(
+            system_prompt="System",
+            character_profile="Name: Alice",
+            prior_conversation_summary="Prior memory",
+            chat_history=[
+                {"role": "user", "content": "First"},
+                {"role": "assistant", "content": "Last"},
+            ],
+            summarizer_or_context_limit=lambda prompt: prompt,
+        )
+        self.assertEqual(retained, [])
+        self.assertIn("Prior memory", summary)
+        self.assertIn("- User: First", summary)
+        self.assertIn("- Assistant: Last", summary)
+
     def test_reduce_uses_template_prompt_with_existing_summary_and_turns(self) -> None:
         captured_prompt: str | None = None
 

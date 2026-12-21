@@ -68,6 +68,49 @@ class _CountingTokenCounter(_DeterministicTokenCounter):
 class ChatStreamingTests(unittest.TestCase):
     """Verify streaming terminal behavior for assistant responses."""
 
+    def test_summary_with_one_token_of_room(self) -> None:
+        client = HttpJsonClient("http://localhost:8080")
+        session = ChatSession(
+            self.assets,
+            self.settings,
+            client,
+            context_max_tokens=7000,
+            token_counter=self.token_counter,
+        )
+        with (
+            patch.object(self.token_counter, "count_completion_tokens", return_value=6999),
+            patch.object(client, "post_json") as post,
+        ):
+            post.return_value = {
+                "choices": [{"message": {"content": "Done"}, "finish_reason": "stop"}]
+            }
+            self.assertEqual(session._summarize_context_with_llm("History"), "Done")
+            self.assertEqual(post.call_args.args[1]["max_tokens"], 1)
+            post.return_value = {"choices": [{"finish_reason": "length"}]}
+            with self.assertRaisesRegex(ChatCliError, "summary.*cut off"):
+                session._summarize_context_with_llm("History")
+
+    def test_null_summary_uses_local_fallback(self) -> None:
+        client = HttpJsonClient("http://localhost:8080")
+        session = ChatSession(
+            self.assets,
+            self.settings,
+            client,
+            initial_messages=[
+                {"role": "user", "content": "Remember tea"},
+                {"role": "assistant", "content": "Okay"},
+            ],
+            context_keep_recent_messages=1,
+            token_counter=self.token_counter,
+        )
+        with patch.object(
+            client,
+            "post_json",
+            return_value={"choices": [{"message": {"content": None}, "finish_reason": "stop"}]},
+        ):
+            session._force_summarize_history()
+        self.assertIn("Remember tea", session._conversation_summary)
+
     def test_truncated_summary_preserves_history(self) -> None:
         class Client(HttpJsonClient):
             def post_json(self, path: str, payload: dict[str, Any]) -> Any:
@@ -334,9 +377,8 @@ class ChatStreamingTests(unittest.TestCase):
         )
         hints = (
             [
-                "Shorten the input or reduce --context-keep-recent-messages",
+                "Increase --context-keep-recent-messages to summarize fewer messages",
                 "Raise --context-max-tokens if the server slot has room",
-                "Shorten the system prompt or character profile",
             ]
             if summary_failure == "oversized"
             else [
@@ -393,7 +435,7 @@ class ChatStreamingTests(unittest.TestCase):
         summarize.assert_not_called()
         self.assertIn("Regeneration failed. Rolling summary has no output room", stderr.getvalue())
         self.assertIn(
-            "\n  Shorten the input or reduce --context-keep-recent-messages\n"
+            "\n  Increase --context-keep-recent-messages to summarize fewer messages\n"
             "  Raise --context-max-tokens if the server slot has room\n",
             stderr.getvalue(),
         )

@@ -19,7 +19,7 @@
 - Generation config is strict: `GenerationSettings.from_json_file()` requires all seven keys and `max_tokens > 0`.
 - Character naming depends on parsing `^Name:` from profile text (`RoleplayAssets.character_name`); keep this format if editing roleplay files.
 - Terminal clearing only happens when both stdin/stdout are TTY (`clear_terminal()`), so non-interactive runs should avoid escape-noise.
-- Context reduction must preserve the required conversation context (system prompt, character profile, rolling summary, and recent messages). The rolling summary update uses the prior rolling summary and `messages[:-keep_recent]`. The reduced prompt retains `messages[-keep_recent:]`. A keep count of zero retains no recent messages and makes all messages eligible for reduction. Raise `ChatCliError` with actionable hints when the required conversation context cannot fit.
+- Context reduction must preserve the required conversation context (system prompt, character profile, rolling summary, and recent messages). The CLI requires a positive integer for `--context-keep-recent-messages`. For the internal reducer, set `split = max(0, len(messages) - keep_recent)`. Update the rolling summary from the prior summary and `messages[:split]`, then retain `messages[split:]`. With zero retention, all messages are eligible and none remain verbatim. Raise `ChatCliError` with actionable hints when the required conversation context cannot fit.
 
 ## Developer workflows
 - Use the [domain language glossary](docs/domain-language.md) in documentation and behavior discussions.

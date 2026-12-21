@@ -595,6 +595,11 @@ class ChatSession:
                 f"{prompt_tokens} prompt tokens with a {limit}-token context limit "
                 f"({capacity.shortfall} tokens short)",
                 hints=[
+                    "Increase --context-keep-recent-messages to summarize fewer messages",
+                    "Raise --context-max-tokens if the server slot has room",
+                ]
+                if request_name == "Rolling summary"
+                else [
                     "Shorten the input or reduce --context-keep-recent-messages",
                     "Raise --context-max-tokens if the server slot has room",
                     "Shorten the system prompt or character profile",
@@ -1273,8 +1278,14 @@ class ChatSession:
         try:
             response = self._client.post_json("/v1/chat/completions", payload)
             choice = response["choices"][0]
-            content = self._strip_trailing_stop_sequences(str(choice["message"]["content"]))
             finish_reason = choice.get("finish_reason")
+            message = choice.get("message")
+            raw_content = message.get("content") if isinstance(message, dict) else None
+            content = (
+                self._strip_trailing_stop_sequences(raw_content)
+                if isinstance(raw_content, str)
+                else ""
+            )
         # Custom test/runtime clients can return arbitrary objects; normalize every
         # malformed response into the same actionable domain error.
         except Exception as error:  # pylint: disable=broad-exception-caught
