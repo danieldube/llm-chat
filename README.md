@@ -105,7 +105,7 @@ Character: A coastal town originally, actually...
 llm-chat --enable-memory                         # Turn memory on (default: off)
 llm-chat --memories /custom/path.md              # File location
 llm-chat --memory-top-k 10                       # Retrieve more facts (default: 5)
-llm-chat --memory-max-tokens 1200                # Character fact budget (default: 800 tokens)
+llm-chat --memory-max-tokens 1200                # Estimated fact budget (default: 800 tokens)
 llm-chat --memory-db-path /tmp/memories.db       # Database location
 ```
 
@@ -139,7 +139,8 @@ checks context, summarizes older messages, and sizes each reply.
 - After you submit a user message, chat measures the rendered base prompt and checks whether context reduction is due. The `/summarize` command requests reduction independently of the threshold.
 - After a length cutoff, if the continuation cannot fit, chat tries to summarize eligible older messages and continue the same reply. If it still cannot fit, chat can save an already displayed partial reply.
 - Admission uses the rendered prompt token count directly. Cached recent-message selection runs only for diagnostics.
-- If a new user message makes the required conversation context too large or a needed summary fails, chat rejects the turn and returns to input with the previous conversation state. The same context failures during `/summarize` or reply regeneration (`/`) leave the retained messages and rolling summary intact.
+- If the rolling summary request cannot fit, the server reports a length cutoff, or the proposed conversation context leaves no output room, chat rejects the reduction and keeps the previous rolling summary and retained messages. This also applies to `/summarize` and reply regeneration (`/`).
+- If the request fails or the response is empty or malformed without a length cutoff, chat builds a local summary. It can shorten individual messages. If the resulting context fits, this summary replaces the older verbatim messages.
 - With `--verbose`, inspect `generated/context-reduction-*.md`, `generated/context-window-*.md`, and `generated/count-tokens-*.md`.
 
 Context reduction controls:

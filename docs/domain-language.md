@@ -26,7 +26,8 @@ for formulas, thresholds, and workflow diagrams.
 | --- | --- |
 | **System prompt** | The instructions that set model behavior for a workflow. In chat, the system message combines these instructions with the character profile and any selected character facts. |
 | **Character profile** | The roleplay asset that describes the character. Its `Name:` field supplies the character name used to scope saved chats. |
-| **Character facts** | Optional long-term facts loaded from the memories file and indexed for retrieval. Chat looks up relevant facts using the latest user message and adds selected facts to the system message within the configured fact budget. The CLI exposes this feature as memory. The **character fact budget** caps the retrieved text added to the prompt. |
+| **Character facts** | Optional long-term facts loaded from the memories file and indexed for retrieval. Chat looks up relevant facts using the latest user message and adds selected facts to the system message when memory is enabled. |
+| **Character fact budget** | An estimated token budget for packing retrieved facts (`--memory-max-tokens`). Chat counts the heading and raw facts separately, excluding newlines and bullet prefixes. The formatted block can exceed the estimate. Chat checks the full rendered prompt separately before generation. |
 | **Base prompt** | In chat budgeting, the prompt assembled from the system message, rolling summary, and current conversation messages, including the newly submitted message when preparing a turn. Chat measures it before adding any private guidance. |
 | **Chat template** | The model-specific formatting the server applies to request messages before tokenization. |
 | **Rendered prompt** | The actual input formed by applying the model server's active chat template to a request. Its token count includes message formatting. |

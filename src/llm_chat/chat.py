@@ -1240,10 +1240,11 @@ class ChatSession:
             f"dropped_messages={dropped_messages}, kept_messages={len(retained_messages)}, "
             f"summary_updated={summary_text != old_summary.strip()}"
         )
+        kept = len(retained_messages)
         print(
             "Context reduction applied. Summarized "
-            f"{dropped_messages} older messages, "
-            f"kept {len(retained_messages)} recent messages."
+            f"{dropped_messages} older message{'s' if dropped_messages != 1 else ''}, "
+            f"kept {kept} recent message{'s' if kept != 1 else ''}."
         )
 
     @staticmethod
@@ -1286,8 +1287,7 @@ class ChatSession:
                 if isinstance(raw_content, str)
                 else ""
             )
-        # Custom test/runtime clients can return arbitrary objects; normalize every
-        # malformed response into the same actionable domain error.
+        # Request and parsing errors signal the reducer to build a local summary.
         except Exception as error:  # pylint: disable=broad-exception-caught
             self._write_context_reduction_debug(
                 prompt=prompt,
@@ -1777,7 +1777,7 @@ class ChatSession:
         return self._completion_engine.last_stream_finish_reason()
 
     def _pack_memories(self, memories: list[str]) -> str:
-        """Pack retrieved character facts within the character fact budget."""
+        """Pack retrieved character facts using an estimated token budget."""
         context, _inserted, _dropped = self._pack_memories_with_details(memories)
         return context
 

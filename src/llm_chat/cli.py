@@ -238,7 +238,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--memory-max-tokens",
         type=positive_int,
         default=DEFAULT_MEMORY_MAX_TOKENS,
-        help=f"Character fact budget in tokens (default: {DEFAULT_MEMORY_MAX_TOKENS})",
+        help=f"Estimated character fact budget in tokens (default: {DEFAULT_MEMORY_MAX_TOKENS})",
     )
     parser.add_argument(
         "--context-max-tokens",

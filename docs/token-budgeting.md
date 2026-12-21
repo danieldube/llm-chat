@@ -40,8 +40,10 @@ stateDiagram-v2
     [*] --> Count: Message submitted
     Count --> Check: Use current messages
     Count --> Reduce: Reduction due and older messages available
-    Reduce --> Check: Use proposed summary and recent messages
-    Reduce --> Reject: Summary fails
+    Reduce --> Reject: Summary request cannot fit or hits length cutoff
+    Reduce --> Check: Model summary and recent messages
+    Reduce --> Fallback: Request error or unusable response without cutoff
+    Fallback --> Check: Local summary and recent messages
     Check --> Reject: No output room
     Check --> Admit: Output room available
     Admit --> Admit: Guided prompt too large, try a direct reply
@@ -63,11 +65,14 @@ stateDiagram-v2
   output room. For example, with 100 tokens left and `max_tokens=512`, the
   request can generate up to 100 tokens. If the server reports
   `finish_reason="length"`, chat rejects the summary even if it contains text.
-  An empty response without a length cutoff triggers a local fallback summary.
-  Chat adopts a summary only if the resulting conversation prompt leaves output room.
-- An invalid summary or a selected prompt with no output room rejects the new
-  turn and leaves the prior retained messages and rolling summary intact. The
-  `/summarize` command requests reduction independently of the threshold.
+- A request error, a parsing error, or empty content without a length cutoff
+  triggers a local fallback summary. Chat combines the prior rolling summary
+  with potentially shortened excerpts of older messages. Either kind of summary
+  replaces those older messages if the resulting conversation prompt fits.
+- If the summary request cannot be admitted, the summary hits a length cutoff,
+  or the conversation prompt leaves no output room, chat rejects the turn and
+  preserves the prior retained messages and rolling summary. The `/summarize`
+  command bypasses the threshold and follows the same fallback and fit rules.
 - The final check includes any private guidance. If the guided prompt has no
   output room, chat retries with a direct prompt. Each request can generate
   up to `max_tokens` from `generation_params.json`, capped by output room.

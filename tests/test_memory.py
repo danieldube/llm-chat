@@ -284,8 +284,8 @@ class MemoryRetrievalTests(unittest.TestCase):
 class MemoryPromptInjectionTests(unittest.TestCase):
     """Test memory prompt injection."""
 
-    def test_pack_character_facts_within_budget(self) -> None:
-        """Test that memory packing respects token budget."""
+    def test_character_fact_budget_estimates_unformatted_text(self) -> None:
+        """The heading and raw fact fit exactly before bullet formatting."""
         assets = RoleplayAssets(
             system_prompt="You are helpful",
             character_profile="Name: Alice\nRole: Assistant",
@@ -300,33 +300,19 @@ class MemoryPromptInjectionTests(unittest.TestCase):
             max_tokens=200,
         )
 
-        # Mock HTTP client
-        class MockClient(HttpJsonClient):
-            def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any:
-                yield "Mock reply"
-
-            def post_json(self, path: str, payload: dict[str, Any]) -> Any:
-                return {"choices": [{"message": {"content": "Mock reply"}}]}
-
-        client = MockClient("http://localhost:8080")
+        counter = _DeterministicTokenCounter()
         session = ChatSession(
             assets,
             settings,
-            client,
-            memory_max_tokens=100,
-            token_counter=_DeterministicTokenCounter(),
+            HttpJsonClient("http://localhost:8080"),
+            memory_max_tokens=5,
+            token_counter=counter,
         )
-
-        memories = [
-            "Alice has a cat named Whiskers",
-            "She works as a data scientist",
-            "Bob is her manager at work",
-        ]
-        packed = session._pack_memories(memories)
-
-        self.assertIn("Relevant memories:", packed)
-        packed_tokens = session._token_counter.count_text_tokens(packed)
-        self.assertLessEqual(packed_tokens, 100)
+        packed, inserted, dropped = session._pack_memories_with_details(["abcd", "efgh"])
+        self.assertEqual(inserted, ["abcd"])
+        self.assertEqual(dropped, ["efgh"])
+        self.assertEqual(packed, "Relevant memories:\n  - abcd")
+        self.assertEqual(counter.count_text_tokens(packed), 6)
 
     def test_pack_memories_empty_returns_empty(self) -> None:
         assets = RoleplayAssets(

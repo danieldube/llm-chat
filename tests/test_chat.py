@@ -90,26 +90,41 @@ class ChatStreamingTests(unittest.TestCase):
             with self.assertRaisesRegex(ChatCliError, "summary.*cut off"):
                 session._summarize_context_with_llm("History")
 
-    def test_null_summary_uses_local_fallback(self) -> None:
-        client = HttpJsonClient("http://localhost:8080")
-        session = ChatSession(
-            self.assets,
-            self.settings,
-            client,
-            initial_messages=[
-                {"role": "user", "content": "Remember tea"},
-                {"role": "assistant", "content": "Okay"},
-            ],
-            context_keep_recent_messages=1,
-            token_counter=self.token_counter,
-        )
-        with patch.object(
-            client,
-            "post_json",
-            return_value={"choices": [{"message": {"content": None}, "finish_reason": "stop"}]},
+    def test_local_summary_fallback_replaces_older_messages(self) -> None:
+        history = [
+            {"role": "user", "content": "Remember tea"},
+            {"role": "assistant", "content": "Okay"},
+        ]
+        for case, response in (
+            (
+                "null content",
+                {"choices": [{"message": {"content": None}, "finish_reason": "stop"}]},
+            ),
+            ("malformed response", {"choices": []}),
+            ("request failure", ChatCliError("Server unavailable")),
         ):
-            session._force_summarize_history()
-        self.assertIn("Remember tea", session._conversation_summary)
+            with self.subTest(case=case):
+                client = HttpJsonClient("http://localhost:8080")
+                session = ChatSession(
+                    self.assets,
+                    self.settings,
+                    client,
+                    initial_messages=list(history),
+                    context_keep_recent_messages=1,
+                    token_counter=self.token_counter,
+                )
+                with (
+                    patch.object(client, "post_json", side_effect=[response]) as post,
+                    redirect_stdout(io.StringIO()) as output,
+                ):
+                    session._force_summarize_history()
+                post.assert_called_once()
+                self.assertIn(
+                    "Summarized 1 older message, kept 1 recent message.", output.getvalue()
+                )
+                self.assertIn("Remember tea", session._conversation_summary)
+                self.assertNotIn("Okay", session._conversation_summary)
+                self.assertEqual(session._messages, history[1:])
 
     def test_truncated_summary_preserves_history(self) -> None:
         class Client(HttpJsonClient):
