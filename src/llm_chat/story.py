@@ -264,11 +264,11 @@ class StoryGenerator:
         if limit is not None and continuation_count >= limit:
             return False
         generated_tokens = self._estimated_story_tokens(state.full_story)
-        expected_min_tokens = max(
+        usage_target_tokens = max(
             1, int(budget.generation_tokens * self._options.target_usage_ratio)
         )
         return (
-            generated_tokens < expected_min_tokens
+            generated_tokens < usage_target_tokens
             and state.finish_reason in CONTINUATION_ELIGIBLE_FINISH_REASONS
         )
 
@@ -278,13 +278,13 @@ class StoryGenerator:
     def _debug_continuation(
         self, attempt: int, generated_tokens: int, budget: StoryBudget, state: _GenerationState
     ) -> None:
-        expected_min_tokens = max(
+        usage_target_tokens = max(
             1, int(budget.generation_tokens * self._options.target_usage_ratio)
         )
         self._debug(
             "Story continuation started: "
             f"attempt={attempt}, generated_tokens_est={generated_tokens}, "
-            f"expected_min_tokens={expected_min_tokens}, finish_reason={state.finish_reason}"
+            f"expected_min_tokens={usage_target_tokens}, finish_reason={state.finish_reason}"
         )
 
     def _warn_if_context_underused(
@@ -294,19 +294,19 @@ class StoryGenerator:
         budget: StoryBudget,
         finish_reason: str | None,
     ) -> None:
-        """Warn when generation ends far below the expected budget usage target."""
+        """Warn when the completed story falls below its usage target."""
         if finish_reason == "length":
             return
-        reply_tokens_est = self._estimated_story_tokens(reply)
-        expected_min_tokens = max(
+        story_tokens_est = self._estimated_story_tokens(reply)
+        usage_target_tokens = max(
             1, int(budget.generation_tokens * self._options.target_usage_ratio)
         )
-        if reply_tokens_est >= expected_min_tokens:
+        if story_tokens_est >= usage_target_tokens:
             return
         print(
             (
-                "warning: story generation ended before using most of the available context "
-                f"window (estimated {reply_tokens_est}/{budget.generation_tokens} tokens)."
+                "warning: story generation ended below the story usage target "
+                f"(estimated {story_tokens_est}/{budget.generation_tokens} tokens)."
             ),
             file=sys.stderr,
         )
@@ -437,20 +437,20 @@ class StoryGenerator:
         if not capacity.output_tokens:
             required = prompt_tokens + self._options.reserved_tokens + 1
             raise ChatCliError(
-                "Story prompt is too large for the configured context window",
+                "Story prompt leaves no output room within the context limit",
                 hints=[
                     f"Increase --ctx-size above {required} (current: {self._options.ctx_size})",
                     "Shorten the story setting or facts files so the prompt leaves room to write",
                     (
-                        "Lower --story-reserved-tokens if you understand the risk of using less "
-                        f"safety margin (current: {self._options.reserved_tokens})"
+                        "Lower --story-reserved-tokens if a smaller output reserve is acceptable "
+                        f"(current: {self._options.reserved_tokens})"
                     ),
                 ],
             )
 
         if not capacity.admitted:
             raise ChatCliError(
-                "Requested story max tokens exceed the available context window",
+                "Requested story budget exceeds the available output room",
                 hints=[
                     f"Set --story-max-tokens to at most {capacity.output_tokens} for this prompt",
                     f"Increase --ctx-size above {self._options.ctx_size} to allow a longer story",
@@ -584,10 +584,10 @@ class StoryGenerator:
             if timing.first_chunk_at is not None
             else None
         )
-        reply_tokens_est = self._estimated_story_tokens(timing.reply)
+        story_tokens_est = self._estimated_story_tokens(timing.reply)
         tokens_per_second_est = (
-            (reply_tokens_est / decode_seconds)
-            if decode_seconds is not None and decode_seconds > 0 and reply_tokens_est > 0
+            (story_tokens_est / decode_seconds)
+            if decode_seconds is not None and decode_seconds > 0 and story_tokens_est > 0
             else None
         )
 
@@ -604,7 +604,7 @@ class StoryGenerator:
             "Story generation timing: "
             f"time_to_first_token_s={first_token_value}, "
             f"stream_decode_s={decode_value}, total_generation_s={total_seconds:.2f}, "
-            f"tokens_streamed_est={reply_tokens_est}, "
+            f"tokens_streamed_est={story_tokens_est}, "
             f"tokens_per_second_est={rate_value}, chunks_streamed={timing.chunk_count}, "
             f"used_fallback={timing.used_fallback}, fallback_request_s={fallback_value}, "
             f"finish_reason={timing.finish_reason or 'n/a'}"

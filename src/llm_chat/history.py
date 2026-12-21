@@ -31,7 +31,7 @@ class ChatSummary:
 
 @dataclass(frozen=True)
 class ChatState:
-    """Complete persisted chat state required to resume a session."""
+    """Saved conversation state needed to reopen a chat."""
 
     messages: list[dict[str, str]]
     conversation_summary: str
@@ -65,7 +65,7 @@ class ChatLockHandle:
 
 
 class ChatHistoryRepository:
-    """File-backed chat history repository scoped by character name."""
+    """File-backed repository for saved chats scoped by character name."""
 
     def __init__(self, base_dir: Path) -> None:
         self._base_dir = base_dir
@@ -181,7 +181,7 @@ class ChatHistoryRepository:
             tmp_path.replace(path)
         except OSError as error:
             raise ChatCliError(
-                f"Failed to save chat history: {error}",
+                f"Failed to save chat: {error}",
                 hints=[
                     f"Check write permissions for {self._base_dir}",
                     "Ensure disk has free space",
@@ -208,7 +208,7 @@ class ChatHistoryRepository:
             ) from error
         except json.JSONDecodeError as error:
             raise ChatCliError(
-                f"Chat history file is corrupted: {path}",
+                f"Saved chat file is corrupted: {path}",
                 hints=[
                     "Fix or remove the corrupted JSON file",
                     "Use /newchat to start a fresh chat",
@@ -218,7 +218,7 @@ class ChatHistoryRepository:
         messages = payload.get("messages")
         if not isinstance(messages, list):
             raise ChatCliError(
-                f"Invalid chat history format in {path}",
+                f"Invalid saved chat format in {path}",
                 hints=[
                     "Expected JSON with a messages list",
                     "Remove the file to recreate it automatically",
@@ -228,7 +228,7 @@ class ChatHistoryRepository:
         conversation_summary = payload.get("conversation_summary", "")
         if not isinstance(conversation_summary, str):
             raise ChatCliError(
-                f"Invalid chat history format in {path}",
+                f"Invalid saved chat format in {path}",
                 hints=[
                     "Expected conversation_summary to be a string",
                     "Fix the file or remove it to recreate chat state automatically",

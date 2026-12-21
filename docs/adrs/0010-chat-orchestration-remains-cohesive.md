@@ -31,9 +31,9 @@ be applied to only one implementation.
 
 `llm_chat.chat.ChatSession` is the sole owner of interactive chat orchestration, including:
 
-- transcript rendering and persistence;
+- rendering retained messages and persisting saved chats;
 - chat creation, switching, and lock lifecycle;
-- memory retrieval and prompt augmentation;
+- character fact retrieval and prompt augmentation;
 - rolling summaries and context reduction;
 - interactive streaming, continuation handling, and diagnostics.
 

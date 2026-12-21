@@ -246,7 +246,7 @@ class ChatSession:
 
                 self._finish_background_maintenance(apply=True)
                 self._messages.append({"role": "user", "content": user_input})
-                self._debug(f"User turn: {user_input}")
+                self._debug(f"User message: {user_input}")
                 print()
                 try:
                     assistant_reply = self._request_reply()
@@ -434,7 +434,7 @@ class ChatSession:
             except ChatCliError as error:
                 if not buffered_reply:
                     raise
-                self._debug(f"Thinking-guided reply could not be completed: {error.message}")
+                self._debug(f"Guided reply could not be completed: {error.message}")
                 self._write_guided_reply_debug(initial=reply, failure=error.message)
                 guided_reply = None
             else:
@@ -472,10 +472,10 @@ class ChatSession:
             return reply
 
     def _build_system_message_with_memory(self) -> str:
-        """Build system prompt augmented with relevant memory snippets."""
+        """Build the system message with relevant character facts."""
         system_message = self._assets.combined_system_message
         if self._memory_repo is None:
-            self._debug("Memory retrieval skipped: memory repository not configured")
+            self._debug("Character fact retrieval skipped: no character fact index configured")
             return system_message
         if not self._messages:
             return system_message
@@ -484,9 +484,11 @@ class ChatSession:
         if not latest_user_msg:
             return system_message
 
-        self._debug(f"Memory retrieval query={latest_user_msg!r}, top_k={self._memory_top_k}")
+        self._debug(
+            f"Character fact retrieval query={latest_user_msg!r}, top_k={self._memory_top_k}"
+        )
         memories = self._memory_repo.retrieve_memories(latest_user_msg, self._memory_top_k)
-        self._debug(f"Retrieved {len(memories)} candidate memories")
+        self._debug(f"Retrieved {len(memories)} candidate character facts")
         for index, memory in enumerate(memories, start=1):
             self._debug(f"Candidate[{index}]: {memory}")
 
@@ -589,10 +591,15 @@ class ChatSession:
         allowed = capacity.output_tokens
         if not capacity.admitted:
             raise ChatCliError(
-                f"{request_name} has no room for output: "
+                f"{request_name} has no output room. "
                 f"{prompt_tokens} prompt tokens with a {limit}-token context limit "
                 f"({capacity.shortfall} tokens short)",
                 hints=[
+                    "Increase --context-keep-recent-messages to summarize fewer messages",
+                    "Raise --context-max-tokens if the server slot has room",
+                ]
+                if request_name == "Rolling summary"
+                else [
                     "Shorten the input or reduce --context-keep-recent-messages",
                     "Raise --context-max-tokens if the server slot has room",
                     "Shorten the system prompt or character profile",
@@ -727,16 +734,16 @@ class ChatSession:
     def _recover_continuation(
         self, system_message: str, reply: str, request_suffix: list[dict[str, str]]
     ) -> tuple[list[dict[str, str]], dict[str, object], CompletionCapacity] | None:
-        """Try to fit a continuation by summarizing eligible older turns."""
+        """Try to fit a continuation by summarizing eligible older messages."""
         if len(self._messages) <= self._context_keep_recent_messages:
             return None
         try:
             summary, recent = self._propose_history_reduction(system_message)
-            history = self._validate_required_context_state(
+            history = self._validate_required_conversation_context(
                 system_message=system_message, request_history=recent, summary_text=summary
             )
         except ChatCliError as error:
-            self._debug(f"Reply continuation could not reduce history: {error.message}")
+            self._debug(f"Reply continuation could not reduce context: {error.message}")
             return None
         history.extend(request_suffix)
         payload = self._build_continuation_payload(
@@ -761,7 +768,7 @@ class ChatSession:
         if self._is_valid_thinking_reply(reply):
             return reply
 
-        self._debug("Thinking-guided reply failed format validation; regenerating once")
+        self._debug("Guided reply failed format validation; regenerating once")
         repair_history = [
             *history_messages,
             {
@@ -789,13 +796,13 @@ class ChatSession:
                 render=False,
             )
         except ChatCliError as error:
-            self._debug(f"Thinking-guided reply repair could not be completed: {error.message}")
+            self._debug(f"Guided reply repair could not be completed: {error.message}")
             self._write_guided_reply_debug(initial=reply, failure=error.message)
             return None
         self._write_guided_reply_debug(initial=reply, repaired=repaired)
         if self._is_valid_thinking_reply(repaired):
             return repaired
-        self._debug("Thinking-guided reply repair failed format validation")
+        self._debug("Guided reply repair failed format validation")
         return None
 
     @staticmethod
@@ -824,7 +831,7 @@ class ChatSession:
         )
         artifact_path.parent.mkdir(parents=True, exist_ok=True)
         artifact_path.write_text(
-            "# Rejected Thinking-Guided Reply\n\n"
+            "# Rejected Guided Reply\n\n"
             f"## Initial output\n\n{initial}\n\n"
             f"## Repair output\n\n{repaired}\n\n"
             f"## Failure\n\n{failure}\n",
@@ -832,7 +839,7 @@ class ChatSession:
         )
 
     def _print_buffered_reply(self, reply: str) -> None:
-        """Render a validated thinking-guided reply after buffered generation."""
+        """Render a validated guided reply after buffered generation."""
         print(f"{self._assets.character_name}> {reply}")
 
     def _build_continuation_payload(
@@ -922,7 +929,7 @@ class ChatSession:
 
         if not decision.requires_reduction:
             self._debug("Context assembly: no summarization needed; full history fits in budget")
-            return self._validate_required_context_state(
+            return self._validate_required_conversation_context(
                 system_message=system_message,
                 request_history=self._messages,
             )
@@ -931,9 +938,9 @@ class ChatSession:
         if reducible_count <= 0:
             self._debug(
                 "Context assembly: reduction requested by token budget policy "
-                "but no reducible turns are available"
+                "but no older messages are eligible for context reduction"
             )
-            return self._validate_required_context_state(
+            return self._validate_required_conversation_context(
                 system_message=system_message,
                 request_history=self._messages,
             )
@@ -954,10 +961,10 @@ class ChatSession:
             return
 
         keep_count = min(self._context_keep_recent_messages, len(self._messages))
-        required_recent_turns = self._messages[-keep_count:] if keep_count else []
+        required_recent_messages = self._messages[-keep_count:] if keep_count else []
         snapshot = self._build_token_budget_snapshot(
             system_message=self._assets.combined_system_message,
-            request_history=required_recent_turns,
+            request_history=required_recent_messages,
         )
         decision = self._token_budget_policy.evaluate(snapshot)
         self._log_token_budget_decision(
@@ -970,21 +977,21 @@ class ChatSession:
         self._debug(
             "Startup context budget preflight: "
             f"required_tokens={required_tokens}, max_tokens={self._context_max_tokens}, "
-            f"required_recent_messages={len(required_recent_turns)}"
+            f"required_recent_messages={len(required_recent_messages)}"
         )
         if required_tokens < self._context_max_tokens:
             return
 
         raise ChatCliError(
-            "Configured context window is too small for required chat state at startup",
+            "Required conversation context leaves no output room at startup",
             hints=[
                 (
                     "Increase --context-max-tokens to at least "
-                    f"{required_tokens + 1} to leave room for output "
+                    f"{required_tokens + 1} to leave output room "
                     f"(current: {self._context_max_tokens})"
                 ),
                 (
-                    "Or lower --context-keep-recent-messages to reduce required recent turns "
+                    "Or lower --context-keep-recent-messages to retain fewer recent messages "
                     f"(current: {self._context_keep_recent_messages})"
                 ),
                 "Or shorten roleplay/system_prompt.txt and roleplay/character_profile.txt",
@@ -1077,32 +1084,32 @@ class ChatSession:
         system_message: str,
         decision: TokenBudgetDecision,
     ) -> list[dict[str, str]]:
-        """Use ContextReducer to build rolling summary and reduced request history."""
+        """Build the rolling summary and retained messages through context reduction."""
         older_messages_count = max(0, len(self._messages) - self._context_keep_recent_messages)
         old_summary = self._conversation_summary
-        summary_text, reduced_history = self._propose_history_reduction(system_message)
-        required_state_messages = self._validate_required_context_state(
+        summary_text, retained_messages = self._propose_history_reduction(system_message)
+        required_context_messages = self._validate_required_conversation_context(
             system_message=system_message,
-            request_history=reduced_history,
+            request_history=retained_messages,
             summary_text=summary_text,
         )
-        required_tokens = self._prompt_token_cost(system_message, required_state_messages)
+        required_tokens = self._prompt_token_cost(system_message, required_context_messages)
         self._conversation_summary = summary_text
-        self._messages = reduced_history
+        self._messages = retained_messages
         self._debug(
-            "Context compression applied: "
+            "Context reduction applied: "
             f"older_messages={older_messages_count}, "
-            f"reduced_history_messages={len(reduced_history)}, "
+            f"reduced_history_messages={len(retained_messages)}, "
             f"summary_updated={summary_text != old_summary}, summary_included=True, "
             f"threshold_tokens={decision.threshold_tokens}, "
             f"final_tokens={required_tokens}"
         )
-        return required_state_messages
+        return required_context_messages
 
     def _propose_history_reduction(self, system_message: str) -> tuple[str, list[dict[str, str]]]:
-        self._status_bar.update("Context> compressing conversation")
+        self._status_bar.update("Context> summarizing older messages")
         try:
-            new_summary, reduced_history = self._context_reducer.reduce(
+            new_summary, retained_messages = self._context_reducer.reduce(
                 system_prompt=system_message,
                 character_profile=self._assets.character_profile,
                 prior_conversation_summary=self._conversation_summary,
@@ -1114,19 +1121,19 @@ class ChatSession:
         summary_text = new_summary.strip()
         if not summary_text:
             raise _ChatContextError(
-                "Context summary is required but was empty after reduction",
+                "A rolling summary is required but was empty after reduction",
                 hints=[
                     (
                         "Retry with the same input; the summary generation may "
                         "have produced empty output"
                     ),
                     "If this repeats, increase --context-max-tokens "
-                    "to allow a larger required state",
+                    "to allow a larger required conversation context",
                     "If --verbose is enabled, inspect generated/context-reduction-*.md for details",
                 ],
             )
 
-        return summary_text, reduced_history
+        return summary_text, retained_messages
 
     def _request_messages_with_summary(
         self, request_history: list[dict[str, str]], *, summary_text: str | None = None
@@ -1135,43 +1142,43 @@ class ChatSession:
         summary = self._conversation_summary if summary_text is None else summary_text
         return [self._build_summary_message(summary), *request_history]
 
-    def _validate_required_context_state(
+    def _validate_required_conversation_context(
         self,
         *,
         system_message: str,
         request_history: list[dict[str, str]],
         summary_text: str | None = None,
     ) -> list[dict[str, str]]:
-        """Build request messages with summary and enforce required-state fit in bounded mode."""
-        required_state_messages = self._request_messages_with_summary(
+        """Check that the required conversation context leaves output room."""
+        required_context_messages = self._request_messages_with_summary(
             request_history, summary_text=summary_text
         )
         context_max_tokens = self._context_max_tokens
         if context_max_tokens is None:
-            return required_state_messages
+            return required_context_messages
 
-        required_tokens = self._prompt_token_cost(system_message, required_state_messages)
+        required_tokens = self._prompt_token_cost(system_message, required_context_messages)
         if required_tokens < context_max_tokens:
-            return required_state_messages
+            return required_context_messages
 
         self._debug(
-            "Context compression failed: required context does not fit budget "
+            "Required conversation context leaves no output room "
             f"(required_tokens={required_tokens}, max_tokens={context_max_tokens}, "
             f"required_recent_messages={len(request_history)})"
         )
         raise _ChatContextError(
             (
-                "Context window is too small for required chat state "
-                "(system prompt, summary, and recent turns)"
+                "Required conversation context leaves no output room "
+                "(system prompt, character profile, rolling summary, and recent messages)"
             ),
             hints=[
                 (
                     "Increase --context-max-tokens to at least "
-                    f"{required_tokens + 1} to leave room for output "
+                    f"{required_tokens + 1} to leave output room "
                     f"(current: {context_max_tokens})"
                 ),
                 (
-                    "Or lower --context-keep-recent-messages to reduce required recent turns "
+                    "Or lower --context-keep-recent-messages to retain fewer recent messages "
                     f"(current: {self._context_keep_recent_messages})"
                 ),
                 "Or shorten roleplay/system_prompt.txt and roleplay/character_profile.txt",
@@ -1179,16 +1186,16 @@ class ChatSession:
         )
 
     def _force_summarize_history(self) -> None:
-        """Immediately compress in-memory history, independent of context budget checks."""
+        """Request context reduction independently of the reduction threshold."""
         if not self._messages:
             print("Conversation is empty; nothing to summarize.")
             return
 
         old_message_count = len(self._messages)
         old_summary = self._conversation_summary
-        self._status_bar.update("Context> compressing conversation")
+        self._status_bar.update("Context> summarizing older messages")
         try:
-            new_summary, reduced_history = self._context_reducer.reduce(
+            new_summary, retained_messages = self._context_reducer.reduce(
                 system_prompt=self._assets.combined_system_message,
                 character_profile=self._assets.character_profile,
                 prior_conversation_summary=old_summary,
@@ -1198,43 +1205,46 @@ class ChatSession:
         finally:
             self._status_bar.clear("Context")
 
-        if len(reduced_history) == old_message_count and new_summary.strip() == old_summary.strip():
-            print("No summarization performed: history already within keep-recent window.")
+        if (
+            len(retained_messages) == old_message_count
+            and new_summary.strip() == old_summary.strip()
+        ):
+            print("All conversation messages are already within the recent message window.")
             return
 
         summary_text = new_summary.strip()
         if not summary_text:
             raise _ChatContextError(
-                "Context summary is required but was empty after manual summarization",
+                "A rolling summary is required but was empty after manual summarization",
                 hints=[
                     "Retry /summarize; summary generation may have produced empty output",
                     (
-                        "Lower --context-keep-recent-messages so more history can be summarized "
+                        "Lower --context-keep-recent-messages to summarize more older messages "
                         f"(current: {self._context_keep_recent_messages})"
                     ),
                     "If --verbose is enabled, inspect generated/context-reduction-*.md for details",
                 ],
             )
 
-        self._validate_required_context_state(
+        self._validate_required_conversation_context(
             system_message=self._assets.combined_system_message,
-            request_history=reduced_history,
+            request_history=retained_messages,
             summary_text=summary_text,
         )
         self._conversation_summary = summary_text
-        self._messages = list(reduced_history)
+        self._messages = list(retained_messages)
         self._persist_history()
-        dropped_messages = max(0, old_message_count - len(reduced_history))
+        dropped_messages = max(0, old_message_count - len(retained_messages))
         self._debug(
-            "Manual context compression applied: "
-            f"dropped_messages={dropped_messages}, kept_messages={len(reduced_history)}, "
+            "Manual context reduction applied: "
+            f"dropped_messages={dropped_messages}, kept_messages={len(retained_messages)}, "
             f"summary_updated={summary_text != old_summary.strip()}"
         )
+        kept = len(retained_messages)
         print(
-            "History summarized: "
-            "dropped "
-            f"{dropped_messages} older messages, "
-            f"kept {len(reduced_history)} recent messages."
+            "Context reduction applied. Summarized "
+            f"{dropped_messages} older message{'s' if dropped_messages != 1 else ''}, "
+            f"kept {kept} recent message{'s' if kept != 1 else ''}."
         )
 
     @staticmethod
@@ -1249,7 +1259,7 @@ class ChatSession:
         }
 
     def _summarize_context_with_llm(self, prompt: str) -> str:
-        """Ask the model to update rolling conversation summary from reduced turns."""
+        """Ask the model to update the rolling summary using eligible older messages."""
         completion_prompt = self._completion_prompt(
             [
                 {
@@ -1263,30 +1273,35 @@ class ChatSession:
         payload["temperature"] = 0.2
 
         try:
-            payload = self._bound_completion_payload(payload, request_name="Conversation summary")
+            payload = self._bound_completion_payload(payload, request_name="Rolling summary")
         except ChatCliError as error:
             raise _ChatContextError(error.message, error.hints, error.log_path) from error
         try:
             response = self._client.post_json("/v1/chat/completions", payload)
             choice = response["choices"][0]
-            content = self._strip_trailing_stop_sequences(str(choice["message"]["content"]))
             finish_reason = choice.get("finish_reason")
-        # Custom test/runtime clients can return arbitrary objects; normalize every
-        # malformed response into the same actionable domain error.
+            message = choice.get("message")
+            raw_content = message.get("content") if isinstance(message, dict) else None
+            content = (
+                self._strip_trailing_stop_sequences(raw_content)
+                if isinstance(raw_content, str)
+                else ""
+            )
+        # Request and parsing errors signal the reducer to build a local summary.
         except Exception as error:  # pylint: disable=broad-exception-caught
             self._write_context_reduction_debug(
                 prompt=prompt,
                 llm_result="",
                 error_message=str(error),
             )
-            self._debug(f"Context summary request failed; using fallback summary ({error})")
+            self._debug(f"Rolling summary request failed; using fallback summary ({error})")
             return ""
 
         if finish_reason == "length":
             truncated = _ChatContextError(
-                "Conversation summary was cut off before completion",
+                "Rolling summary was cut off before completion",
                 hints=[
-                    "Try summarizing earlier so the transcript leaves more room for the summary",
+                    "Try summarizing earlier to leave more output room for the rolling summary",
                     "Check generated/context-reduction-*.md when verbose mode is enabled",
                 ],
             )
@@ -1296,7 +1311,7 @@ class ChatSession:
             raise truncated
         self._write_context_reduction_debug(prompt=prompt, llm_result=content)
         if not content:
-            self._debug("Context summary request returned empty content; using fallback summary")
+            self._debug("Rolling summary request returned empty content; using fallback summary")
         return content
 
     def _write_context_reduction_debug(
@@ -1762,7 +1777,7 @@ class ChatSession:
         return self._completion_engine.last_stream_finish_reason()
 
     def _pack_memories(self, memories: list[str]) -> str:
-        """Pack retrieved memories into a bounded context block, respecting token budget."""
+        """Pack retrieved character facts using an estimated token budget."""
         context, _inserted, _dropped = self._pack_memories_with_details(memories)
         return context
 

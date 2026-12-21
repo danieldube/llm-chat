@@ -2,12 +2,15 @@
 
 A Python CLI for local roleplay chat sessions powered by `llama.cpp` and OpenAI-compatible chat completions.
 
+See the [domain language glossary](docs/domain-language.md) for the terms used
+across chat, story mode, and token budgeting.
+
 ## Features
 
 - Structured roleplay prompt and character profile loading
 - Automatic `llama-server` startup and readiness checks
 - Console chat loop with reset and quit commands
-- **Character long-term memory (opt-in)**: Store facts in `roleplay/memories.md`, retrieved contextually per turn when enabled
+- **Character facts (opt-in)**: Retrieve relevant facts from `roleplay/memories.md` for replies
 - Clear error messages with actionable hints
 - Verbose debug mode for troubleshooting
 - Project configured with modern `src/` layout and quality tooling defaults
@@ -58,16 +61,19 @@ llm-chat story --llama-cpp-path ~/projects/llama.cpp --model my-model > story.md
 Story length and context-usage controls:
 
 ```bash
-llm-chat story --story-max-tokens 3000          # Optional hard cap for story output
-llm-chat story --story-min-usage-ratio 0.8      # Warn if final output uses less than 80%
-llm-chat story --story-max-continuations 2       # Cap follow-up continuation passes
+llm-chat story --story-max-tokens 3000          # Requested story budget (must fit)
+llm-chat story --story-min-usage-ratio 0.8      # Target 80% of the story budget
+llm-chat story --story-max-continuations 2       # Cap story continuations
 ```
 
-- By default, story mode continues automatically when the model stops early.
-- Default continuation behavior is unlimited (`--story-max-continuations` unset).
-- If output still underuses the budget after continuations, a warning suggests re-running.
+- By default, story mode attempts a continuation when the model reaches a normal stop below the story usage target.
+- The number of continuations is uncapped by default (`--story-max-continuations` unset).
+- If the story ends below the usage target without a length cutoff, a warning suggests re-running.
 
-### Memory (Character Long-Term Facts)
+See how story mode budgets its first request and follow-ups in the
+[story mode state diagram](docs/token-budgeting.md#story-mode).
+
+### Character Facts (Optional Memory)
 
 Add persistent character facts to `roleplay/memories.md`:
 
@@ -85,7 +91,7 @@ She has two younger siblings.
 - Works as a therapist
 ```
 
-Memories are loaded only when enabled, indexed in `generated/memories.db`, and injected contextually into chat turns:
+When memory is enabled, chat indexes character facts in `generated/memories.db`. It retrieves relevant facts using the latest user message and adds selected facts to the system message.
 
 ```bash
 llm-chat --enable-memory
@@ -99,7 +105,7 @@ Character: A coastal town originally, actually...
 llm-chat --enable-memory                         # Turn memory on (default: off)
 llm-chat --memories /custom/path.md              # File location
 llm-chat --memory-top-k 10                       # Retrieve more facts (default: 5)
-llm-chat --memory-max-tokens 1200                # Token budget (default: 800)
+llm-chat --memory-max-tokens 1200                # Estimated fact budget (default: 800 tokens)
 llm-chat --memory-db-path /tmp/memories.db       # Database location
 ```
 
@@ -125,34 +131,35 @@ Error messages include suggestions and log file locations. Common issues:
 
 ### Context Reduction And Summaries
 
-- When context trimming is active, a rolling summary is always included in the request window.
-- The required state must fit together: system prompt, character profile, rolling summary, and recent turns.
-- Reduction uses explicit history slicing: summarize `messages[:-keep_recent]`, keep `messages[-keep_recent:]` in the live request window.
-- Summary updates always use the prior rolling summary plus all reducible turns (not a smaller tail sample).
-- After you submit a turn, chat counts the fully templated request with that turn included and summarizes eligible older turns if the request crosses the configured reduction threshold. You can also request a summary with `/summarize`. Typing alone does not trigger a conversation summary.
-- When a reply reaches its output limit and the continuation prompt cannot fit, chat tries to summarize eligible older turns and continue the same reply. If it still cannot fit, chat marks an already displayed reply as incomplete and saves the partial text in the transcript.
-- Admission uses the rendered prompt token count directly. Cached recent-window selection runs only for diagnostics.
-- At startup, a preflight checks that the required state fits and exits with a configuration error if it does not.
-- During chat, if a new turn makes the required state too large or a needed summary fails, chat rejects the turn and returns to the input prompt with the transcript intact. The same context failures during `/summarize` or reply regeneration (`/`) leave the existing transcript and rolling summary intact and return to the prompt.
+The [token budgeting state diagrams](docs/token-budgeting.md) show how chat
+checks context, summarizes older messages, and sizes each reply.
+
+- The required conversation context includes the system prompt, character profile, rolling summary, and configured recent messages. At startup it must leave at least one token of output room.
+- Context reduction uses the prior rolling summary and every message outside the configured recent messages. Chat only applies the reduction once the proposed context leaves output room.
+- After you submit a user message, chat measures the rendered base prompt and checks whether context reduction is due. The `/summarize` command requests reduction independently of the threshold.
+- After a length cutoff, if the continuation cannot fit, chat tries to summarize eligible older messages and continue the same reply. If it still cannot fit, chat can save an already displayed partial reply.
+- Admission uses the rendered prompt token count directly. Cached recent-message selection runs only for diagnostics.
+- If the rolling summary request cannot fit, the server reports a length cutoff, or the proposed conversation context leaves no output room, chat rejects the reduction and keeps the previous rolling summary and retained messages. This also applies to `/summarize` and reply regeneration (`/`).
+- If the request fails or the response is empty or malformed without a length cutoff, chat builds a local summary. It can shorten individual messages. If the resulting context fits, this summary replaces the older verbatim messages.
 - With `--verbose`, inspect `generated/context-reduction-*.md`, `generated/context-window-*.md`, and `generated/count-tokens-*.md`.
 
 Context reduction controls:
 
 ```bash
-llm-chat --context-max-tokens 3000                # Hard context window budget
-llm-chat --context-keep-recent-messages 8         # Required recent turns to preserve
-llm-chat --context-reduction-threshold-ratio 0.85 # Start reducing before hard limit
+llm-chat --context-max-tokens 3000                # Configured chat context limit
+llm-chat --context-keep-recent-messages 8         # Recent messages to preserve
+llm-chat --context-reduction-threshold-ratio 0.85 # Check for reduction before the context limit
 ```
 
 - If `--ctx-size` is omitted, `llm-chat` discovers the live server per-slot context window (`n_ctx` from `/props`) for both local and remote endpoints. The discovered value also configures private-thinking requests when a compatible server is reused.
 - Local mode still starts `llama-server` when needed; after readiness checks, context-window discovery follows the same path as remote mode.
 - If `--context-max-tokens` is omitted, it is derived from the detected context window.
-- Each chat completion uses the lower of `--context-max-tokens` and the server's per-slot window. Its rendered prompt and requested output share that budget, so the client caps output at the remaining space.
+- The chat context limit is the lower of `--context-max-tokens` and the server's per-slot context window. The rendered prompt and generated output share that limit, so the output grant is capped by output room.
 - Use `--ctx-size` to override the visible context setting explicitly. On a reused server, private thinking uses the reported per-slot window when available and falls back to the explicit setting if discovery fails.
 - If the server does not expose usable `/props` context metadata and `--ctx-size` is omitted, startup fails with an actionable configuration error.
-- `--context-reduction-threshold-ratio` is evaluated against `--context-max-tokens` using the exact prompt count returned by the server's active chat template.
+- `--context-reduction-threshold-ratio` is applied to the effective context limit after applying the per-slot context window. Chat compares the threshold with the exact prompt count from the server's active chat template.
 - Example: `3000 * 0.85 = 2550`; reduction starts once prompt context exceeds 2550 tokens.
-- `1.0` keeps legacy behavior (reduce only when needed near hard context ceiling).
+- With a ratio of `1.0`, chat triggers reduction during turn preparation only when the base prompt reaches the context limit.
 
 ### "Required file not found"
 Create the file or use custom paths:
@@ -189,13 +196,13 @@ lsof -i :8080              # Check port
 cat generated/llama-server.log | tail -30  # View errors
 ```
 
-### Memory Not Retrieved in Chat
+### Character Facts Missing From Replies
 1. Check file exists: `ls -la roleplay/memories.md`
 2. Verify DB was created: `sqlite3 generated/memories.db ".tables"`
 3. Run with `--verbose` to see memory loading
 4. Try specific queries (e.g., "Where are you from?" vs "Tell me about yourself")
 
-### Troubleshooting Memory Database
+### Troubleshooting the Character Fact Index
 ```bash
 # Reset database (re-parses roleplay/memories.md when memory is enabled)
 rm generated/memories.db
@@ -213,15 +220,17 @@ the planner. Private thinking is on by
 default for chat and requires two available llama.cpp slots; use `--disable-thinking` to
 restore direct replies. Configure it with `--thinking-prompt`,
 `--thinking-keep-recent-messages`, and `--thinking-max-tokens`. It automatically uses the
-server's per-slot context window. If private planning is malformed or runs out of room, that
-turn falls back to a direct reply instead of ending the chat. The same fallback applies if a
-thinking-guided visible reply remains malformed after one clean, lower-variance repair attempt.
+server's per-slot context window. Private thinking falls back to a direct reply if
+planning fails or a guided reply remains malformed after one clean, lower-variance
+format repair.
 When `--verbose` is enabled, rejected guided replies and repairs are recorded in
 `generated/guided-reply-*.md`; private planner artifacts use `generated/thinking-*.md`.
-Strategy memory is reduced separately from conversation memory and, when both need compression,
-both reserved slots work in parallel while input remains editable.
+Strategy-memory reduction can run on the private slot while input remains editable.
+Chat prepares rolling summary updates after a user message is submitted or when a command requests one.
 
 Private thinking uses its own stage budgets, independent of visible reply settings.
+The [private thinking state diagram](docs/token-budgeting.md#private-thinking)
+shows how each request spends that allowance.
 
 | Stage | Request target | Initial minimum | Default attempt cap |
 |---|---:|---:|---:|
@@ -234,8 +243,8 @@ Each attempt includes the initial request and up to two continuations. The optio
 `--thinking-max-tokens` flag can lower each stage's cumulative cap. Chat with private
 thinking enabled rejects values below 128 before probing or starting the server.
 Story mode and chat with thinking disabled ignore the override.
-Each request is limited by the target, the remaining allowance, and the available
-context. Continuations need at least one token of output room.
+The output grant is limited by the request target, the remaining attempt allowance,
+and output room. Continuations need at least one token of output room.
 
 These are the request grants with ample context if every preceding response ends with
 `finish_reason="length"`. A confirmed `stop` with usable text ends the attempt
@@ -256,7 +265,8 @@ the attempt. With a 300-token cap and a first grant reduced to 200 by context, a
 leaves up to 100 for the next request, subject to a fresh context check. A cutoff
 fails the attempt if either limit is exhausted or the segment contains no usable text.
 
-The cap resets for every stage, memory summarization, and format repair. A foreground
+The attempt cap resets for every stage attempt, including each strategy-memory
+summarization and format repair. A foreground
 plan has one shared format repair for completed invalid output. It retries only the
 failed stage and keeps accepted upstream results. Memory maintenance has no format
 repair. Private non-streaming requests require `finish_reason="stop"` or `"length"`.
@@ -272,14 +282,14 @@ This preserves useful history on ordinary turns. Longer generated text, repair f
 and partial answers can make the actual prompt larger, so the planner measures again and
 drops oldest optional planning history as needed. Each stage and repair starts with
 the projected history. Continuations can only shorten that attempt's retained history.
-The latest turn and any leading conversation summary supplied by chat remain in the
+The latest user message and any leading rolling summary supplied by chat remain in the
 foreground prompt.
 
 Foreground planning and background maintenance use the same rendered strategy-memory
-ceiling of 15% of the slot, rounded down. Memory preparation summarizes older ledger
-entries with the prior summary and retains the newest entries. If that exceeds the ceiling,
+ceiling of 15% of the slot, rounded down. Strategy-memory preparation summarizes older strategy ledger
+entries with the prior strategy summary and retains the newest entries. If that exceeds the ceiling,
 it compresses the whole result once more and verifies the size. Each summarization can remove
-optional conversation history to make room for its memory task.
+optional conversation messages to make room for strategy-memory reduction.
 
 With `--verbose`, `generated/thinking-*.md` records the projected base, actual history
 retained per stage and segment, measured prompt counts, attempt cap, remaining allowance
@@ -289,7 +299,7 @@ thinking again after a direct fallback.
 The planner receives the character settings and behavioral constraints, but not the
 visible reply's `Action`/`Response` template. This prevents the private task from
 competing with the visible output format. Candidate selection explicitly rejects invented
-user presence, actions, motives, goals, or unstated situations. Thinking-guided replies are
+user presence, actions, motives, goals, or unstated situations. Guided replies are
 buffered until their required `Action`/`Response` structure is checked. The check accepts
 ordinary blank-line variation, but rejects repeated labels and rule/format commentary. A failed
 repair uses a direct reply without private guidance. Each planner comparison must state a
@@ -297,10 +307,9 @@ concrete benefit and trade-off for every candidate before selecting one, so it c
 restate the options.
 
 Interactive chat uses one status bar below the input prompt for reply generation, context
-compression, and private-thinking stages. Concurrent work is aggregated on that line so
+reduction, and private-thinking stages. Concurrent work is aggregated on that line so
 background updates do not interrupt typed text. If Enter is pressed before maintenance
-finishes, the status remains visible while chat waits briefly at the next-turn consistency
-barrier. Redirected/non-TTY output omits transient status and ANSI control sequences. A
+finishes, the status remains visible while chat waits briefly at the start of the next turn. Redirected/non-TTY output omits transient status and ANSI control sequences. A
 `continuing planning response` status means the model reached the stage output limit and
 the CLI is automatically requesting the next segment; it is not an application error. If the
 planner still cannot finish after its continuation attempts, the status clears and the visible
@@ -330,7 +339,8 @@ mypy src
 
 ### Contributing
 
-Follow the [ADR workflow](docs/adrs/README.md) for architectural decisions.
+Follow the [ADR workflow](docs/adrs/README.md) for architectural decisions and use
+the [domain language glossary](docs/domain-language.md) when documenting behavior.
 
 - Keep changes focused and documented
 - Add or update tests for behavioral changes
@@ -350,11 +360,11 @@ Follow the [ADR workflow](docs/adrs/README.md) for architectural decisions.
   - `system_prompt.txt`: system prompt
   - `character_profile.txt`: character description
   - `generation_params.json`: model generation settings
-  - `memories.md` (optional): character facts for long-term memory
+  - `memories.md` (optional): optional long-term character facts
 - `story/`: runtime one-shot story generation assets
   - `system_prompt.txt`: story-writing system prompt
   - `setting.md`: story setting used by `llm-chat story`
-  - `facts.md`: required facts/canon used by `llm-chat story`
+  - `facts.md`: story facts used by `llm-chat story`
   - `generation_params.json`: story model generation settings
 - `generated/`: runtime output
   - `llama-server.log`: server logs

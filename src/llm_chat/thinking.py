@@ -315,7 +315,7 @@ class ThinkingPlanner:
                 f"({projected} projected tokens with required context exceed the "
                 f"{limit}-token planning ceiling)",
                 hints=[
-                    "Shorten the thinking prompt, roleplay assets, or conversation summary",
+                    "Shorten the thinking prompt, roleplay assets, or rolling summary",
                     "Increase --ctx-size if the server supports a larger per-slot context window",
                 ],
             )
@@ -404,7 +404,7 @@ class ThinkingPlanner:
         if compacted_tokens > memory_ceiling:
             raise ChatCliError(
                 "Private strategy memory remains too large after compression "
-                f"({compacted_tokens} tokens > {memory_ceiling}-token memory ceiling)",
+                f"({compacted_tokens} tokens > {memory_ceiling}-token strategy-memory ceiling)",
                 hints=[
                     "Shorten previous private strategy guidance",
                     "Increase --ctx-size if the server supports a larger per-slot context window",
@@ -512,7 +512,7 @@ class ThinkingPlanner:
         )
         if not result:
             raise ChatCliError(
-                f"Private thinking {stage} returned empty completed memory",
+                f"Private thinking {stage} returned an empty strategy summary",
                 hints=[
                     "Try a model that reliably summarizes strategy memory",
                     "Use --disable-thinking",
@@ -755,7 +755,7 @@ class ThinkingPlanner:
         if not self._verbose or self._debug_dir is None:
             return None
         heading = (
-            f"Thinking attempt {attempt}" if attempt is not None else "Thinking memory maintenance"
+            f"Thinking attempt {attempt}" if attempt is not None else "Strategy-memory maintenance"
         )
         text = f"# {heading}\n\n- slot: {self._slot_id}\n"
         if base is not None:

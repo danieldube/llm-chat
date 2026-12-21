@@ -150,14 +150,16 @@ class ChatModeWorkflow:  # pylint: disable=too-few-public-methods
         args = context.args
         if not args.enable_memory:
             if context.verbose:
-                context.log_step("Memory feature disabled (use --enable-memory to turn it on)")
+                context.log_step(
+                    "Character fact retrieval disabled (use --enable-memory to turn it on)"
+                )
             return None
         if not args.memories.exists():
             if context.verbose:
-                context.log_step(f"No memories file found at {args.memories} (optional)")
+                context.log_step(f"No character facts file found at {args.memories} (optional)")
             return None
         with context.step_timing.step("startup.load_memories"):
-            context.log_step(f"Loading memories from {args.memories}")
+            context.log_step(f"Loading character facts from {args.memories}")
             content = self._memory_operation(
                 args.memories, lambda: args.memories.read_text(encoding="utf-8")
             )
@@ -173,7 +175,7 @@ class ChatModeWorkflow:  # pylint: disable=too-few-public-methods
                 args.memories, lambda: repository.insert_new_memories(records)
             )
             context.log_step(
-                f"Memory database ready: {added_count} new memories added "
+                f"Character fact index ready with {added_count} new facts added "
                 f"({len(records)} total in file)"
             )
             return repository
@@ -186,7 +188,7 @@ class ChatModeWorkflow:  # pylint: disable=too-few-public-methods
             raise
         except Exception as error:
             raise ChatCliError(
-                f"Failed to load memories from {path}: {error}",
+                f"Failed to load character facts from {path}: {error}",
                 hints=[
                     f"Check that {path} is readable",
                     "Ensure the file is valid UTF-8 encoded text",
@@ -238,7 +240,9 @@ class ChatModeWorkflow:  # pylint: disable=too-few-public-methods
                 status=status_bar.update,
             )
         if context.verbose and context.debug_log_path is not None:
-            context.log_step(f"Writing chat/memory debug trace to {context.debug_log_path}")
+            context.log_step(
+                f"Writing chat and character fact debug trace to {context.debug_log_path}"
+            )
         session = self._deps.chat_session_cls(
             assets,
             context.generation_settings,
@@ -345,7 +349,7 @@ class ChatModeWorkflow:  # pylint: disable=too-few-public-methods
             print(f"slot: {banner.runtime.slot_id}")
         if banner.memory_repo is not None:
             memory_count = banner.memory_repo.count_memories()
-            print(f"memories: {memory_count} loaded")
+            print(f"character facts: {memory_count} loaded")
 
 
 class StoryModeWorkflow:  # pylint: disable=too-few-public-methods

@@ -203,7 +203,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=Path,
         default=None,
         help=(
-            f"Path to the generation parameter JSON file "
+            f"Path to the generation settings JSON file "
             f"(default: {DEFAULT_GENERATION_PARAMS_PATH} for chat, "
             f"{DEFAULT_STORY_GENERATION_PARAMS_PATH} for story)"
         ),
@@ -211,14 +211,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--enable-memory",
         action="store_true",
-        help=("Enable long-term memory retrieval from memories.md (default: disabled)"),
+        help=("Enable character fact retrieval from the memories file (default: disabled)"),
     )
     parser.add_argument(
         "--memories",
         type=Path,
         default=DEFAULT_MEMORIES_PATH,
         help=(
-            "Path to the character memories file used when --enable-memory is set "
+            "Path to the character facts file used when --enable-memory is set "
             f"(default: {DEFAULT_MEMORIES_PATH})"
         ),
     )
@@ -226,26 +226,26 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--memory-db-path",
         type=Path,
         default=DEFAULT_MEMORY_DB_PATH,
-        help=f"Path to the memory database (default: {DEFAULT_MEMORY_DB_PATH})",
+        help=f"Path to the character fact index (default: {DEFAULT_MEMORY_DB_PATH})",
     )
     parser.add_argument(
         "--memory-top-k",
         type=positive_int,
         default=DEFAULT_MEMORY_TOP_K,
-        help=f"Number of memories to retrieve per turn (default: {DEFAULT_MEMORY_TOP_K})",
+        help=f"Maximum character facts to retrieve per reply (default: {DEFAULT_MEMORY_TOP_K})",
     )
     parser.add_argument(
         "--memory-max-tokens",
         type=positive_int,
         default=DEFAULT_MEMORY_MAX_TOKENS,
-        help=f"Max tokens to allocate to memory context (default: {DEFAULT_MEMORY_MAX_TOKENS})",
+        help=f"Estimated character fact budget in tokens (default: {DEFAULT_MEMORY_MAX_TOKENS})",
     )
     parser.add_argument(
         "--context-max-tokens",
         type=positive_int,
         default=None,
         help=(
-            "Hard token budget for each chat prompt plus its requested output. "
+            "Chat context limit in tokens for the rendered prompt and generated output. "
             "Default scales with the detected server context window "
             "(or --ctx-size override) "
             f"(base: {DEFAULT_CONTEXT_MAX_TOKENS} at ctx-size {DEFAULT_CTX_SIZE})"
@@ -256,7 +256,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=positive_int,
         default=DEFAULT_CONTEXT_KEEP_RECENT_MESSAGES,
         help=(
-            "Minimum number of most recent messages to always keep in request context "
+            "Number of recent messages to preserve during context reduction "
             f"(default: {DEFAULT_CONTEXT_KEEP_RECENT_MESSAGES})"
         ),
     )
@@ -265,8 +265,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=ratio_float,
         default=DEFAULT_CONTEXT_REDUCTION_THRESHOLD_RATIO,
         help=(
-            "Fraction of --context-max-tokens that triggers proactive reduction "
-            "(e.g., 3000 * 0.85 = 2550 trigger) "
+            "Fraction of the effective chat context limit used as the reduction threshold "
+            "(e.g., 3000 * 0.85 = 2550 tokens) "
             f"(default: {DEFAULT_CONTEXT_REDUCTION_THRESHOLD_RATIO})"
         ),
     )
@@ -274,24 +274,27 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--chat-debug-log-file",
         type=Path,
         default=DEFAULT_CHAT_DEBUG_LOG_PATH,
-        help=(f"Path to chat memory debug log file (default: {DEFAULT_CHAT_DEBUG_LOG_PATH})"),
+        help=(
+            "Path to the chat and character fact debug log "
+            f"(default: {DEFAULT_CHAT_DEBUG_LOG_PATH})"
+        ),
     )
     parser.add_argument(
         "--chat-history-dir",
         type=Path,
         default=DEFAULT_CHAT_HISTORY_DIR,
-        help=f"Directory for persisted chat transcripts (default: {DEFAULT_CHAT_HISTORY_DIR})",
+        help=f"Directory for saved chats (default: {DEFAULT_CHAT_HISTORY_DIR})",
     )
     parser.add_argument(
         "--chat-id",
         type=str,
         default="latest",
-        help="Chat to load at startup: latest, new, or a specific chat id",
+        help="Open the latest saved chat, create a new chat, or open a specific chat ID",
     )
     parser.add_argument(
         "--list-chats",
         action="store_true",
-        help="List available chats for the current character and exit",
+        help="List saved chats for the current character and exit",
     )
     parser.add_argument(
         "--log-file",
@@ -307,25 +310,25 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--disable-thinking",
         action="store_true",
-        help="Use direct replies without private strategy planning",
+        help="Disable private thinking and use direct replies",
     )
     parser.add_argument(
         "--thinking-prompt",
         type=Path,
         default=DEFAULT_THINKING_PROMPT_PATH,
-        help=f"Private strategy prompt (default: {DEFAULT_THINKING_PROMPT_PATH})",
+        help=f"Path to the private thinking prompt file (default: {DEFAULT_THINKING_PROMPT_PATH})",
     )
     parser.add_argument(
         "--thinking-keep-recent-messages",
         type=positive_int,
         default=DEFAULT_CONTEXT_KEEP_RECENT_MESSAGES,
-        help="Recent condensed strategies to retain",
+        help="Number of recent strategy ledger entries to retain",
     )
     parser.add_argument(
         "--thinking-max-tokens",
         type=positive_int,
         default=None,
-        help="Cumulative token cap for each thinking stage attempt, including continuations",
+        help="Output token cap for each private thinking stage attempt, including continuations",
     )
     parser.add_argument(
         "--story-system-prompt",
@@ -343,7 +346,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--facts",
         type=Path,
         default=DEFAULT_STORY_FACTS_PATH,
-        help=f"Story mode facts file (default: {DEFAULT_STORY_FACTS_PATH})",
+        help=f"Story facts file (default: {DEFAULT_STORY_FACTS_PATH})",
     )
     parser.add_argument(
         "--story-debug-log-file",
@@ -355,23 +358,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--story-reserved-tokens",
         type=positive_int,
         default=DEFAULT_STORY_RESERVED_TOKENS,
-        help=(
-            "Safety margin kept free in the context window for story mode "
-            f"(default: {DEFAULT_STORY_RESERVED_TOKENS})"
-        ),
+        help=(f"Story output reserve in tokens (default: {DEFAULT_STORY_RESERVED_TOKENS})"),
     )
     parser.add_argument(
         "--story-max-tokens",
         type=positive_int,
         default=None,
-        help="Optional maximum generated story tokens; default uses all available context",
+        help="Requested story budget in tokens (must fit). Default uses all output room",
     )
     parser.add_argument(
         "--story-min-usage-ratio",
         type=ratio_float,
         default=DEFAULT_STORY_TARGET_USAGE_RATIO,
         help=(
-            "Expected fraction of story max tokens to use before warning "
+            "Story usage target as a fraction of the story budget "
             f"(default: {DEFAULT_STORY_TARGET_USAGE_RATIO})"
         ),
     )
@@ -379,7 +379,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--story-max-continuations",
         type=positive_int,
         default=DEFAULT_STORY_MAX_CONTINUATIONS,
-        help=("Maximum continuation passes when story output ends early (default: unlimited)"),
+        help=("Maximum story continuations after eligible normal stops (default: unlimited)"),
     )
     args = parser.parse_args(raw_args)
     args.mode = mode

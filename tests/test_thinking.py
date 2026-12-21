@@ -1197,7 +1197,7 @@ class ThinkingMemoryTests(unittest.TestCase):
                     self.assertEqual(planner.compact_memory(**args).strategy_summary, result)
                 self.assertEqual(len(client.payloads), int(summary == "oversized"))
 
-    def test_memory_can_drop_latest_turn_while_foreground_protects_it(self) -> None:
+    def test_strategy_memory_can_drop_latest_message_while_foreground_protects_it(self) -> None:
         class Counter(_TokenCounter):
             def count_completion_tokens(self, prompt: CompletionPrompt) -> int:
                 return 1101 if ("user", _LATEST["content"]) in prompt.messages else 100

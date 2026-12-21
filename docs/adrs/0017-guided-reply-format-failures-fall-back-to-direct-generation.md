@@ -30,7 +30,7 @@ The first malformed guided reply receives one repair request built from the clea
 context, without the rejected assistant text. Its temperature is capped at 0.2 to favor format
 compliance. If that response is still malformed, chat discards the private strategy for this
 turn and performs ordinary direct generation using the original visible context. The malformed
-text and private guidance are never rendered or persisted in transcript or strategy ledger.
+text and private guidance are never rendered or persisted in retained messages or the strategy ledger.
 When verbose diagnostics are enabled, rejected initial and repair outputs are recorded together
 in a `guided-reply-*.md` artifact.
 

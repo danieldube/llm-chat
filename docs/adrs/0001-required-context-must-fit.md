@@ -12,31 +12,31 @@ A degraded behavior where required context was dropped or truncated made respons
 ## Considered Options
 
 * Require the complete state to fit.
-* Drop or truncate required state.
+* Drop or truncate required conversation context.
 
 ## Decision Outcome
 
-When context reduction is active, the required request state is:
+When context reduction is active, the required conversation context is:
 
 1. Combined system message (system prompt + character profile)
-2. Rolling conversation summary
-3. Configured recent turns (`--context-keep-recent-messages`)
+2. Rolling summary
+3. Configured recent messages (`--context-keep-recent-messages`)
 
-This required state must fit inside `--context-max-tokens`.
+This required conversation context must fit inside `--context-max-tokens`.
 
 The reduction algorithm is fixed and explicit:
 
-- Summary input is built from the previous rolling summary plus all reducible turns (`messages[:-keep_recent]`).
-- Active request turns are the kept recent tail (`messages[-keep_recent:]`).
-- The next request context is assembled as: combined system message, character settings (inside combined system message), new rolling summary, kept recent turns.
+- The rolling summary input is built from the previous rolling summary plus all eligible older messages (`messages[:-keep_recent]`).
+- The reduced prompt uses the retained recent messages (`messages[-keep_recent:]`).
+- The next request context is assembled as: system message (including the character profile), updated rolling summary, and retained recent messages.
 
-If the required state does not fit, the program terminates with `ChatCliError` and actionable hints.
+If the required conversation context does not fit, the program terminates with `ChatCliError` and actionable hints.
 
 The program must not silently:
 
 - omit the summary,
-- drop configured recent turns,
-- or truncate required state to force a request through.
+- drop configured recent messages,
+- or truncate required conversation context to force a request through.
 
 ### Positive Consequences
 

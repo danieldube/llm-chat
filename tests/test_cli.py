@@ -42,6 +42,14 @@ def _acquire_chat_lock_in_child(
 class CliValidationTests(unittest.TestCase):
     """Test CLI argument parsing and validation."""
 
+    def test_cli_rejects_zero_recent_messages(self) -> None:
+        with redirect_stderr(StringIO()) as stderr, self.assertRaises(SystemExit) as error:
+            parse_args(["--context-keep-recent-messages", "0"])
+        self.assertEqual(error.exception.code, 2)
+        self.assertIn(
+            "--context-keep-recent-messages: value must be a positive integer", stderr.getvalue()
+        )
+
     def test_parse_args_rejects_non_positive_port(self) -> None:
         with self.assertRaises(SystemExit):
             parse_args(["--port", "0"])
@@ -66,22 +74,22 @@ class CliValidationTests(unittest.TestCase):
                 self.assertEqual(run([mode, "--thinking-max-tokens", "127", *extra]), 0)
                 self.assertEqual(start.call_args.args[0].thinking_max_tokens, 127)
 
-    def test_help_describes_context_budget_and_reduction_threshold_relationship(self) -> None:
+    def test_help_describes_context_limit_and_reduction_threshold_relationship(self) -> None:
         stream = StringIO()
         with self.assertRaises(SystemExit), redirect_stdout(stream):
             parse_args(["--help"])
 
-        output = stream.getvalue()
+        output = " ".join(stream.getvalue().split())
         self.assertIn(
-            "Hard token budget for each chat prompt plus its requested output",
+            "Chat context limit in tokens for the rendered prompt and generated output",
             output,
         )
         self.assertIn(
-            "Fraction of --context-max-tokens that triggers proactive reduction",
+            "Fraction of the effective chat context limit used as the reduction threshold",
             output,
         )
 
-    def test_run_does_not_load_memories_when_feature_is_disabled(self) -> None:
+    def test_run_does_not_load_character_facts_when_disabled(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             root = Path(tmp_dir)
             system_prompt = root / "system_prompt.txt"
@@ -137,7 +145,7 @@ class CliValidationTests(unittest.TestCase):
 
             parse_memories.assert_not_called()
 
-    def test_run_loads_memories_when_feature_is_enabled(self) -> None:
+    def test_run_loads_character_facts_when_enabled(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             root = Path(tmp_dir)
             system_prompt = root / "system_prompt.txt"

@@ -24,14 +24,14 @@ Summary requests still inherit the general generation options from `generation_p
 including its `max_tokens` value. The decision is specifically that summary generation has
 no second, summary-only cap and that returned summary text is not truncated afterward.
 
-If required state does not fit in `--context-max-tokens`, the existing fail-fast behavior remains in effect.
+If the required conversation context does not fit in `--context-max-tokens`, the existing fail-fast behavior remains in effect.
 
 ### Positive Consequences
 
 - The CLI is simpler: one fewer context-reduction tuning flag.
 - Summary quality is no longer constrained by a small explicit summary generation cap.
-- Summary source scope is not tail-window capped; reduction summarizes all reducible turns.
-- Required-state fit is still enforced by `--context-max-tokens` and `--context-keep-recent-messages`.
+- Summary source scope is not tail-window capped; reduction summarizes all eligible older messages.
+- Fit of the required conversation context is still enforced by `--context-max-tokens` and `--context-keep-recent-messages`.
 - Future additional compression behavior (if needed) should be introduced as an explicit strategy, not by silently truncating summary output.
 
 ## Links

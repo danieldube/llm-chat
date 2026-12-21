@@ -30,9 +30,9 @@ Story mode now applies three coordinated policies to improve context usage:
    - Rebuild the user prompt with explicit minimum length guidance derived from that budget.
 
 2. Automatic continuation passes when the model stops early:
-   - If output remains below target usage and `finish_reason` indicates a semantic stop (`stop`, `eos`, `eos_token`), issue continuation requests.
+   - If output remains below the story usage target and `finish_reason` indicates a normal stop (`stop`, `eos`, `eos_token`), issue continuation requests.
    - Continuation prompts include the generated draft and require direct continuation without recap/restart.
-   - Each continuation recomputes prompt cost and uses only the remaining safe generation room.
+   - Each continuation recomputes prompt cost and uses only the output room that remains within the story budget.
 
 3. Underuse warning after continuation attempts:
    - If output still underuses target budget and did not end due to token limit (`length`), print a warning and re-run hint.
@@ -46,7 +46,7 @@ Configuration changes:
 ### Positive Consequences
 
 - Story mode more often uses available context without user retries.
-- Early semantic stops are handled automatically in-process.
+- Early normal stops are handled automatically in-process.
 - Users can tune aggressiveness with `--story-min-usage-ratio` and `--story-max-continuations`.
 
 ### Negative Consequences

@@ -1,5 +1,7 @@
 # Architecture Decision Records
 
+Use the [domain language glossary](../domain-language.md) for shared terminology.
+
 Use the repository's [MADR template](template.md) for every new ADR. Use the next
 numbered filename, list it here, and mark the approved decision accepted before
 merging it to `main`.

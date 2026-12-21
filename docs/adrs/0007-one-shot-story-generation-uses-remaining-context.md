@@ -6,16 +6,16 @@
 
 Interactive chat and one-shot story generation have different context-management requirements.
 
-Interactive chat has unbounded user turns over time. It therefore uses a strict required-state contract: system prompt, character profile, rolling summary, and the configured recent turns must fit. Older turns may be summarized through `ContextReducer`.
+Interactive chat has unbounded user turns over time. It therefore uses a strict required conversation context contract: system prompt, character profile, rolling summary, and the configured recent messages must fit. Older messages may be summarized through `ContextReducer`.
 
 Story generation is different. The user provides a setting and facts, then asks `llm-chat` to generate one complete story. It is not intended to continue an already-written story through later prompts. The setting and facts are required source material and must not be silently truncated, summarized, or omitted.
 
 ## Considered Options
 
 * Use the remaining context for the initial story request.
-* Reuse chat context reduction: rejected because story facts are required state and should not be summarized without explicit user intent.
+* Reuse chat context reduction: rejected because the full story facts are required input and should not be summarized without explicit user intent.
 * Apply `generation_params.json:max_tokens` as the default story length: rejected because it conflicts with the requirement that story mode use the full context window.
-* Continue automatically with follow-up prompts: deferred by this decision because continuation requests complicate the one-shot contract and can introduce repetition or drift. ADR 0009 subsequently adopts budget-aware continuations for eligible early semantic stops, with explicit stop conditions and optional limits.
+* Continue automatically with follow-up prompts: deferred by this decision because continuation requests complicate the one-shot contract and can introduce repetition or drift. ADR 0009 subsequently adopts budget-aware continuations for eligible early normal stops, with explicit stop conditions and optional limits.
 
 ## Decision Outcome
 

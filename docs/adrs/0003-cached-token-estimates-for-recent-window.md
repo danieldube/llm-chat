@@ -26,7 +26,7 @@ The cache stores per-message token estimates keyed by message role/content and i
 Correctness guarantees remain unchanged:
 
 - Final selected history is validated with exact prompt token counts.
-- Required-state fit behavior is unchanged (`system + summary + required recent turns`).
+- Fit of the required conversation context is unchanged (`system prompt + character profile + rolling summary + configured recent messages`).
 - The program still fails fast with actionable errors when required context does not fit.
 
 ### Positive Consequences

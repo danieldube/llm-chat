@@ -68,6 +68,64 @@ class _CountingTokenCounter(_DeterministicTokenCounter):
 class ChatStreamingTests(unittest.TestCase):
     """Verify streaming terminal behavior for assistant responses."""
 
+    def test_summary_with_one_token_of_room(self) -> None:
+        client = HttpJsonClient("http://localhost:8080")
+        session = ChatSession(
+            self.assets,
+            self.settings,
+            client,
+            context_max_tokens=7000,
+            token_counter=self.token_counter,
+        )
+        with (
+            patch.object(self.token_counter, "count_completion_tokens", return_value=6999),
+            patch.object(client, "post_json") as post,
+        ):
+            post.return_value = {
+                "choices": [{"message": {"content": "Done"}, "finish_reason": "stop"}]
+            }
+            self.assertEqual(session._summarize_context_with_llm("History"), "Done")
+            self.assertEqual(post.call_args.args[1]["max_tokens"], 1)
+            post.return_value = {"choices": [{"finish_reason": "length"}]}
+            with self.assertRaisesRegex(ChatCliError, "summary.*cut off"):
+                session._summarize_context_with_llm("History")
+
+    def test_local_summary_fallback_replaces_older_messages(self) -> None:
+        history = [
+            {"role": "user", "content": "Remember tea"},
+            {"role": "assistant", "content": "Okay"},
+        ]
+        for case, response in (
+            (
+                "null content",
+                {"choices": [{"message": {"content": None}, "finish_reason": "stop"}]},
+            ),
+            ("malformed response", {"choices": []}),
+            ("request failure", ChatCliError("Server unavailable")),
+        ):
+            with self.subTest(case=case):
+                client = HttpJsonClient("http://localhost:8080")
+                session = ChatSession(
+                    self.assets,
+                    self.settings,
+                    client,
+                    initial_messages=list(history),
+                    context_keep_recent_messages=1,
+                    token_counter=self.token_counter,
+                )
+                with (
+                    patch.object(client, "post_json", side_effect=[response]) as post,
+                    redirect_stdout(io.StringIO()) as output,
+                ):
+                    session._force_summarize_history()
+                post.assert_called_once()
+                self.assertIn(
+                    "Summarized 1 older message, kept 1 recent message.", output.getvalue()
+                )
+                self.assertIn("Remember tea", session._conversation_summary)
+                self.assertNotIn("Okay", session._conversation_summary)
+                self.assertEqual(session._messages, history[1:])
+
     def test_truncated_summary_preserves_history(self) -> None:
         class Client(HttpJsonClient):
             def post_json(self, path: str, payload: dict[str, Any]) -> Any:
@@ -120,7 +178,7 @@ class ChatStreamingTests(unittest.TestCase):
             token_counter=Counter(),
         )
 
-        with self.assertRaisesRegex(ChatCliError, "Conversation summary.*26 tokens short"):
+        with self.assertRaisesRegex(ChatCliError, "Rolling summary.*26 tokens short"):
             session._force_summarize_history()
 
         self.assertEqual(session._messages, history)
@@ -257,7 +315,9 @@ class ChatStreamingTests(unittest.TestCase):
         ):
             session.run()
         self.assertIn("Reply is incomplete", stderr.getvalue())
-        self.assertIn("Turn rejected. Context window is too small", stderr.getvalue())
+        self.assertIn(
+            "Turn rejected. Required conversation context leaves no output room", stderr.getvalue()
+        )
         self.assertEqual(
             session._messages,
             [
@@ -300,12 +360,12 @@ class ChatStreamingTests(unittest.TestCase):
                 yield "Partial"
 
         client = Client("http://localhost:8080")
-        older_turn = {"role": "assistant", "content": "Earlier reply"}
+        older_message = {"role": "assistant", "content": "Earlier reply"}
         session = ChatSession(
             self.assets,
             self.settings,
             client,
-            initial_messages=[older_turn],
+            initial_messages=[older_message],
             initial_summary="Prior memory",
             context_max_tokens=7000,
             context_keep_recent_messages=2,
@@ -332,13 +392,12 @@ class ChatStreamingTests(unittest.TestCase):
         )
         hints = (
             [
-                "Shorten the input or reduce --context-keep-recent-messages",
+                "Increase --context-keep-recent-messages to summarize fewer messages",
                 "Raise --context-max-tokens if the server slot has room",
-                "Shorten the system prompt or character profile",
             ]
             if summary_failure == "oversized"
             else [
-                "Try summarizing earlier so the transcript leaves more room for the summary",
+                "Try summarizing earlier to leave more output room for the rolling summary",
                 "Check generated/context-reduction-*.md when verbose mode is enabled",
             ]
         )
@@ -347,7 +406,7 @@ class ChatStreamingTests(unittest.TestCase):
         self.assertEqual(
             session._messages,
             [
-                older_turn,
+                older_message,
                 {"role": "user", "content": "Current turn"},
                 {"role": "assistant", "content": "Partial"},
             ],
@@ -389,9 +448,9 @@ class ChatStreamingTests(unittest.TestCase):
 
         self.assertEqual(read.call_count, 2)
         summarize.assert_not_called()
-        self.assertIn("Regeneration failed. Conversation summary has no room", stderr.getvalue())
+        self.assertIn("Regeneration failed. Rolling summary has no output room", stderr.getvalue())
         self.assertIn(
-            "\n  Shorten the input or reduce --context-keep-recent-messages\n"
+            "\n  Increase --context-keep-recent-messages to summarize fewer messages\n"
             "  Raise --context-max-tokens if the server slot has room\n",
             stderr.getvalue(),
         )
@@ -423,7 +482,7 @@ class ChatStreamingTests(unittest.TestCase):
             Client("http://localhost:8080"),
             initial_messages=[{"role": "user", "content": "Old turn"}]
             + [
-                {"role": "assistant" if not index % 2 else "user", "content": "Recent turn"}
+                {"role": "assistant" if not index % 2 else "user", "content": "Recent message"}
                 for index in range(7)
             ],
             context_max_tokens=7000,
@@ -747,7 +806,7 @@ Response: \"Busy.\""""
             self.assertIsNone(result)
             self.assertEqual(
                 artifact.read_text(encoding="utf-8"),
-                "# Rejected Thinking-Guided Reply\n\n"
+                "# Rejected Guided Reply\n\n"
                 "## Initial output\n\nNot the requested structure.\n\n"
                 "## Repair output\n\nStill not the requested structure.\n\n"
                 "## Failure\n\n\n",
@@ -1298,7 +1357,7 @@ Response: \"Busy.\""""
             trace = debug_log.read_text(encoding="utf-8")
             self.assertIn("Context assembly:", trace)
             self.assertIn("Recent-window selection:", trace)
-            self.assertIn("Context compression applied:", trace)
+            self.assertIn("Context reduction applied:", trace)
             self.assertIn("Request envelope:", trace)
             self.assertIn("compression_ratio=", trace)
             self.assertIn("history_token_savings=", trace)
@@ -1783,7 +1842,7 @@ class ChatSwitchingTests(unittest.TestCase):
         self.assertEqual(len(session._messages), 1)
         self.assertEqual(session._messages[0]["content"], "Most recent")
         self.assertIn("# Conversation Summary", session._conversation_summary)
-        self.assertIn("History summarized:", output.getvalue())
+        self.assertIn("Context reduction applied.", output.getvalue())
 
 
 class ChatSessionHelperTests(unittest.TestCase):
@@ -1946,7 +2005,9 @@ class ChatSessionHelperTests(unittest.TestCase):
         self.assertEqual(snapshot.total_tokens, 200)
         self.assertTrue(session._token_budget_policy.requires_reduction(snapshot))
 
-    def test_validate_startup_context_budget_raises_when_required_state_does_not_fit(self) -> None:
+    def test_startup_preflight_rejects_required_context_without_output_room(
+        self,
+    ) -> None:
         self.session._context_max_tokens = 15
         self.session._context_keep_recent_messages = 1
         self.session._conversation_summary = "# Conversation Summary\n- Detailed summary content"
@@ -1960,9 +2021,13 @@ class ChatSessionHelperTests(unittest.TestCase):
         with self.assertRaises(ChatCliError) as ctx:
             self.session.validate_startup_context_budget()
 
-        self.assertIn("required chat state at startup", ctx.exception.message)
+        self.assertIn(
+            "Required conversation context leaves no output room at startup", ctx.exception.message
+        )
 
-    def test_validate_startup_context_budget_passes_when_required_state_fits(self) -> None:
+    def test_startup_preflight_accepts_required_context_with_output_room(
+        self,
+    ) -> None:
         self.session._context_max_tokens = 5000
         self.session._context_keep_recent_messages = 1
         self.session._conversation_summary = "# Conversation Summary\n- Brief"
@@ -1998,7 +2063,7 @@ class ChatSessionHelperTests(unittest.TestCase):
         self.assertEqual(len(session._messages), 2)
         self.assertEqual(session._conversation_summary, "")
         self.assertIn(
-            "No summarization performed: history already within keep-recent window.",
+            "All conversation messages are already within the recent message window.",
             stream.getvalue(),
         )
 
@@ -2043,7 +2108,7 @@ class ChatSessionHelperTests(unittest.TestCase):
         self.assertEqual(messages[0]["role"], "system")
         self.assertIn("CONVERSATION MEMORY:", messages[0]["content"])
 
-    def test_build_request_messages_with_reducer_raises_when_required_state_does_not_fit(
+    def test_context_reduction_rejects_required_context_without_output_room(
         self,
     ) -> None:
         class MockClient(HttpJsonClient):
@@ -2074,7 +2139,7 @@ class ChatSessionHelperTests(unittest.TestCase):
         with self.assertRaises(ChatCliError) as ctx:
             session._build_request_messages(session._assets.combined_system_message)
 
-        self.assertIn("required chat state", ctx.exception.message)
+        self.assertIn("Required conversation context leaves no output room", ctx.exception.message)
         self.assertEqual(session._messages, previous_messages)
         self.assertEqual(session._conversation_summary, "")
 
@@ -2132,7 +2197,7 @@ class ChatSessionHelperTests(unittest.TestCase):
         messages = session._build_request_messages(session._assets.combined_system_message)
 
         self.assertGreaterEqual(len(messages), 2)
-        self.assertEqual(status_bar.updates, ["Context> compressing conversation"])
+        self.assertEqual(status_bar.updates, ["Context> summarizing older messages"])
         self.assertEqual(status_bar.clears, ["Context"])
 
     def test_select_recent_messages_reuses_cached_message_token_estimates(self) -> None:

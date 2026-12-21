@@ -33,7 +33,7 @@ Local and remote context discovery logic is intentionally identical after readin
 
 ### Positive Consequences
 
-- Context budget derivation now reflects live server context size in both local and remote modes.
+- Context budget derivation now reflects the live server's per-slot context window in both local and remote modes.
 - Local runs against already-running servers no longer default to `ctx_size=4096` for budget derivation when a larger `n_ctx` is available.
 - When `/props` does not provide usable context metadata and `--ctx-size` is omitted, startup fails with an actionable `ChatCliError` instead of silently assuming a potentially incorrect budget.
 - Restart behavior keeps using the detected `ctx_size` by updating server options after discovery.
