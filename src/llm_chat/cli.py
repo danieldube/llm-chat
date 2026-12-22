@@ -108,10 +108,6 @@ def ratio_float(value: str) -> float:
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse command-line arguments."""
-    raw_args = list(argv) if argv is not None else sys.argv[1:]
-    if raw_args and raw_args[0] == "chat":
-        raw_args.pop(0)
-
     parser = argparse.ArgumentParser(
         description="Run an interactive roleplay chat backed by llama.cpp.",
         formatter_class=CliHelpFormatter,
@@ -311,7 +307,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Output token cap for each private thinking stage attempt, including continuations",
     )
-    return parser.parse_args(raw_args)
+    return parser.parse_args(argv)
 
 
 def _build_llm_runtime(

@@ -64,11 +64,11 @@ class CliValidationTests(unittest.TestCase):
 
     def test_small_thinking_override_does_not_block_disabled_chat(self) -> None:
         with patch("llm_chat.cli._run_chat_mode", return_value=0) as start:
-            self.assertEqual(run(["chat", "--thinking-max-tokens", "127", "--disable-thinking"]), 0)
+            self.assertEqual(run(["--thinking-max-tokens", "127", "--disable-thinking"]), 0)
             self.assertEqual(start.call_args.args[0].thinking_max_tokens, 127)
 
     def test_unknown_arguments_fail_before_chat_starts(self) -> None:
-        for argument in ("unknown-command", "--unknown-option"):
+        for argument in ("unknown-command", "--unknown-option", "chat"):
             with self.subTest(argument=argument):
                 with (
                     redirect_stderr(StringIO()) as stderr,

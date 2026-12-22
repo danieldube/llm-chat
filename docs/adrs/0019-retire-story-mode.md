@@ -9,15 +9,16 @@ generation policies that interactive chat does not use.
 
 ## Decision Outcome
 
-* Make interactive chat the sole workflow. Keep the optional `chat` prefix
-  so existing chat commands still work.
+* Start interactive chat directly. Remove the `chat` prefix because there is
+  only one workflow.
 * Remove the story command, options, source, assets, and active documentation.
 * Keep the runtime and completion helpers used by chat. Reuse the completion
   engine's stop-sequence filter in the chat streaming loop.
 
 ## Consequences
 
-* Scripts that invoke the story command will receive an argument error.
+* The former `chat` and `story` invocations produce a usage error. Scripts that
+  start interactive chat must drop the `chat` prefix.
 * The superseded records retain the former story budgeting and streaming policies.
 
 ## Links
