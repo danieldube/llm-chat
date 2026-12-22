@@ -14,6 +14,7 @@ from typing import NamedTuple
 
 from llm_chat.assets import GenerationSettings, RoleplayAssets, read_required_text
 from llm_chat.chat import ChatSession
+from llm_chat.context import ContextReductionStrategy
 from llm_chat.errors import ChatCliError
 from llm_chat.history import ChatHistoryRepository, ChatLockHandle
 from llm_chat.runtime import LlmRuntime
@@ -24,6 +25,7 @@ from llm_chat.timing import StepTimingLogger
 
 BuildRuntime = Callable[..., LlmRuntime]
 SleepFn = Callable[[float], None]
+BuildContextReduction = Callable[[LlmRuntime, GenerationSettings], ContextReductionStrategy]
 
 
 class _ChatRequest(NamedTuple):
@@ -53,6 +55,7 @@ class WorkflowDependencies:
     chat_session_cls: type[ChatSession]
     history_repo_cls: type[ChatHistoryRepository]
     sleep: SleepFn
+    build_context_reduction: BuildContextReduction
 
 
 @dataclass(frozen=True)
@@ -173,8 +176,7 @@ class ChatModeWorkflow:  # pylint: disable=too-few-public-methods
             debug_log_path=context.debug_log_path,
             history_repo=history_repo,
             chat_id=chat_id,
-            initial_messages=chat_state.messages,
-            initial_summary=chat_state.conversation_summary,
+            saved_state=chat_state,
             chat_lock=chat_lock,
             context_max_tokens=min(
                 runtime.context_max_tokens, runtime.per_slot_ctx_size or runtime.context_max_tokens
@@ -185,8 +187,9 @@ class ChatModeWorkflow:  # pylint: disable=too-few-public-methods
             verbose=context.verbose,
             token_counter=runtime.token_counter,
             thinking_planner=planner,
-            initial_strategy_ledger=chat_state.strategy_ledger,
-            initial_strategy_summary=chat_state.strategy_summary,
+            context_reduction=self._deps.build_context_reduction(
+                runtime, context.generation_settings
+            ),
             status_bar=status_bar,
         )
         return _ChatSessionState(session, assets, chat_id, runtime)

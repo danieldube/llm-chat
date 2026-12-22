@@ -18,7 +18,13 @@ from collections.abc import Callable
 from pathlib import Path
 
 from llm_chat.assets import GenerationSettings, load_roleplay_assets
-from llm_chat.chat import ChatSession
+from llm_chat.chat import CHAT_COMPLETION_STOP_SEQUENCES, ChatSession
+from llm_chat.completion import CompletionEngine
+from llm_chat.context import (
+    ContextReductionStrategy,
+    LegacyContextReduction,
+    ModelDrivenContextReduction,
+)
 from llm_chat.errors import ChatCliError
 from llm_chat.history import ChatHistoryRepository
 from llm_chat.runtime import LlmRuntime
@@ -39,6 +45,7 @@ from llm_chat.thinking import MINIMUM_CHAT_THINKING_TOKENS
 from llm_chat.timing import StepTimingLogger
 from llm_chat.token_counter import LlamaCppTokenCounter
 from llm_chat.workflows import (
+    BuildContextReduction,
     ChatModeWorkflow,
     WorkflowContext,
     WorkflowDependencies,
@@ -209,6 +216,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "(e.g., 3000 * 0.85 = 2550 tokens) "
             f"(default: {DEFAULT_CONTEXT_REDUCTION_THRESHOLD_RATIO})"
         ),
+    )
+    parser.add_argument(
+        "--legacy-context-reduction",
+        action="store_true",
+        help="Use fixed-window context reduction instead of model-driven prefix selection",
     )
     parser.add_argument(
         "--chat-debug-log-file",
@@ -453,13 +465,39 @@ def _build_llm_runtime(
     )
 
 
-def _build_workflow_dependencies() -> WorkflowDependencies:
+def _legacy_context_reduction(
+    runtime: LlmRuntime, _generation: GenerationSettings
+) -> ContextReductionStrategy:
+    return LegacyContextReduction(runtime.token_counter)
+
+
+def _model_driven_context_reduction(
+    runtime: LlmRuntime, generation: GenerationSettings
+) -> ContextReductionStrategy:
+    return ModelDrivenContextReduction(
+        client=runtime.client,
+        engine=CompletionEngine(
+            runtime.client,
+            generation,
+            slot_id=runtime.slot_id,
+            stop_sequences=CHAT_COMPLETION_STOP_SEQUENCES,
+        ),
+        token_counter=runtime.token_counter,
+        fallback=LegacyContextReduction(runtime.token_counter),
+    )
+
+
+def _build_workflow_dependencies(*, legacy_context_reduction: bool) -> WorkflowDependencies:
     """Package CLI-owned concrete dependencies for workflow services."""
+    strategy_factory: BuildContextReduction = (
+        _legacy_context_reduction if legacy_context_reduction else _model_driven_context_reduction
+    )
     return WorkflowDependencies(
         build_runtime=_build_llm_runtime,
         chat_session_cls=ChatSession,
         history_repo_cls=ChatHistoryRepository,
         sleep=time.sleep,
+        build_context_reduction=strategy_factory,
     )
 
 
@@ -482,7 +520,9 @@ def _run_chat_mode(
         log_step(f"Loading generation settings from {args.generation_params}")
         generation_settings = GenerationSettings.from_json_file(args.generation_params)
 
-    workflow = ChatModeWorkflow(_build_workflow_dependencies())
+    workflow = ChatModeWorkflow(
+        _build_workflow_dependencies(legacy_context_reduction=args.legacy_context_reduction)
+    )
     context = WorkflowContext(
         args=args,
         generation_settings=generation_settings,

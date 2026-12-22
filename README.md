@@ -70,12 +70,11 @@ The [token budgeting state diagrams](docs/token-budgeting.md) show how chat
 checks context, summarizes older messages, and sizes each reply.
 
 - The required conversation context includes the system prompt, character profile, rolling summary, and configured recent messages. At startup it must leave at least one token of output room.
-- Context reduction uses the prior rolling summary and every message outside the configured recent messages. Chat only applies the reduction once the proposed context leaves output room.
-- After you submit a user message, chat measures the rendered base prompt and checks whether context reduction is due. The `/summarize` command requests reduction independently of the threshold.
-- After a length cutoff, if the continuation cannot fit, chat tries to summarize eligible older messages and continue the same reply. If it still cannot fit, chat can save an already displayed partial reply.
-- Admission uses the rendered prompt token count directly. Cached recent-message selection runs only for diagnostics.
-- If the rolling summary request cannot fit, the server reports a length cutoff, or the proposed conversation context leaves no output room, chat rejects the reduction and keeps the previous rolling summary and retained messages. This also applies to `/summarize` and reply regeneration (`/`).
-- If the request fails or the response is empty or malformed without a length cutoff, chat builds a local summary. It can shorten individual messages. If the resulting context fits, this summary replaces the older verbatim messages.
+- By default, the model chooses an oldest prefix of eligible complete turns and updates the rolling summary. The CLI protects the active turn and the configured recent messages. It applies the proposal only if the rendered prompt gets smaller and leaves output room.
+- Use `--legacy-context-reduction` to summarize every message outside the recent message window. Both modes preserve the original transcript in the saved chat and can reopen the same files.
+- Chat checks whether reduction is due after receiving a user message. The `/summarize` command bypasses the threshold. During a reply, chat can also reduce context to fit a continuation or save an already displayed partial reply.
+- If the model-driven proposal fails, chat tries the fixed-window reducer once with a complete-turn boundary. When the request still cannot fit, chat reports the context limit and preserves the prior saved state.
+- Older saved chats reopen with their retained messages and rolling summary. Originals lost to reduction in an older version cannot be recovered.
 - With `--verbose`, inspect `generated/context-reduction-*.md`, `generated/context-window-*.md`, and `generated/count-tokens-*.md`.
 
 Context reduction controls:
@@ -84,6 +83,7 @@ Context reduction controls:
 llm-chat --context-max-tokens 3000                # Configured chat context limit
 llm-chat --context-keep-recent-messages 8         # Recent messages to preserve
 llm-chat --context-reduction-threshold-ratio 0.85 # Check for reduction before the context limit
+llm-chat --legacy-context-reduction               # Use the fixed-window strategy
 ```
 
 - If `--ctx-size` is omitted, `llm-chat` discovers the live server per-slot context window (`n_ctx` from `/props`) for both local and remote endpoints. The discovered value also configures private-thinking requests when a compatible server is reused.

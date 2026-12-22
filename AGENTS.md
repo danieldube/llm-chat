@@ -1,7 +1,7 @@
 # AGENTS Guide for `llm-chat`
 
 ## Project snapshot
-- Single-package Python CLI (`src/llm_chat/cli.py`) that starts a local `llama.cpp` server and runs an interactive chat loop.
+- Single-package Python CLI. `src/llm_chat/cli.py` composes the runtime and the context reduction strategy for the interactive chat loop.
 - No web app or service split: process management, HTTP client, prompt assembly, and terminal UX are intentionally kept cohesive in the package.
 - Runtime assets are file-driven from `roleplay/` (`system_prompt.txt`, `character_profile.txt`, `generation_params.json`, and optional memory and private thinking assets).
 - Generated runtime output goes to `generated/` (notably `generated/llama-server.log`).
@@ -10,7 +10,7 @@
 - Entry points: `llm-chat` console script (`pyproject.toml`) and legacy wrapper `chat_cli.py` both call `llm_chat.cli:entrypoint`.
 - `run()` wires the app in this order: parse args -> load roleplay assets -> load generation settings -> start the chat workflow. For an interactive session, the workflow builds the runtime and starts `ChatSession`.
 - `LlamaServerProcess.start()` launches `build/bin/llama-server` from `--llama-cpp-path`, streams stdout/stderr to log file, then polls `/health` until `{"status":"ok"}`.
-- `ChatSession` keeps in-memory `messages` and sends OpenAI-style payloads to `/v1/chat/completions` with a combined system message (`system_prompt + character profile`).
+- `ChatSession` keeps the saved transcript separate from the retained messages used for OpenAI-style payloads to `/v1/chat/completions` with a combined system message (`system_prompt + character profile`).
 - All domain failures surface as `ChatCliError`; `entrypoint()` is the only place that prints `error: ...` and returns exit code `1`.
 
 ## Important project conventions
@@ -19,7 +19,9 @@
 - Generation config is strict: `GenerationSettings.from_json_file()` requires all seven keys and `max_tokens > 0`.
 - Character naming depends on parsing `^Name:` from profile text (`RoleplayAssets.character_name`); keep this format if editing roleplay files.
 - Terminal clearing only happens when both stdin/stdout are TTY (`clear_terminal()`), so non-interactive runs should avoid escape-noise.
-- Context reduction must preserve the required conversation context (system prompt, character profile, rolling summary, and recent messages). The CLI requires a positive integer for `--context-keep-recent-messages`. For the internal reducer, set `split = max(0, len(messages) - keep_recent)`. Update the rolling summary from the prior summary and `messages[:split]`, then retain `messages[split:]`. With zero retention, all messages are eligible and none remain verbatim. Raise `ChatCliError` with actionable hints when the required conversation context cannot fit.
+- Context reduction must preserve required conversation context. The CLI requires a positive integer for `--context-keep-recent-messages`. The default model-driven strategy may summarize a prefix of older complete turns while preserving at least those recent messages and the active turn. Validate rendered savings and output room before applying its proposals.
+- The fixed-window strategy enabled by `--legacy-context-reduction` uses `split = max(0, len(messages) - keep_recent)`. Update the rolling summary from the prior summary and `messages[:split]`, then retain `messages[split:]` in the prompt. With zero retention in the internal fixed-window reducer, all messages are eligible and none remain verbatim in the prompt.
+- Save the original transcript and prompt state together. Raise `ChatCliError` with actionable hints when the required conversation context cannot fit.
 
 ## Developer workflows
 - Use the [domain language glossary](docs/domain-language.md) in documentation and behavior discussions.

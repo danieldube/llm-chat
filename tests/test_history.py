@@ -12,6 +12,7 @@ import multiprocessing
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from llm_chat.errors import ChatCliError
 from llm_chat.history import ChatHistoryRepository
@@ -147,6 +148,48 @@ class ChatHistoryRepositoryTests(unittest.TestCase):
             self.assertFalse(process.is_alive())
             child_result = queue.get(timeout=2)
             self.assertEqual(child_result, "acquired")
+
+
+class SavedTranscriptTests(unittest.TestCase):
+    def test_legacy_summary_remains_of_unknown_origin_after_first_reduction(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            repo = ChatHistoryRepository(Path(directory))
+            chat_id = repo.create_chat("Alice")
+            file = repo.resolve_character_dir("Alice") / f"{chat_id}.json"
+            message = {"role": "user", "content": "Only surviving message"}
+            file.write_text(
+                json.dumps({"messages": [message], "conversation_summary": "Older memory"}),
+                encoding="utf-8",
+            )
+            state = repo.load_chat_state("Alice", chat_id)
+            self.assertTrue(state.summary_has_unknown_sources)
+            self.assertEqual(state.messages, [message])
+            self.assertEqual(state.summary_source_end_id, 0)
+            repo.save_chat(
+                "Alice",
+                chat_id,
+                [],
+                "Updated older memory",
+                archived_messages=state.messages,
+                summary_has_unknown_sources=True,
+            )
+            migrated = repo.load_chat_state("Alice", chat_id)
+            self.assertTrue(migrated.summary_has_unknown_sources)
+            self.assertEqual(migrated.summary_source_end_id, 1)
+            self.assertEqual(repo.load_chat("Alice", chat_id), [message])
+
+    def test_failed_replace_leaves_prior_save_and_removes_temporary_file(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            repo = ChatHistoryRepository(Path(directory))
+            chat_id = repo.create_chat("Alice")
+            before = repo.load_chat_state("Alice", chat_id)
+            with (
+                patch.object(Path, "replace", side_effect=OSError("cannot replace")),
+                self.assertRaisesRegex(ChatCliError, "Failed to save chat"),
+            ):
+                repo.save_chat("Alice", chat_id, [{"role": "user", "content": "New message"}])
+            self.assertEqual(repo.load_chat_state("Alice", chat_id), before)
+            self.assertEqual(list(repo.resolve_character_dir("Alice").glob("*.tmp")), [])
 
 
 if __name__ == "__main__":

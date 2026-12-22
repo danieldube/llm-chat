@@ -12,6 +12,7 @@ import json
 import os
 import re
 import tempfile
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -30,13 +31,16 @@ class ChatSummary:
 
 
 @dataclass(frozen=True)
-class ChatState:
+class ChatState:  # pylint: disable=too-many-instance-attributes
     """Saved conversation state needed to reopen a chat."""
 
     messages: list[dict[str, str]]
     conversation_summary: str
     strategy_ledger: list[str] = field(default_factory=list)
     strategy_summary: str = ""
+    archived_messages: list[dict[str, str]] = field(default_factory=list)
+    summary_has_unknown_sources: bool = False
+    summary_source_end_id: int = 0
 
 
 @dataclass
@@ -143,6 +147,10 @@ class ChatHistoryRepository:
         conversation_summary: str = "",
         strategy_ledger: list[str] | None = None,
         strategy_summary: str = "",
+        *,
+        archived_messages: list[dict[str, str]] | None = None,
+        summary_has_unknown_sources: bool | None = None,
+        summary_source_end_id: int | None = None,
     ) -> None:
         """Persist chat transcript and rolling summary to disk."""
         if not _is_valid_chat_id(chat_id):
@@ -154,16 +162,28 @@ class ChatHistoryRepository:
                 ],
             )
 
+        archived = archived_messages or []
         payload = {
+            "schema_version": 1,
             "chat_id": chat_id,
             "character_name": character_name,
             "updated_at": _utc_now_iso(),
-            "messages": messages,
+            "messages": [*archived, *messages],
+            "retained_from_message_id": len(archived) + 1,
+            "summary_through_message_id": (
+                len(archived) if summary_source_end_id is None else summary_source_end_id
+            ),
+            "summary_has_unknown_sources": (
+                bool(conversation_summary) and not archived
+                if summary_has_unknown_sources is None
+                else summary_has_unknown_sources
+            ),
             "conversation_summary": conversation_summary,
             "strategy_ledger": strategy_ledger or [],
             "strategy_summary": strategy_summary,
         }
 
+        tmp_path: Path | None = None
         try:
             character_dir = self.resolve_character_dir(character_name)
             character_dir.mkdir(parents=True, exist_ok=True)
@@ -176,8 +196,8 @@ class ChatHistoryRepository:
                 suffix=".tmp",
                 delete=False,
             ) as tmp_file:
-                tmp_file.write(json.dumps(payload, indent=2))
                 tmp_path = Path(tmp_file.name)
+                json.dump(payload, tmp_file, indent=2)
             tmp_path.replace(path)
         except OSError as error:
             raise ChatCliError(
@@ -188,12 +208,19 @@ class ChatHistoryRepository:
                     "Try using a different generated directory",
                 ],
             ) from error
+        finally:
+            if tmp_path is not None:
+                with suppress(OSError):
+                    tmp_path.unlink(missing_ok=True)
 
     def load_chat(self, character_name: str, chat_id: str) -> list[dict[str, str]]:
         """Load one chat transcript by ID."""
-        return self.load_chat_state(character_name, chat_id).messages
+        state = self.load_chat_state(character_name, chat_id)
+        return [*state.archived_messages, *state.messages]
 
-    def load_chat_state(self, character_name: str, chat_id: str) -> ChatState:
+    def load_chat_state(  # pylint: disable=too-many-branches
+        self, character_name: str, chat_id: str
+    ) -> ChatState:
         """Load one chat transcript and persisted summary by ID."""
         path = self._chat_path(character_name, chat_id)
         try:
@@ -215,7 +242,7 @@ class ChatHistoryRepository:
                 ],
             ) from error
 
-        messages = payload.get("messages")
+        messages = payload.get("messages") if isinstance(payload, dict) else None
         if not isinstance(messages, list):
             raise ChatCliError(
                 f"Invalid saved chat format in {path}",
@@ -256,8 +283,51 @@ class ChatHistoryRepository:
                 ],
             )
 
+        version = payload.get("schema_version", 0)
+        if not isinstance(version, int) or isinstance(version, bool) or version not in {0, 1}:
+            raise ChatCliError(
+                f"Unsupported saved chat format in {path}",
+                hints=["Open this chat with a compatible llm-chat version", "Use /newchat"],
+            )
+        if not version:
+            messages = [message for message in messages if isinstance(message, dict)]
+        elif not all(
+            isinstance(message, dict)
+            and isinstance(message.get("role"), str)
+            and isinstance(message.get("content"), str)
+            for message in messages
+        ):
+            raise ChatCliError(
+                f"Invalid saved chat messages in {path}",
+                hints=["Check that every message has a role and content", "Use /newchat"],
+            )
+        through_id = payload.get("summary_through_message_id", 0) if version else 0
+        retained_from_id = payload.get("retained_from_message_id") if version else 1
+        unknown_sources = (
+            payload.get("summary_has_unknown_sources") if version else bool(conversation_summary)
+        )
+        valid_ids = (
+            isinstance(through_id, int)
+            and not isinstance(through_id, bool)
+            and isinstance(retained_from_id, int)
+            and not isinstance(retained_from_id, bool)
+        )
+        if (  # pylint: disable=too-many-boolean-expressions
+            not valid_ids
+            or not 1 <= retained_from_id <= through_id + 1 <= len(messages) + 1
+            or (through_id and not conversation_summary.strip())
+            or not isinstance(unknown_sources, bool)
+        ):
+            raise ChatCliError(
+                f"Invalid saved chat summary source references in {path}",
+                hints=["Restore a known good copy of the saved chat", "Use /newchat"],
+            )
+
         return ChatState(
-            messages=[message for message in messages if isinstance(message, dict)],
+            messages=messages[retained_from_id - 1 :],
+            archived_messages=messages[: retained_from_id - 1],
+            summary_source_end_id=through_id,
+            summary_has_unknown_sources=unknown_sources,
             conversation_summary=conversation_summary,
             strategy_ledger=strategy_ledger,
             strategy_summary=strategy_summary,

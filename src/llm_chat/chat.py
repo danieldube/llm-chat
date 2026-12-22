@@ -14,6 +14,7 @@ import re
 import string
 import sys
 import time
+from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
@@ -28,13 +29,18 @@ from llm_chat.completion import (
     CompletionEngine,
 )
 from llm_chat.context import (
-    ContextReducer,
+    ContextReductionStrategy,
+    LegacyContextReduction,
+    ReductionMessage,
+    ReductionProposal,
+    ReductionRequest,
     TokenBudgetDecision,
     TokenBudgetPolicy,
     TokenBudgetSnapshot,
+    complete_turn_cut_points,
 )
 from llm_chat.errors import ChatCliError
-from llm_chat.history import ChatHistoryRepository, ChatLockHandle
+from llm_chat.history import ChatHistoryRepository, ChatLockHandle, ChatState
 from llm_chat.status import ChatStatusBar
 from llm_chat.thinking import ThinkingMemory, ThinkingPlanner
 from llm_chat.timing import StepTimingLogger
@@ -87,6 +93,14 @@ class _MaintenanceBatch:
 class ChatSession:
     """Manages an interactive chat session."""
 
+    _messages: list[dict[str, str]]
+    _archived_messages: list[dict[str, str]]
+    _conversation_summary: str
+    _summary_source_end_id: int
+    _summary_has_unknown_sources: bool
+    _strategy_ledger: list[str]
+    _strategy_summary: str
+
     def __init__(
         self,
         assets: RoleplayAssets,
@@ -108,6 +122,8 @@ class ChatSession:
         initial_strategy_ledger: list[str] | None = None,
         initial_strategy_summary: str = "",
         status_bar: ChatStatusBar | None = None,
+        context_reduction: ContextReductionStrategy | None = None,
+        saved_state: ChatState | None = None,
     ) -> None:
         self._assets = assets
         self._generation_settings = generation_settings
@@ -116,18 +132,21 @@ class ChatSession:
         self._history_repo = history_repo
         self._chat_id = chat_id
         self._chat_lock = chat_lock
-        self._messages: list[dict[str, str]] = list(initial_messages or [])
+        state = saved_state or ChatState(
+            list(initial_messages or []),
+            initial_summary,
+            list(initial_strategy_ledger or []),
+            initial_strategy_summary,
+            summary_has_unknown_sources=bool(initial_summary),
+        )
+        self._load_state(state)
         self._context_max_tokens = context_max_tokens
         self._context_keep_recent_messages = context_keep_recent_messages
         self._token_counter = token_counter or LlamaCppTokenCounter(
             self._client, enable_thinking=False
         )
         self._token_budget_policy = TokenBudgetPolicy(context_reduction_threshold_ratio)
-        self._context_reducer = ContextReducer(
-            keep_recent_messages=context_keep_recent_messages,
-            token_counter=self._token_counter,
-        )
-        self._conversation_summary = initial_summary.strip()
+        self._context_reduction = context_reduction or LegacyContextReduction(self._token_counter)
         self._completion_engine = CompletionEngine(
             self._client,
             self._generation_settings,
@@ -142,8 +161,6 @@ class ChatSession:
         self._guided_reply_debug_index = 0
         self._message_token_estimate_cache: dict[tuple[str, str], int] = {}
         self._thinking_planner = thinking_planner
-        self._strategy_ledger = list(initial_strategy_ledger or [])
-        self._strategy_summary = initial_strategy_summary.strip()
         self._last_strategy = ""
         self._status_bar = status_bar or ChatStatusBar()
         self._maintenance_executor = ThreadPoolExecutor(
@@ -196,11 +213,7 @@ class ChatSession:
                     return
                 if user_input == "/reset":
                     self._discard_background_maintenance()
-                    self._messages.clear()
-                    self._conversation_summary = ""
-                    self._strategy_ledger = []
-                    self._strategy_summary = ""
-                    self._persist_history()
+                    self._commit_state(ChatState([], ""))
                     needs_full_render = True
                     continue
                 if user_input == LIST_CHATS_COMMAND:
@@ -238,19 +251,23 @@ class ChatSession:
                     continue
 
                 self._finish_background_maintenance(apply=True)
-                self._messages.append({"role": "user", "content": user_input})
+                prior_state = self._chat_state()
+                self._messages = [*self._messages, {"role": "user", "content": user_input}]
                 self._debug(f"User message: {user_input}")
                 print()
                 try:
                     assistant_reply = self._request_reply()
                 except _ChatContextError as error:
-                    self._messages.pop()
+                    self._load_state(prior_state)
                     print(error.format_for_display(prefix="Turn rejected. "), file=sys.stderr)
                     continue
+                except ChatCliError:
+                    self._load_state(prior_state)
+                    raise
                 self._messages.append({"role": "assistant", "content": assistant_reply})
                 if self._last_strategy:
                     self._strategy_ledger.append(self._last_strategy)
-                self._persist_history()
+                self._persist_or_restore(prior_state)
                 self._debug(f"Assistant reply: {assistant_reply}")
                 print()
         finally:
@@ -684,24 +701,41 @@ class ChatSession:
         """Try to fit a continuation by summarizing eligible older messages."""
         if len(self._messages) <= self._context_keep_recent_messages:
             return None
+
+        def continuation(summary: str, recent: list[dict[str, str]]) -> dict[str, object]:
+            history = self._request_messages_with_summary(recent, summary_text=summary)
+            return self._build_continuation_payload(
+                system_message=system_message,
+                history_messages=[*history, *request_suffix],
+                reply_so_far=reply,
+            )
+
         try:
-            summary, recent = self._propose_history_reduction(system_message)
-            history = self._validate_required_conversation_context(
+            proposal = self._propose_history_reduction(
+                system_message,
+                measure=lambda summary, recent: (
+                    self._completion_capacity(continuation(summary, recent)).prompt_tokens
+                ),
+            )
+            if proposal is None:
+                return None
+            summary, recent = proposal
+            self._validate_required_conversation_context(
                 system_message=system_message, request_history=recent, summary_text=summary
             )
+            payload = continuation(summary, recent)
+            capacity = self._completion_capacity(payload)
         except ChatCliError as error:
             self._debug(f"Reply continuation could not reduce context: {error.message}")
             return None
-        history.extend(request_suffix)
-        payload = self._build_continuation_payload(
-            system_message=system_message, history_messages=history, reply_so_far=reply
-        )
-        capacity = self._completion_capacity(payload)
         if not capacity.admitted:
             return None
 
-        self._conversation_summary = summary
-        self._messages = recent
+        history = [
+            *self._request_messages_with_summary(recent, summary_text=summary),
+            *request_suffix,
+        ]
+        self._apply_history_reduction(summary, recent)
         return history, payload, capacity
 
     def _ensure_thinking_reply_shape(
@@ -974,7 +1008,9 @@ class ChatSession:
         )
         resolved_summary = self._conversation_summary.strip()
         summary_tokens = (
-            self._message_token_cost(self._build_summary_message(resolved_summary))
+            self._messages_token_cost(
+                self._context_reduction.render_prompt_history(resolved_summary, [])
+            )
             if resolved_summary
             else 0
         )
@@ -1032,20 +1068,24 @@ class ChatSession:
         decision: TokenBudgetDecision,
     ) -> list[dict[str, str]]:
         """Build the rolling summary and retained messages through context reduction."""
-        older_messages_count = max(0, len(self._messages) - self._context_keep_recent_messages)
+        old_message_count = len(self._messages)
         old_summary = self._conversation_summary
-        summary_text, retained_messages = self._propose_history_reduction(system_message)
+        proposal = self._propose_history_reduction(system_message)
+        if proposal is None:
+            return self._validate_required_conversation_context(
+                system_message=system_message, request_history=self._messages
+            )
+        summary_text, retained_messages = proposal
         required_context_messages = self._validate_required_conversation_context(
             system_message=system_message,
             request_history=retained_messages,
             summary_text=summary_text,
         )
         required_tokens = self._prompt_token_cost(system_message, required_context_messages)
-        self._conversation_summary = summary_text
-        self._messages = retained_messages
+        self._apply_history_reduction(summary_text, retained_messages)
         self._debug(
             "Context reduction applied: "
-            f"older_messages={older_messages_count}, "
+            f"older_messages={old_message_count - len(retained_messages)}, "
             f"reduced_history_messages={len(retained_messages)}, "
             f"summary_updated={summary_text != old_summary}, summary_included=True, "
             f"threshold_tokens={decision.threshold_tokens}, "
@@ -1053,41 +1093,95 @@ class ChatSession:
         )
         return required_context_messages
 
-    def _propose_history_reduction(self, system_message: str) -> tuple[str, list[dict[str, str]]]:
+    def _propose_history_reduction(
+        self,
+        system_message: str,
+        *,
+        measure: Callable[[str, list[dict[str, str]]], int] | None = None,
+    ) -> tuple[str, list[dict[str, str]]] | None:
+        offset = len(self._archived_messages)
+        messages = tuple(
+            ReductionMessage(message_id, role, content)
+            for message_id, (role, content) in enumerate(
+                self._snapshot_messages(self._messages), start=offset + 1
+            )
+        )
+        limit = self._context_max_tokens
+
+        def measure_context(summary: str, recent: list[dict[str, str]]) -> int:
+            return self._prompt_token_cost(
+                system_message, self._request_messages_with_summary(recent, summary_text=summary)
+            )
+
+        measure_request = measure or measure_context
+
+        def original_fits() -> bool:
+            return (
+                limit is None or measure_request(self._conversation_summary, self._messages) < limit
+            )
+
+        def accept(proposal: ReductionProposal) -> bool:
+            split = proposal.through_id - offset
+            if (
+                split not in complete_turn_cut_points(messages, self._context_keep_recent_messages)
+                or not proposal.summary.strip()
+            ):
+                return False
+            recent = self._messages[split:]
+            tokens = measure_request(proposal.summary, recent)
+            return (
+                (limit is None or tokens < limit)
+                and tokens < measure_request(self._conversation_summary, self._messages)
+                and (
+                    limit is None
+                    or measure is None
+                    or measure_context(proposal.summary, recent) < limit
+                )
+            )
+
         self._status_bar.update("Context> summarizing older messages")
         try:
-            new_summary, retained_messages = self._context_reducer.reduce(
-                system_prompt=system_message,
-                character_profile=self._assets.character_profile,
-                prior_conversation_summary=self._conversation_summary,
-                chat_history=self._messages,
-                summarizer_or_context_limit=self._summarize_context_with_llm,
+            proposal = self._context_reduction.propose(
+                ReductionRequest(
+                    messages,
+                    self._conversation_summary,
+                    system_message,
+                    self._assets.character_profile,
+                    self._context_keep_recent_messages,
+                    limit,
+                    original_fits,
+                    self._summarize_context_with_llm,
+                ),
+                accept,
             )
         finally:
             self._status_bar.clear("Context")
-        summary_text = new_summary.strip()
-        if not summary_text:
+        if proposal is None:
+            return None
+        if not proposal.summary.strip():
             raise _ChatContextError(
                 "A rolling summary is required but was empty after reduction",
                 hints=[
-                    (
-                        "Retry with the same input; the summary generation may "
-                        "have produced empty output"
-                    ),
-                    "If this repeats, increase --context-max-tokens "
-                    "to allow a larger required conversation context",
-                    "If --verbose is enabled, inspect generated/context-reduction-*.md for details",
+                    "Retry the same request to regenerate the rolling summary",
+                    "Increase --context-max-tokens if the server slot has room",
+                    "Use --verbose and inspect generated/context-reduction-*.md",
                 ],
             )
+        return proposal.summary.strip(), self._messages[proposal.through_id - offset :]
 
-        return summary_text, retained_messages
+    def _apply_history_reduction(self, summary: str, recent: list[dict[str, str]]) -> None:
+        count = len(self._messages) - len(recent)
+        self._archived_messages = [*self._archived_messages, *self._messages[:count]]
+        self._summary_source_end_id = max(self._summary_source_end_id, len(self._archived_messages))
+        self._conversation_summary = summary
+        self._messages = recent
 
     def _request_messages_with_summary(
         self, request_history: list[dict[str, str]], *, summary_text: str | None = None
     ) -> list[dict[str, str]]:
         """Inject rolling summary block as the first request message."""
         summary = self._conversation_summary if summary_text is None else summary_text
-        return [self._build_summary_message(summary), *request_history]
+        return self._context_reduction.render_prompt_history(summary, request_history)
 
     def _validate_required_conversation_context(
         self,
@@ -1138,54 +1232,33 @@ class ChatSession:
             print("Conversation is empty; nothing to summarize.")
             return
 
+        prior_state = self._chat_state()
         old_message_count = len(self._messages)
-        old_summary = self._conversation_summary
-        self._status_bar.update("Context> summarizing older messages")
-        try:
-            new_summary, retained_messages = self._context_reducer.reduce(
-                system_prompt=self._assets.combined_system_message,
-                character_profile=self._assets.character_profile,
-                prior_conversation_summary=old_summary,
-                chat_history=self._messages,
-                summarizer_or_context_limit=self._summarize_context_with_llm,
-            )
-        finally:
-            self._status_bar.clear("Context")
-
-        if (
-            len(retained_messages) == old_message_count
-            and new_summary.strip() == old_summary.strip()
-        ):
-            print("All conversation messages are already within the recent message window.")
+        system_message = self._assets.combined_system_message
+        proposal = self._propose_history_reduction(system_message)
+        if proposal is None:
+            if old_message_count <= self._context_keep_recent_messages:
+                print("All conversation messages are already within the recent message window.")
+            else:
+                self._validate_required_conversation_context(
+                    system_message=system_message, request_history=self._messages
+                )
+                print("No context reduction applied.")
             return
 
-        summary_text = new_summary.strip()
-        if not summary_text:
-            raise _ChatContextError(
-                "A rolling summary is required but was empty after manual summarization",
-                hints=[
-                    "Retry /summarize; summary generation may have produced empty output",
-                    (
-                        "Lower --context-keep-recent-messages to summarize more older messages "
-                        f"(current: {self._context_keep_recent_messages})"
-                    ),
-                    "If --verbose is enabled, inspect generated/context-reduction-*.md for details",
-                ],
-            )
-
+        summary_text, retained_messages = proposal
         self._validate_required_conversation_context(
-            system_message=self._assets.combined_system_message,
+            system_message=system_message,
             request_history=retained_messages,
             summary_text=summary_text,
         )
-        self._conversation_summary = summary_text
-        self._messages = list(retained_messages)
-        self._persist_history()
+        self._apply_history_reduction(summary_text, retained_messages)
+        self._persist_or_restore(prior_state)
         dropped_messages = max(0, old_message_count - len(retained_messages))
         self._debug(
             "Manual context reduction applied: "
             f"dropped_messages={dropped_messages}, kept_messages={len(retained_messages)}, "
-            f"summary_updated={summary_text != old_summary.strip()}"
+            f"summary_updated={summary_text != prior_state.conversation_summary.strip()}"
         )
         kept = len(retained_messages)
         print(
@@ -1193,17 +1266,6 @@ class ChatSession:
             f"{dropped_messages} older message{'s' if dropped_messages != 1 else ''}, "
             f"kept {kept} recent message{'s' if kept != 1 else ''}."
         )
-
-    @staticmethod
-    def _build_summary_message(summary_text: str) -> dict[str, str]:
-        """Create the synthetic system summary message injected into request context."""
-        summary_body = summary_text.strip() or (
-            "No older summary is available in this context window."
-        )
-        return {
-            "role": "system",
-            "content": f"CONVERSATION MEMORY:\n{summary_body}",
-        }
 
     def _summarize_context_with_llm(self, prompt: str) -> str:
         """Ask the model to update the rolling summary using eligible older messages."""
@@ -1715,12 +1777,12 @@ class ChatSession:
             print(f"Chat: {self._chat_id}")
         print("Commands: /, /reset, /summarize, /chats, /newchat, /switch <chat-id>, /quit")
         print()
-        if not self._messages:
+        if not (self._archived_messages or self._messages):
             print("Conversation is empty.")
             print()
             return
 
-        for message in self._messages:
+        for message in (*self._archived_messages, *self._messages):
             speaker = "You" if message["role"] == "user" else self._assets.character_name
             print(f"{speaker}:")
             print(message["content"])
@@ -1732,8 +1794,16 @@ class ChatSession:
             print("Nothing to regenerate yet. Send a message first.")
             return
 
-        previous_reply = self._messages.pop()
-        prior_ledger, prior_summary = list(self._strategy_ledger), self._strategy_summary
+        prior_state = self._chat_state()
+        self._messages = self._messages[:-1]
+        if (
+            not self._messages
+            and self._archived_messages
+            and self._archived_messages[-1]["role"] == "user"
+        ):
+            self._messages = self._archived_messages[-1:]
+            self._archived_messages = self._archived_messages[:-1]
+        self._strategy_ledger = list(self._strategy_ledger)
         if self._thinking_planner is not None and self._strategy_ledger:
             self._strategy_ledger.pop()
         self._debug("Regenerating last assistant reply")
@@ -1741,14 +1811,12 @@ class ChatSession:
         try:
             assistant_reply = self._request_reply()
         except ChatCliError:
-            # Keep transcript stable if regeneration fails.
-            self._messages.append(previous_reply)
-            self._strategy_ledger, self._strategy_summary = prior_ledger, prior_summary
+            self._load_state(prior_state)
             raise
         self._messages.append({"role": "assistant", "content": assistant_reply})
         if self._last_strategy:
             self._strategy_ledger.append(self._last_strategy)
-        self._persist_history()
+        self._persist_or_restore(prior_state)
         self._debug(f"Assistant reply regenerated: {assistant_reply}")
         print()
 
@@ -1774,19 +1842,14 @@ class ChatSession:
     def _start_new_chat(self) -> None:
         """Create and switch to a new chat."""
         if self._history_repo is None:
-            self._messages = []
-            self._strategy_ledger = []
-            self._strategy_summary = ""
+            self._load_state(ChatState([], ""))
             return
         next_chat_id = self._history_repo.create_chat(self._assets.character_name)
         next_lock = self._history_repo.acquire_chat_lock(self._assets.character_name, next_chat_id)
         previous_lock = self._chat_lock
         self._chat_id = next_chat_id
         self._chat_lock = next_lock
-        self._messages = []
-        self._conversation_summary = ""
-        self._strategy_ledger = []
-        self._strategy_summary = ""
+        self._load_state(ChatState([], ""))
         if previous_lock is not None:
             previous_lock.release()
         print(f"Switched to new chat: {self._chat_id}")
@@ -1815,13 +1878,42 @@ class ChatSession:
         previous_lock = self._chat_lock
         self._chat_id = chat_id
         self._chat_lock = next_lock
-        self._messages = state.messages
-        self._conversation_summary = state.conversation_summary
-        self._strategy_ledger = list(state.strategy_ledger)
-        self._strategy_summary = state.strategy_summary
+        self._load_state(state)
         if previous_lock is not None:
             previous_lock.release()
         print(f"Switched to chat: {chat_id}")
+
+    def _chat_state(self) -> ChatState:
+        return ChatState(
+            list(self._messages),
+            self._conversation_summary,
+            list(self._strategy_ledger),
+            self._strategy_summary,
+            self._archived_messages,
+            self._summary_has_unknown_sources,
+            self._summary_source_end_id,
+        )
+
+    def _load_state(self, state: ChatState) -> None:
+        self._messages = list(state.messages)
+        self._conversation_summary = state.conversation_summary.strip()
+        self._strategy_ledger = list(state.strategy_ledger)
+        self._strategy_summary = state.strategy_summary.strip()
+        self._archived_messages = state.archived_messages
+        self._summary_has_unknown_sources = state.summary_has_unknown_sources
+        self._summary_source_end_id = state.summary_source_end_id
+
+    def _commit_state(self, state: ChatState) -> None:
+        prior_state = self._chat_state()
+        self._load_state(state)
+        self._persist_or_restore(prior_state)
+
+    def _persist_or_restore(self, prior_state: ChatState) -> None:
+        try:
+            self._persist_history()
+        except ChatCliError:
+            self._load_state(prior_state)
+            raise
 
     def _persist_history(self) -> None:
         """Persist current chat transcript if persistence is configured."""
@@ -1834,6 +1926,9 @@ class ChatSession:
             self._conversation_summary,
             self._strategy_ledger,
             self._strategy_summary,
+            archived_messages=self._archived_messages,
+            summary_has_unknown_sources=self._summary_has_unknown_sources,
+            summary_source_end_id=self._summary_source_end_id,
         )
 
     def _release_chat_lock(self) -> None:

@@ -30,7 +30,7 @@ error if the required context leaves less than one token of output room.
 ```mermaid
 stateDiagram-v2
     state "Count the base prompt" as Count
-    state "Summarize older messages" as Reduce
+    state "Request a reduction proposal" as Reduce
     state "Check conversation context" as Check
     state "Compute the output grant" as Admit
     state "Generate reply" as Generate
@@ -40,10 +40,8 @@ stateDiagram-v2
     [*] --> Count: Message submitted
     Count --> Check: Use current messages
     Count --> Reduce: Reduction due and older messages available
-    Reduce --> Reject: Summary request cannot fit or hits length cutoff
-    Reduce --> Check: Model summary and recent messages
-    Reduce --> Fallback: Request error or unusable response without cutoff
-    Fallback --> Check: Local summary and recent messages
+    Reduce --> Check: Use admitted proposal or current context
+    Reduce --> Reject: Legacy reduction fails
     Check --> Reject: No output room
     Check --> Admit: Output room available
     Admit --> Admit: Guided prompt too large, try a direct reply
@@ -51,27 +49,32 @@ stateDiagram-v2
     Admit --> ReplyError: Direct request cannot fit
 ```
 
-- The base prompt includes the current conversation messages, including the
-  newly submitted user message, the rolling summary, and the system message.
-- Chat triggers reduction when the base prompt exceeds the reduction threshold or
-  reaches the context limit. If reduction is unnecessary or there are no older
-  messages to summarize, chat checks the current messages as-is.
-- The CLI requires a positive integer for `--context-keep-recent-messages`.
-  Reduction preserves that many recent messages and combines the older messages
-  with the prior rolling summary.
-- The rolling summary request needs at least one token of output room. Its output
-  grant is the general `max_tokens` capped by the summary prompt's remaining
-  output room. For example, with 100 tokens left and `max_tokens=512`, the
-  request can generate up to 100 tokens. If the server reports
-  `finish_reason="length"`, chat rejects the summary even if it contains text.
-- A request error, a parsing error, or empty content without a length cutoff
-  triggers a local fallback summary. Chat combines the prior rolling summary
-  with potentially shortened excerpts of older messages. Either kind of summary
-  replaces those older messages if the resulting conversation prompt fits.
-- If the summary request cannot be admitted, the summary hits a length cutoff,
-  or the conversation prompt leaves no output room, chat rejects the turn and
-  preserves the prior retained messages and rolling summary. The `/summarize`
-  command bypasses the threshold and follows the same fallback and fit rules.
+- The base prompt includes the rolling summary, current conversation messages
+  including the newly submitted message, and the system message. Chat checks
+  reduction above the threshold or at the context limit. The `/summarize`
+  command bypasses the threshold.
+- Model-driven reduction chooses a cut after a complete turn, preserving the
+  configured recent messages and the active turn. The control request offers
+  at most 32 source messages. It reduces the offered slice until it can grant
+  at least the smaller of 64 tokens and the configured `max_tokens`. Its
+  actual grant is bounded by the rendered prompt and available output room.
+  If the model selects an earlier cut than the last one offered, chat requests
+  a fresh summary with only the selected source messages and the prior rolling
+  summary. This request is budgeted separately.
+- An accepted model-driven proposal must shrink the rendered prompt and leave
+  output room. A no-op is allowed on a fitting request. For invalid or
+  unavailable proposals, or a no-op on an oversized request, chat tries the
+  fixed-window reducer once at the last eligible complete-turn boundary.
+  The fallback must satisfy the same protection, savings, and fit rules.
+- With `--legacy-context-reduction`, the reducer summarizes all older
+  messages based on `--context-keep-recent-messages`. The summary request
+  needs at least one token of output room and inherits the general
+  `max_tokens`, capped by output room. Request errors or unusable responses
+  can use a local excerpt summary. A length cutoff or a summary request
+  that cannot be admitted causes legacy reduction to fail.
+- Both strategies replace only the older messages in the prompt. The saved
+  transcript retains the originals. If required conversation context cannot
+  fit, chat reports the context limit with actionable hints.
 - The final check includes any private guidance. If the guided prompt has no
   output room, chat retries with a direct prompt. Each request can generate
   up to `max_tokens` from `generation_params.json`, capped by output room.

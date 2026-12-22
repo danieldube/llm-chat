@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import io
+import json
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -19,6 +20,8 @@ from unittest.mock import patch
 
 from llm_chat.assets import GenerationSettings, RoleplayAssets
 from llm_chat.chat import ChatSession
+from llm_chat.completion import CompletionEngine
+from llm_chat.context import LegacyContextReduction, ModelDrivenContextReduction
 from llm_chat.errors import ChatCliError
 from llm_chat.history import ChatHistoryRepository
 from llm_chat.server import HttpJsonClient
@@ -2237,6 +2240,365 @@ class ChatSessionHelperTests(unittest.TestCase):
         self.assertEqual(len(selected_first), len(selected_second))
         self.assertEqual(selected_first, selected_second)
         self.assertLessEqual(second_pass_increment, 3)
+
+
+class ContextStrategySessionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.assets = RoleplayAssets("Speak briefly", "Name: Alice")
+        self.settings = GenerationSettings(0.8, 0.9, 0.05, 1.1, 0.0, 0.0, 128)
+        self.counter = _DeterministicTokenCounter()
+        self.history = [
+            {"role": role, "content": f"{number}: " + "old conversation details " * 12}
+            for number in range(1, 7)
+            for role in ("user", "assistant")
+        ]
+
+    def _session(  # pylint: disable=too-many-arguments
+        self,
+        repo: ChatHistoryRepository,
+        chat_id: str,
+        client: HttpJsonClient,
+        *,
+        model_driven: bool = True,
+        keep_recent: int = 2,
+    ) -> ChatSession:
+        legacy = LegacyContextReduction(self.counter)
+        strategy = (
+            ModelDrivenContextReduction(
+                client=client,
+                engine=CompletionEngine(client, self.settings, slot_id=3),
+                token_counter=self.counter,
+                fallback=legacy,
+            )
+            if model_driven
+            else legacy
+        )
+        return ChatSession(
+            self.assets,
+            self.settings,
+            client,
+            history_repo=repo,
+            chat_id=chat_id,
+            saved_state=repo.load_chat_state("Alice", chat_id),
+            context_max_tokens=1500,
+            context_keep_recent_messages=keep_recent,
+            context_reduction=strategy,
+            token_counter=self.counter,
+        )
+
+    @staticmethod
+    def _response(content: str, reason: str = "stop") -> dict[str, Any]:
+        return {"choices": [{"message": {"content": content}, "finish_reason": reason}]}
+
+    def test_repeated_reductions_and_restart_preserve_all_original_messages(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            repo = ChatHistoryRepository(Path(directory))
+            chat_id = repo.create_chat("Alice")
+            repo.save_chat("Alice", chat_id, self.history)
+            client = HttpJsonClient("http://localhost")
+            for through_id in (2, 4, 6, 8, 10):
+                session = self._session(repo, chat_id, client)
+                with (
+                    patch.object(
+                        client,
+                        "post_json",
+                        side_effect=[
+                            self._response(
+                                json.dumps({"through_id": through_id, "summary": "Unscoped draft."})
+                            ),
+                            self._response("Remember the tea."),
+                        ],
+                    ) as post,
+                    patch("builtins.input", side_effect=["/summarize", "/quit"]),
+                    redirect_stdout(io.StringIO()) as output,
+                ):
+                    session.run()
+                payload = post.call_args_list[0].args[1]
+                data = json.loads(payload["messages"][-1]["content"])
+                if through_id < data["allowed_end_ids"][-1]:
+                    scoped_prompt = post.call_args_list[1].args[1]["messages"][-1]["content"]
+                    self.assertIn(self.history[through_id - 1]["content"], scoped_prompt)
+                    self.assertNotIn(self.history[through_id]["content"], scoped_prompt)
+                    self.assertEqual(
+                        repo.load_chat_state("Alice", chat_id).conversation_summary,
+                        "Remember the tea.",
+                    )
+                self.assertEqual(payload["id_slot"], 3)
+                self.assertEqual(data["messages"][0]["id"], through_id - 1)
+                self.assertIn(self.history[0]["content"], output.getvalue())
+                state = repo.load_chat_state("Alice", chat_id)
+                self.assertEqual(state.messages, self.history[through_id:])
+                self.assertEqual(state.summary_source_end_id, through_id)
+                self.assertEqual(repo.load_chat("Alice", chat_id), self.history)
+            legacy = self._session(repo, chat_id, client, model_driven=False)
+            self.assertEqual(legacy._messages, self.history[10:])
+            self.assertEqual(legacy._archived_messages, self.history[:10])
+
+    def test_automatic_reduction_keeps_active_input_and_dispatches_a_fitting_reply(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            repo = ChatHistoryRepository(Path(directory))
+            chat_id = repo.create_chat("Alice")
+            repo.save_chat("Alice", chat_id, self.history)
+            client = HttpJsonClient("http://localhost")
+            session = self._session(repo, chat_id, client)
+            session._context_max_tokens = 850
+            with (
+                patch.object(
+                    client,
+                    "post_json",
+                    return_value=self._response('{"through_id": 4, "summary": "Tea preference."}'),
+                ) as post,
+                patch.object(
+                    client, "post_json_stream", return_value=iter(["Ginger tea."])
+                ) as stream,
+                patch("builtins.input", side_effect=["What tea?", "/quit"]),
+                redirect_stdout(io.StringIO()),
+            ):
+                session.run()
+
+            control = post.call_args.args[1]
+            reply = stream.call_args.args[1]
+            for payload in (control, reply):
+                prompt_tokens = self.counter.count_completion_tokens(
+                    CompletionPrompt.from_request_fields(payload)
+                )
+                self.assertLessEqual(prompt_tokens + payload["max_tokens"], 850)
+            self.assertEqual(reply["messages"][-1]["content"], "What tea?")
+            self.assertEqual(reply["messages"][1]["role"], "user")
+            self.assertIn("Tea preference.", reply["messages"][1]["content"])
+            self.assertEqual(repo.load_chat("Alice", chat_id)[:-2], self.history)
+
+    def test_invalid_nonshrinking_and_truncated_proposals_try_the_fallback_once(self) -> None:
+        responses = (
+            self._response('{"through_id": 1, "summary": "Cuts a turn."}'),
+            self._response(json.dumps({"through_id": 10, "summary": "very long " * 500})),
+            self._response('{"through_id": 2, "summary": "Incomplete."}', "length"),
+        )
+        for response in responses:
+            with self.subTest(response=response), tempfile.TemporaryDirectory() as directory:
+                repo = ChatHistoryRepository(Path(directory))
+                chat_id = repo.create_chat("Alice")
+                repo.save_chat("Alice", chat_id, self.history)
+                client = HttpJsonClient("http://localhost")
+                session = self._session(repo, chat_id, client)
+                with (
+                    patch.object(
+                        client,
+                        "post_json",
+                        side_effect=[response, self._response("Fallback memory.")],
+                    ) as post,
+                    redirect_stdout(io.StringIO()),
+                ):
+                    session._force_summarize_history()
+                self.assertEqual(post.call_count, 2)
+                self.assertEqual(repo.load_chat_state("Alice", chat_id).messages, self.history[-2:])
+                self.assertEqual(repo.load_chat("Alice", chat_id), self.history)
+
+    def test_no_op_on_a_fitting_manual_request_is_not_saved(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            repo = ChatHistoryRepository(Path(directory))
+            chat_id = repo.create_chat("Alice")
+            repo.save_chat("Alice", chat_id, self.history)
+            client = HttpJsonClient("http://localhost")
+            session = self._session(repo, chat_id, client)
+            with (
+                patch.object(
+                    client,
+                    "post_json",
+                    return_value=self._response('{"through_id": 0, "summary": ""}'),
+                ) as post,
+                patch.object(repo, "save_chat") as save,
+                redirect_stdout(io.StringIO()),
+            ):
+                session._force_summarize_history()
+            post.assert_called_once()
+            save.assert_not_called()
+
+    def test_failed_save_restores_transcript_and_prompt_state(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            repo = ChatHistoryRepository(Path(directory))
+            chat_id = repo.create_chat("Alice")
+            repo.save_chat("Alice", chat_id, self.history)
+            client = HttpJsonClient("http://localhost")
+            session = self._session(repo, chat_id, client)
+            original = repo.load_chat_state("Alice", chat_id)
+            with (
+                patch.object(
+                    client,
+                    "post_json",
+                    side_effect=[
+                        self._response('{"through_id": 2, "summary": "Unscoped draft."}'),
+                        self._response("Memory."),
+                    ],
+                ),
+                patch.object(repo, "save_chat", side_effect=ChatCliError("Cannot write")),
+                self.assertRaisesRegex(ChatCliError, "Cannot write"),
+            ):
+                session._force_summarize_history()
+            self.assertEqual(session._chat_state(), original)
+            self.assertEqual(repo.load_chat_state("Alice", chat_id), original)
+
+    def test_regeneration_restores_user_input_after_reopening_a_legacy_cut(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            repo = ChatHistoryRepository(Path(directory))
+            chat_id = repo.create_chat("Alice")
+            repo.save_chat(
+                "Alice",
+                chat_id,
+                self.history[-1:],
+                "Legacy memory.",
+                archived_messages=self.history[:-1],
+            )
+            client = HttpJsonClient("http://localhost")
+            session = self._session(repo, chat_id, client, keep_recent=1)
+            with (
+                patch.object(
+                    client, "post_json_stream", return_value=iter(["New reply"])
+                ) as stream,
+                redirect_stdout(io.StringIO()),
+            ):
+                session._regenerate_last_reply()
+            payload = stream.call_args.args[1]
+            self.assertTrue(
+                payload["messages"][-1]["content"].endswith(self.history[-2]["content"])
+            )
+            state = repo.load_chat_state("Alice", chat_id)
+            self.assertEqual(state.summary_source_end_id, len(self.history) - 1)
+            self.assertEqual(state.messages[0], self.history[-2])
+            self.assertEqual(
+                repo.load_chat("Alice", chat_id),
+                [*self.history[:-1], {"role": "assistant", "content": "New reply"}],
+            )
+
+    def test_model_reduction_recovers_an_oversized_continuation(self) -> None:
+        leading_text = "The beginning of the reply."
+
+        class Counter(_DeterministicTokenCounter):
+            def count_completion_tokens(self, prompt: CompletionPrompt) -> int:
+                if ("assistant", leading_text) in prompt.messages and any(
+                    content.startswith("1: old conversation") for _, content in prompt.messages
+                ):
+                    return 1501
+                return super().count_completion_tokens(prompt)
+
+        class Client(HttpJsonClient):
+            def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any:
+                if payload["messages"][-1]["content"] == "Continue the story.":
+                    self._last_stream_finish_reason = "length"
+                    yield leading_text
+                else:
+                    self._last_stream_finish_reason = "stop"
+                    yield " The end."
+
+        with tempfile.TemporaryDirectory() as directory:
+            repo = ChatHistoryRepository(Path(directory))
+            chat_id = repo.create_chat("Alice")
+            repo.save_chat("Alice", chat_id, self.history)
+            self.counter = Counter()
+            client = Client("http://localhost")
+            session = self._session(repo, chat_id, client)
+            with (
+                patch.object(
+                    client,
+                    "post_json",
+                    side_effect=[
+                        self._response('{"through_id": 2, "summary": "Unscoped draft."}'),
+                        self._response("First turn."),
+                    ],
+                ) as post,
+                patch("builtins.input", side_effect=["Continue the story.", "/quit"]),
+                redirect_stdout(io.StringIO()),
+            ):
+                session.run()
+            self.assertEqual(post.call_count, 2)
+            state = repo.load_chat_state("Alice", chat_id)
+            self.assertEqual(state.archived_messages, self.history[:2])
+            self.assertEqual(state.messages[-1]["content"], leading_text + " The end.")
+
+    def test_long_chat_keeps_each_completion_in_budget_and_preserves_every_turn(self) -> None:
+        limit = 500
+        turns = [
+            f"Scene {number}." + " Discuss the next part of our journey and record the details." * 3
+            for number in range(25)
+        ]
+        requests = []
+
+        def check_budget(payload: dict[str, Any]) -> None:
+            prompt_count = self.counter.count_completion_tokens(
+                CompletionPrompt.from_request_fields(payload)
+            )
+            self.assertLessEqual(prompt_count + payload["max_tokens"], limit)
+            requests.append(prompt_count)
+
+        def propose(_path: str, payload: dict[str, Any]) -> dict[str, Any]:
+            check_budget(payload)
+            data = json.loads(payload["messages"][-1]["content"])
+            return self._response(
+                json.dumps(
+                    {
+                        "through_id": data["allowed_end_ids"][-1],
+                        "summary": "The user is recording the journey.",
+                    }
+                )
+            )
+
+        def reply(_path: str, payload: dict[str, Any]) -> Any:
+            check_budget(payload)
+            yield "Recorded."
+
+        with tempfile.TemporaryDirectory() as directory:
+            repo = ChatHistoryRepository(Path(directory))
+            chat_id = repo.create_chat("Alice")
+            client = HttpJsonClient("http://localhost")
+            session = self._session(repo, chat_id, client)
+            session._context_max_tokens = limit
+            with (
+                patch.object(client, "post_json", side_effect=propose) as control,
+                patch.object(client, "post_json_stream", side_effect=reply) as answer,
+                patch("builtins.input", side_effect=[*turns, "/quit"]),
+                redirect_stdout(io.StringIO()),
+            ):
+                session.run()
+
+            self.assertEqual(answer.call_count, len(turns))
+            self.assertGreater(control.call_count, 3)
+            saved = repo.load_chat("Alice", chat_id)
+            self.assertGreater(
+                sum(self.counter.count_text_tokens(m["content"]) for m in saved), 2 * limit
+            )
+            self.assertEqual([entry["content"] for entry in saved[::2]], turns)
+            self.assertEqual(len(requests), control.call_count + answer.call_count)
+
+    def test_switch_and_reset_handle_both_views(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            repo = ChatHistoryRepository(Path(directory))
+            source_id = repo.create_chat("Alice")
+            target_id = repo.create_chat("Alice")
+            repo.save_chat(
+                "Alice",
+                source_id,
+                self.history[-2:],
+                "First chat",
+                archived_messages=self.history[:-2],
+            )
+            repo.save_chat(
+                "Alice",
+                target_id,
+                self.history[-2:],
+                "Second chat",
+                archived_messages=self.history[:2],
+            )
+            session = self._session(repo, source_id, HttpJsonClient("http://localhost"))
+            with (
+                patch("builtins.input", side_effect=[f"/switch {target_id}", "/reset", "/quit"]),
+                redirect_stdout(io.StringIO()),
+            ):
+                session.run()
+            self.assertEqual(repo.load_chat("Alice", source_id), self.history)
+            target = repo.load_chat_state("Alice", target_id)
+            self.assertEqual(target.messages, [])
+            self.assertEqual(target.archived_messages, [])
+            self.assertEqual(target.summary_source_end_id, 0)
 
 
 if __name__ == "__main__":

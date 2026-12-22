@@ -19,6 +19,7 @@ from threading import Event, Thread
 from unittest.mock import patch
 
 from llm_chat.cli import DEFAULT_MODEL, entrypoint, parse_args, run
+from llm_chat.context import ModelDrivenContextReduction
 from llm_chat.errors import ChatCliError
 from llm_chat.history import ChatHistoryRepository
 from llm_chat.server import SlotInfo, SlotInventory
@@ -407,6 +408,7 @@ class CliValidationTests(unittest.TestCase):
             ctx_discovery.assert_called_once()
             session_kwargs = chat_session_cls.call_args.kwargs
             self.assertEqual(session_kwargs["context_max_tokens"], 7000)
+            self.assertIsInstance(session_kwargs["context_reduction"], ModelDrivenContextReduction)
 
     def test_remote_context_discovery_updates_the_thinking_slot_budget(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
