@@ -1557,7 +1557,7 @@ class ChatSession:
         pending_delta = ""
         for delta in self._client.post_json_stream("/v1/chat/completions", payload):
             streamed_delta_count += 1
-            delta, pending_delta, stop_seen = self._consume_stop_filtered_delta(
+            delta, pending_delta, stop_seen = self._completion_engine.consume_stop_filtered_delta(
                 pending=pending_delta,
                 delta=delta,
             )
@@ -1593,31 +1593,6 @@ class ChatSession:
             chunk_count += 1
 
         return chunks, chunk_count, started_output, first_chunk_at, streamed_delta_count
-
-    def _consume_stop_filtered_delta(
-        self,
-        *,
-        pending: str,
-        delta: str,
-    ) -> tuple[str, str, bool]:
-        """Filter stop sequences from streamed text before it reaches the terminal."""
-        buffer = f"{pending}{delta}"
-        stop_index = self._first_stop_sequence_index(buffer)
-        if stop_index is not None:
-            return buffer[:stop_index], "", True
-
-        pending_length = self._stop_sequence_prefix_suffix_length(buffer)
-        if not pending_length:
-            return buffer, "", False
-        return buffer[:-pending_length], buffer[-pending_length:], False
-
-    def _first_stop_sequence_index(self, text: str) -> int | None:
-        """Return the first index of any configured stop sequence in text."""
-        return self._completion_engine.first_stop_sequence_index(text)
-
-    def _stop_sequence_prefix_suffix_length(self, text: str) -> int:
-        """Return chars to hold back because they may be the start of a stop sequence."""
-        return self._completion_engine.stop_sequence_prefix_suffix_length(text)
 
     def _strip_trailing_stop_sequences(self, text: str) -> str:
         """Remove leaked trailing stop tokens from completed non-stream or buffered text."""

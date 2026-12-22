@@ -1,4 +1,4 @@
-"""Application workflow services for chat and story modes."""
+"""Application workflow for interactive chat."""
 
 # These dataclasses are explicit dependency/context carriers, and workflow classes expose
 # one public entry point by design. Further wrappers would add indirection, not structure.
@@ -12,14 +12,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple
 
-from llm_chat.assets import GenerationSettings, RoleplayAssets, StoryAssets, read_required_text
+from llm_chat.assets import GenerationSettings, RoleplayAssets, read_required_text
 from llm_chat.chat import ChatSession
 from llm_chat.errors import ChatCliError
 from llm_chat.history import ChatHistoryRepository, ChatLockHandle
 from llm_chat.runtime import LlmRuntime
 from llm_chat.server import SlotReservationHandle
 from llm_chat.status import ChatStatusBar
-from llm_chat.story import StoryGenerator, StoryGeneratorOptions
 from llm_chat.thinking import ThinkingPlanner
 from llm_chat.timing import StepTimingLogger
 
@@ -53,13 +52,12 @@ class WorkflowDependencies:
     build_runtime: BuildRuntime
     chat_session_cls: type[ChatSession]
     history_repo_cls: type[ChatHistoryRepository]
-    story_generator_cls: type[StoryGenerator]
     sleep: SleepFn
 
 
 @dataclass(frozen=True)
 class WorkflowContext:  # pylint: disable=too-many-instance-attributes
-    """Shared runtime inputs for workflow services."""
+    """Runtime inputs for the chat workflow."""
 
     args: Namespace
     generation_settings: GenerationSettings
@@ -80,8 +78,6 @@ class ChatModeWorkflow:  # pylint: disable=too-few-public-methods
         self, assets: RoleplayAssets, context: WorkflowContext
     ) -> int:
         args = context.args
-        if args.mode != "chat":
-            raise ChatCliError(f"ChatModeWorkflow requires chat mode, got {args.mode!r}")
 
         history_repo = self._deps.history_repo_cls(args.chat_history_dir)
         if args.list_chats:
@@ -258,84 +254,3 @@ class ChatModeWorkflow:  # pylint: disable=too-few-public-methods
             print(f"chat debug log: {debug_log_path}")
         if runtime.slot_id is not None:
             print(f"slot: {runtime.slot_id}")
-
-
-class StoryModeWorkflow:  # pylint: disable=too-few-public-methods
-    """Run the one-shot story generation flow."""
-
-    def __init__(self, deps: WorkflowDependencies) -> None:
-        self._deps = deps
-
-    def run(self, story_assets: StoryAssets, context: WorkflowContext) -> int:
-        self._validate_story_args(context)
-        runtime = self._build_story_runtime(context)
-        try:
-            return self._generate_story(story_assets, context, runtime)
-        finally:
-            if runtime.slot_reservation is not None:
-                runtime.slot_reservation.release()
-
-    @staticmethod
-    def _validate_story_args(context: WorkflowContext) -> None:
-        args = context.args
-        if args.mode != "story":
-            raise ChatCliError(f"StoryModeWorkflow requires story mode, got {args.mode!r}")
-        if args.setting is None or args.facts is None:
-            raise ChatCliError(
-                "Story mode requires both --setting and --facts",
-                hints=[
-                    "Provide a setting file: --setting story/setting.md",
-                    "Provide a facts file: --facts story/facts.md",
-                    "Use chat mode without the story subcommand for interactive character chats",
-                ],
-            )
-
-    def _build_story_runtime(self, context: WorkflowContext) -> LlmRuntime:
-        args = context.args
-        return self._deps.build_runtime(
-            args,
-            context.generation_settings,
-            context_max_tokens=args.context_max_tokens,
-            slot_lock_dir=args.chat_history_dir / "_slot-locks",
-            step_timing=context.step_timing,
-            log_step=context.log_step,
-            debug_log=context.debug_log,
-            verbose=context.verbose,
-        )
-
-    def _generate_story(
-        self, assets: StoryAssets, context: WorkflowContext, runtime: LlmRuntime
-    ) -> int:
-        args = context.args
-        generator = self._deps.story_generator_cls(
-            assets,
-            context.generation_settings,
-            runtime.client,
-            runtime.token_counter,
-            options=StoryGeneratorOptions(
-                ctx_size=runtime.ctx_size,
-                reserved_tokens=args.story_reserved_tokens,
-                max_tokens_override=args.story_max_tokens,
-                target_usage_ratio=args.story_min_usage_ratio,
-                max_continuations=args.story_max_continuations,
-                slot_id=runtime.slot_id,
-                verbose=context.verbose,
-                debug_log_path=context.debug_log_path,
-            ),
-        )
-        self._print_story_startup(runtime, context)
-        generator.generate()
-        return 0
-
-    @staticmethod
-    def _print_story_startup(runtime: LlmRuntime, context: WorkflowContext) -> None:
-        if not context.verbose:
-            return
-        print(f"llama-server ready at {runtime.server_options.base_url}")
-        print(f"server status: {runtime.server_status} llama-server")
-        print(f"log file: {runtime.server_options.log_path}")
-        print(f"ctx size: {runtime.ctx_size}")
-        if runtime.slot_id is not None:
-            print(f"slot: {runtime.slot_id}")
-        if context.debug_log_path is not None:
-            print(f"story debug log: {context.debug_log_path}")

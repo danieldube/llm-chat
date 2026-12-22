@@ -14,12 +14,10 @@ class CompletionAdmissionTests(unittest.TestCase):
         self.counter.count_completion_tokens.return_value = 75
         self.admission = CompletionAdmission(self.counter)
 
-    def test_caps_output_after_reserving_context_room(self) -> None:
-        capacity = self.admission.evaluate(
-            self.prompt, context_limit=100, requested_output=50, reserved_tokens=5
-        )
+    def test_caps_output_at_available_context_room(self) -> None:
+        capacity = self.admission.evaluate(self.prompt, context_limit=100, requested_output=50)
 
-        self.assertEqual(capacity, CompletionCapacity(75, 20, 0))
+        self.assertEqual(capacity, CompletionCapacity(75, 25, 0))
         self.assertTrue(capacity.admitted)
         self.counter.count_completion_tokens.assert_called_once_with(self.prompt)
 

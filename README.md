@@ -3,7 +3,7 @@
 A Python CLI for local roleplay chat sessions powered by `llama.cpp` and OpenAI-compatible chat completions.
 
 See the [domain language glossary](docs/domain-language.md) for the terms used
-across chat, story mode, and token budgeting.
+in interactive chat and token budgeting.
 
 ## Features
 
@@ -39,38 +39,12 @@ llm-chat \
 
 Assets are loaded from the `roleplay/` directory by default.
 
-### Story Mode
-
-Generate one complete standalone story from `story/setting.md`, `story/facts.md`, and
-`story/system_prompt.txt`:
-
-```bash
-llm-chat story \
-  --llama-cpp-path ~/projects/llama.cpp \
-  --model bartowski/dolphin-2.9.4-llama3.1-8b-GGUF:Q4_K_M
-```
-
-Story mode streams the generated story to the terminal. It does not create
-`generated/story.md`. If you want to save a copy, redirect stdout with your shell:
-
-```bash
-llm-chat story --llama-cpp-path ~/projects/llama.cpp --model my-model > story.md
-```
-
-Story length and context-usage controls:
-
-```bash
-llm-chat story --story-max-tokens 3000          # Requested story budget (must fit)
-llm-chat story --story-min-usage-ratio 0.8      # Target 80% of the story budget
-llm-chat story --story-max-continuations 2       # Cap story continuations
-```
-
-- By default, story mode attempts a continuation when the model reaches a normal stop below the story usage target.
-- The number of continuations is uncapped by default (`--story-max-continuations` unset).
-- If the story ends below the usage target without a length cutoff, a warning suggests re-running.
-
-See how story mode budgets its first request and follow-ups in the
-[story mode state diagram](docs/token-budgeting.md#story-mode).
+If you are upgrading, change `llm-chat chat <options>` to `llm-chat <options>`.
+The legacy `chat_cli.py` wrapper also takes options directly. This release removes
+the `chat` prefix, the `story` command, and all story-only options.
+Use `llm-chat --help` to see the current options. The old `chat --help` and
+`story --help` invocations still exit successfully and show the same top-level help.
+See [ADR 0019](docs/adrs/0019-retire-story-mode.md) for the retirement decision.
 
 ### Verbose Mode
 
@@ -134,7 +108,6 @@ llm-chat \
 Validate your JSON:
 ```bash
 python3 -m json.tool roleplay/generation_params.json
-python3 -m json.tool story/generation_params.json
 ```
 
 ### "llama-server executable not found"
@@ -190,7 +163,7 @@ shows how each request spends that allowance.
 Each attempt includes the initial request and up to two continuations. The optional
 `--thinking-max-tokens` flag can lower each stage's cumulative cap. Chat with private
 thinking enabled rejects values below 128 before probing or starting the server.
-Story mode and chat with thinking disabled ignore the override.
+Chat with thinking disabled ignores the override.
 The output grant is limited by the request target, the remaining attempt allowance,
 and output room. Continuations need at least one token of output room.
 
@@ -310,16 +283,8 @@ Follow the [ADR workflow](docs/adrs/README.md) and use the
   - `system_prompt.txt`: system prompt
   - `character_profile.txt`: character description
   - `generation_params.json`: model generation settings
-- `story/`: runtime one-shot story generation assets
-  - `system_prompt.txt`: story-writing system prompt
-  - `setting.md`: story setting used by `llm-chat story`
-  - `facts.md`: story facts used by `llm-chat story`
-  - `generation_params.json`: story model generation settings
 - `generated/`: runtime output
   - `llama-server.log`: server logs
-  - `story-debug.log`: story verbose/debug trace when `llm-chat story --verbose` is used
-  - `story-context-window-*.md`: story request context snapshots in verbose mode
-  - `story-token-budget-*.md`: story context-window budget diagnostics in verbose mode
 
 ## License
 
