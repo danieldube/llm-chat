@@ -60,3 +60,4 @@ Use the [MADR template](template.md) as your writing example instead.
 * [0016 - Private Thinking Preserves a Quality Reserve](0016-private-thinking-preserves-a-quality-reserve.md) (superseded by 0018)
 * [0017 - Guided Reply Format Failures Fall Back to Direct Generation](0017-guided-reply-format-failures-fall-back-to-direct-generation.md)
 * [0018 - Bound Private Planning and Fall Back to Direct Replies](0018-bound-private-planning-and-fall-back-to-direct-replies.md) (supersedes 0011 and 0016)
+* [0019 - Remove Optional Character Fact Retrieval](0019-remove-optional-character-fact-retrieval.md)

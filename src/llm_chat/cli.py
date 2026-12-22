@@ -21,7 +21,6 @@ from llm_chat.assets import GenerationSettings, load_roleplay_assets, load_story
 from llm_chat.chat import ChatSession
 from llm_chat.errors import ChatCliError
 from llm_chat.history import ChatHistoryRepository
-from llm_chat.memory import MemoryRepository, parse_memory_markdown
 from llm_chat.runtime import LlmRuntime
 from llm_chat.server import (
     HttpJsonClient,
@@ -64,18 +63,14 @@ DEFAULT_REQUEST_TIMEOUT_SECONDS = 600.0
 DEFAULT_SYSTEM_PROMPT_PATH = Path("roleplay/system_prompt.txt")
 DEFAULT_CHARACTER_PROFILE_PATH = Path("roleplay/character_profile.txt")
 DEFAULT_GENERATION_PARAMS_PATH = Path("roleplay/generation_params.json")
-DEFAULT_MEMORIES_PATH = Path("roleplay/memories.md")
 DEFAULT_STORY_SYSTEM_PROMPT_PATH = Path("story/system_prompt.txt")
 DEFAULT_STORY_SETTING_PATH = Path("story/setting.md")
 DEFAULT_STORY_FACTS_PATH = Path("story/facts.md")
 DEFAULT_STORY_GENERATION_PARAMS_PATH = Path("story/generation_params.json")
-DEFAULT_MEMORY_DB_PATH = Path("generated/memories.db")
 DEFAULT_CHAT_DEBUG_LOG_PATH = Path("generated/chat-debug.log")
 DEFAULT_STORY_DEBUG_LOG_PATH = Path("generated/story-debug.log")
 DEFAULT_CHAT_HISTORY_DIR = Path("generated/chats")
 DEFAULT_LOG_PATH = Path("generated/llama-server.log")
-DEFAULT_MEMORY_TOP_K = 5
-DEFAULT_MEMORY_MAX_TOKENS = 800
 DEFAULT_CONTEXT_MAX_TOKENS = 3500
 DEFAULT_CONTEXT_KEEP_RECENT_MESSAGES = 8
 DEFAULT_CONTEXT_REDUCTION_THRESHOLD_RATIO = 1.0
@@ -209,38 +204,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument(
-        "--enable-memory",
-        action="store_true",
-        help=("Enable character fact retrieval from the memories file (default: disabled)"),
-    )
-    parser.add_argument(
-        "--memories",
-        type=Path,
-        default=DEFAULT_MEMORIES_PATH,
-        help=(
-            "Path to the character facts file used when --enable-memory is set "
-            f"(default: {DEFAULT_MEMORIES_PATH})"
-        ),
-    )
-    parser.add_argument(
-        "--memory-db-path",
-        type=Path,
-        default=DEFAULT_MEMORY_DB_PATH,
-        help=f"Path to the character fact index (default: {DEFAULT_MEMORY_DB_PATH})",
-    )
-    parser.add_argument(
-        "--memory-top-k",
-        type=positive_int,
-        default=DEFAULT_MEMORY_TOP_K,
-        help=f"Maximum character facts to retrieve per reply (default: {DEFAULT_MEMORY_TOP_K})",
-    )
-    parser.add_argument(
-        "--memory-max-tokens",
-        type=positive_int,
-        default=DEFAULT_MEMORY_MAX_TOKENS,
-        help=f"Estimated character fact budget in tokens (default: {DEFAULT_MEMORY_MAX_TOKENS})",
-    )
-    parser.add_argument(
         "--context-max-tokens",
         type=positive_int,
         default=None,
@@ -274,10 +237,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--chat-debug-log-file",
         type=Path,
         default=DEFAULT_CHAT_DEBUG_LOG_PATH,
-        help=(
-            "Path to the chat and character fact debug log "
-            f"(default: {DEFAULT_CHAT_DEBUG_LOG_PATH})"
-        ),
+        help=f"Path to the chat debug log (default: {DEFAULT_CHAT_DEBUG_LOG_PATH})",
     )
     parser.add_argument(
         "--chat-history-dir",
@@ -584,8 +544,6 @@ def _build_workflow_dependencies() -> WorkflowDependencies:
         build_runtime=_build_llm_runtime,
         chat_session_cls=ChatSession,
         history_repo_cls=ChatHistoryRepository,
-        memory_repo_cls=MemoryRepository,
-        parse_memory_markdown=parse_memory_markdown,
         story_generator_cls=StoryGenerator,
         sleep=time.sleep,
     )

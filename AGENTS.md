@@ -43,7 +43,7 @@
   - `make format` (`ruff format .`)
 
 ## Testing and change patterns to follow
-- Existing tests use `unittest` in `tests/test_cli.py` (not pytest-style functions despite pytest config in `pyproject.toml`).
+- Existing tests use `unittest`, as shown in `tests/test_cli.py`.
 - Current coverage focuses on validation/parsing boundaries: arg validation, required JSON keys, required text file non-emptiness, character name extraction.
 - For new behavior, mirror this style: small `unittest.TestCase` classes and temp files via `tempfile.TemporaryDirectory()`.
 - If startup/chat behavior changes, verify failure messages still point users to `generated/llama-server.log` where relevant.

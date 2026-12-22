@@ -10,7 +10,6 @@ across chat, story mode, and token budgeting.
 - Structured roleplay prompt and character profile loading
 - Automatic `llama-server` startup and readiness checks
 - Console chat loop with reset and quit commands
-- **Character facts (opt-in)**: Retrieve relevant facts from `roleplay/memories.md` for replies
 - Clear error messages with actionable hints
 - Verbose debug mode for troubleshooting
 - Project configured with modern `src/` layout and quality tooling defaults
@@ -72,44 +71,6 @@ llm-chat story --story-max-continuations 2       # Cap story continuations
 
 See how story mode budgets its first request and follow-ups in the
 [story mode state diagram](docs/token-budgeting.md#story-mode).
-
-### Character Facts (Optional Memory)
-
-Add persistent character facts to `roleplay/memories.md`:
-
-```markdown
-# Background
-- Born in Berlin
-- Grew up in a coastal town
-- Loves reading mystery novels
-
-Her family moved to the city when she was 12.
-She has two younger siblings.
-
-# Career
-- Studied psychology at university
-- Works as a therapist
-```
-
-When memory is enabled, chat indexes character facts in `generated/memories.db`. It retrieves relevant facts using the latest user message and adds selected facts to the system message.
-
-```bash
-llm-chat --enable-memory
-
-You> Where are you from?
-Character: A coastal town originally, actually...
-```
-
-**Configuration**:
-```bash
-llm-chat --enable-memory                         # Turn memory on (default: off)
-llm-chat --memories /custom/path.md              # File location
-llm-chat --memory-top-k 10                       # Retrieve more facts (default: 5)
-llm-chat --memory-max-tokens 1200                # Estimated fact budget (default: 800 tokens)
-llm-chat --memory-db-path /tmp/memories.db       # Database location
-```
-
-Memory is optional and disabled by default. If enabled and `roleplay/memories.md` is missing, chat still works normally.
 
 ### Verbose Mode
 
@@ -194,19 +155,6 @@ Check if server is running:
 ```bash
 lsof -i :8080              # Check port
 cat generated/llama-server.log | tail -30  # View errors
-```
-
-### Character Facts Missing From Replies
-1. Check file exists: `ls -la roleplay/memories.md`
-2. Verify DB was created: `sqlite3 generated/memories.db ".tables"`
-3. Run with `--verbose` to see memory loading
-4. Try specific queries (e.g., "Where are you from?" vs "Tell me about yourself")
-
-### Troubleshooting the Character Fact Index
-```bash
-# Reset database (re-parses roleplay/memories.md when memory is enabled)
-rm generated/memories.db
-llm-chat --enable-memory
 ```
 
 ## Development
@@ -353,11 +301,6 @@ Follow the [ADR workflow](docs/adrs/README.md) and use the
 - Add or update tests for behavioral changes
 - Ensure all quality checks pass before requesting review
 - See `AGENTS.md` for error handling patterns and architecture
-- Memory feature architecture:
-  - Core: `src/llm_chat/chat.py` for chat-memory/context orchestration and `src/llm_chat/cli.py` for composition
-  - Tests: `tests/test_cli.py` and `tests/test_chat.py` cover CLI wiring, chat orchestration, and memory flow
-  - Future phases: semantic retrieval, reranking, auto-summarization, contradiction detection
-  - Can be extended without modifying existing chat logic
 
 ## Project Layout
 
@@ -367,7 +310,6 @@ Follow the [ADR workflow](docs/adrs/README.md) and use the
   - `system_prompt.txt`: system prompt
   - `character_profile.txt`: character description
   - `generation_params.json`: model generation settings
-  - `memories.md` (optional): optional long-term character facts
 - `story/`: runtime one-shot story generation assets
   - `system_prompt.txt`: story-writing system prompt
   - `setting.md`: story setting used by `llm-chat story`
@@ -378,7 +320,6 @@ Follow the [ADR workflow](docs/adrs/README.md) and use the
   - `story-debug.log`: story verbose/debug trace when `llm-chat story --verbose` is used
   - `story-context-window-*.md`: story request context snapshots in verbose mode
   - `story-token-budget-*.md`: story context-window budget diagnostics in verbose mode
-  - `memories.db` (auto-created): memory database with FTS5 index
 
 ## License
 
