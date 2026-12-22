@@ -10,13 +10,6 @@ from typing import Any, TypedDict, cast
 
 from llm_chat.errors import ChatCliError
 
-DEFAULT_STORY_SYSTEM_PROMPT = """You are a creative fiction writer.
-
-Write complete, coherent standalone stories. Use vivid prose, respect all supplied facts,
-and do not ask the user follow-up questions. The story should have a beginning, middle,
-and ending unless the requested format explicitly says otherwise.
-"""
-
 REQUIRED_GENERATION_KEYS = (
     "temperature",
     "top_p",
@@ -47,15 +40,6 @@ class RoleplayAssets:
         if match:
             return match.group(1).strip()
         return "Character"
-
-
-@dataclass(frozen=True)
-class StoryAssets:
-    """One-shot story-generation assets."""
-
-    system_prompt: str
-    setting: str
-    facts: str
 
 
 @dataclass(frozen=True)
@@ -95,24 +79,6 @@ def load_roleplay_assets(system_prompt_path: Path, character_profile_path: Path)
     return RoleplayAssets(
         system_prompt=read_required_text(system_prompt_path),
         character_profile=read_required_text(character_profile_path),
-    )
-
-
-def load_story_assets(
-    setting_path: Path,
-    facts_path: Path,
-    system_prompt_path: Path | None = None,
-) -> StoryAssets:
-    """Load one-shot story-generation assets from files."""
-    system_prompt = (
-        read_required_text(system_prompt_path)
-        if system_prompt_path is not None
-        else DEFAULT_STORY_SYSTEM_PROMPT
-    )
-    return StoryAssets(
-        system_prompt=system_prompt,
-        setting=read_required_text(setting_path),
-        facts=read_required_text(facts_path),
     )
 
 

@@ -8,7 +8,7 @@ The client counts the prompt as rendered by the server's active chat template,
 including message formatting. Calculate output room and the output grant as follows.
 
 ```text
-output room  = context limit − rendered prompt tokens − output reserve
+output room  = context limit − rendered prompt tokens
 output grant = max(0, min(requested output, output room))
 ```
 
@@ -130,43 +130,6 @@ submits a message.
 [ADR 0014](adrs/0014-background-maintenance-and-chat-status-bar.md) also describes
 speculative conversation summarization. Guided reply format fallback follows
 [ADR 0017](adrs/0017-guided-reply-format-failures-fall-back-to-direct-generation.md).
-
-## Story mode
-
-The initial prompt includes the full setting and story facts. Story mode
-computes output room by subtracting the rendered prompt's token count and the
-output reserve (`--story-reserved-tokens`) from its context limit.
-The first count supplies length guidance for the prompt. A second count with
-that guidance sets the story budget.
-
-```mermaid
-stateDiagram-v2
-    state "Budget the initial prompt" as Budget
-    state "Report a context error" as Error
-    state "Stream a story segment" as Stream
-    state "Check whether to continue" as Usage
-    state "Budget a continuation" as Recount
-    state "Finish with streamed text" as Finish
-
-    [*] --> Budget
-    Budget --> Stream: Initial output grant meets the minimum
-    Budget --> Error: Initial output grant is too small
-    Stream --> Usage
-    Usage --> Finish: Continuation criteria unmet
-    Usage --> Recount: Normal stop below usage target and another continuation allowed
-    Recount --> Stream: Output room remains
-    Recount --> Finish: No output room remains
-```
-
-Both initial counts require one token of output room by default. With
-`--story-max-tokens`, the full requested amount must fit. A normal stop
-(`stop`, `eos`, or `eos_token`) can trigger a continuation when the story is below
-the usage target from `--story-min-usage-ratio`. `--story-max-continuations` can
-limit the number of continuations. Each continuation subtracts the story's token
-count so far from the initial story budget and caps the result at the new
-request's output room. Story mode warns if it finishes below the usage target
-without a length cutoff. [ADR 0007](adrs/0007-one-shot-story-generation-uses-remaining-context.md)
-and [ADR 0009](adrs/0009-story-mode-uses-budget-aware-prompting-and-continuations.md).
 
 ## Private thinking
 
