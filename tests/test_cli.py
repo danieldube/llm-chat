@@ -67,6 +67,19 @@ class CliValidationTests(unittest.TestCase):
             self.assertEqual(run(["chat", "--thinking-max-tokens", "127", "--disable-thinking"]), 0)
             self.assertEqual(start.call_args.args[0].thinking_max_tokens, 127)
 
+    def test_unknown_arguments_fail_before_chat_starts(self) -> None:
+        for argument in ("unknown-command", "--unknown-option"):
+            with self.subTest(argument=argument):
+                with (
+                    redirect_stderr(StringIO()) as stderr,
+                    patch("llm_chat.cli._run_chat_mode") as start,
+                    self.assertRaises(SystemExit) as error,
+                ):
+                    run([argument])
+                self.assertEqual(error.exception.code, 2)
+                self.assertIn(f"unrecognized arguments: {argument}", stderr.getvalue())
+                start.assert_not_called()
+
     def test_help_describes_context_limit_and_reduction_threshold_relationship(self) -> None:
         stream = StringIO()
         with self.assertRaises(SystemExit), redirect_stdout(stream):

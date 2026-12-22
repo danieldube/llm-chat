@@ -38,7 +38,12 @@ llm-chat \
   --model bartowski/dolphin-2.9.4-llama3.1-8b-GGUF:Q4_K_M
 ```
 
-Assets are loaded from the `roleplay/` directory by default.
+Assets are loaded from the `roleplay/` directory by default. You can also use
+`llm-chat chat` to start interactive chat.
+
+If you are upgrading, `llm-chat story` and its options have been removed.
+Scripts that use them now exit with a CLI usage error. See
+[ADR 0019](docs/adrs/0019-retire-story-mode.md) for the retirement decision.
 
 ### Character Facts (Optional Memory)
 

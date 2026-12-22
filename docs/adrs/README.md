@@ -61,3 +61,4 @@ Use the [MADR template](template.md) as your writing example instead.
 * [0017 - Guided Reply Format Failures Fall Back to Direct Generation](0017-guided-reply-format-failures-fall-back-to-direct-generation.md)
 * [0018 - Bound Private Planning and Fall Back to Direct Replies](0018-bound-private-planning-and-fall-back-to-direct-replies.md) (supersedes 0011 and 0016)
 * [0019 - Retire Story Mode](0019-retire-story-mode.md) (proposed)
+* [0020 - Test CLI Rejection with Generic Arguments](0020-test-cli-rejection-with-generic-arguments.md) (proposed)
