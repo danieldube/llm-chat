@@ -1,6 +1,6 @@
 # Remove optional character fact retrieval
 
-* Status: proposed
+* Status: accepted
 
 ## Context
 
