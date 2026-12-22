@@ -30,6 +30,9 @@
 - Setup (from `README.md`):
   - `python3 -m venv .venv && source .venv/bin/activate`
   - `pip install -e .[dev]`
+- Shell commands may start without `.venv` active. Use the project's virtual environment explicitly for Python commands and development checks.
+  - Run Python directly with `.venv/bin/python`.
+  - Prepend `.venv/bin` to `PATH` when invoking Make targets, for example `PATH="$PWD/.venv/bin:$PATH" make test` from the repository root.
 - Run CLI:
   - `llm-chat --llama-cpp-path ~/projects/llama.cpp --model <hf-model-ref>`
 - Test command used by maintainers (`Makefile`):
