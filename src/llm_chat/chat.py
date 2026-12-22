@@ -35,7 +35,6 @@ from llm_chat.context import (
 )
 from llm_chat.errors import ChatCliError
 from llm_chat.history import ChatHistoryRepository, ChatLockHandle
-from llm_chat.memory import MemoryRepository
 from llm_chat.status import ChatStatusBar
 from llm_chat.thinking import ThinkingMemory, ThinkingPlanner
 from llm_chat.timing import StepTimingLogger
@@ -86,16 +85,13 @@ class _MaintenanceBatch:
 
 
 class ChatSession:
-    """Manages interactive chat session with memory support."""
+    """Manages an interactive chat session."""
 
     def __init__(
         self,
         assets: RoleplayAssets,
         generation_settings: GenerationSettings,
         client: ChatClient,
-        memory_repo: MemoryRepository | None = None,
-        memory_top_k: int = 5,
-        memory_max_tokens: int = 800,
         debug_log_path: Path | None = None,
         history_repo: ChatHistoryRepository | None = None,
         chat_id: str | None = None,
@@ -116,9 +112,6 @@ class ChatSession:
         self._assets = assets
         self._generation_settings = generation_settings
         self._client = client
-        self._memory_repo = memory_repo
-        self._memory_top_k = memory_top_k
-        self._memory_max_tokens = memory_max_tokens
         self._debug_log_path = debug_log_path
         self._history_repo = history_repo
         self._chat_id = chat_id
@@ -386,11 +379,9 @@ class ChatSession:
         return [{"role": role, "content": content} for role, content in snapshot]
 
     def _request_reply(self) -> str:
-        """Request reply from model with optional memory context."""
+        """Request a reply from the model."""
         with self._step_timing.step("request_reply.total"):
-            with self._step_timing.step("request_reply.memory_context"):
-                system_message = self._build_system_message_with_memory()
-
+            system_message = self._assets.combined_system_message
             with self._step_timing.step("request_reply.context_assembly"):
                 history_messages = self._build_request_messages(system_message)
                 used_thinking = False
@@ -470,50 +461,6 @@ class ChatSession:
                     self._print_buffered_reply(reply)
 
             return reply
-
-    def _build_system_message_with_memory(self) -> str:
-        """Build the system message with relevant character facts."""
-        system_message = self._assets.combined_system_message
-        if self._memory_repo is None:
-            self._debug("Character fact retrieval skipped: no character fact index configured")
-            return system_message
-        if not self._messages:
-            return system_message
-
-        latest_user_msg = self._latest_user_message()
-        if not latest_user_msg:
-            return system_message
-
-        self._debug(
-            f"Character fact retrieval query={latest_user_msg!r}, top_k={self._memory_top_k}"
-        )
-        memories = self._memory_repo.retrieve_memories(latest_user_msg, self._memory_top_k)
-        self._debug(f"Retrieved {len(memories)} candidate character facts")
-        for index, memory in enumerate(memories, start=1):
-            self._debug(f"Candidate[{index}]: {memory}")
-
-        if not memories:
-            self._debug("No memories matched query")
-            return system_message
-
-        memory_context, inserted, dropped = self._pack_memories_with_details(memories)
-        self._debug(
-            "Memory packing result: "
-            f"inserted={len(inserted)}, dropped={len(dropped)}, "
-            f"token_budget={self._memory_max_tokens}"
-        )
-        for index, memory in enumerate(inserted, start=1):
-            self._debug(f"Inserted[{index}]: {memory}")
-        for index, memory in enumerate(dropped, start=1):
-            self._debug(f"Dropped[{index}]: {memory}")
-        return f"{system_message}\n\n{memory_context}" if memory_context else system_message
-
-    def _latest_user_message(self) -> str:
-        """Return content of the latest user-authored message."""
-        return next(
-            (msg["content"] for msg in reversed(self._messages) if msg["role"] == "user"),
-            "",
-        )
 
     def _build_generation_payload(
         self,
@@ -1750,37 +1697,6 @@ class ChatSession:
     def _last_stream_finish_reason(self) -> str | None:
         """Read finish reason metadata from clients that expose it."""
         return self._completion_engine.last_stream_finish_reason()
-
-    def _pack_memories(self, memories: list[str]) -> str:
-        """Pack retrieved character facts using an estimated token budget."""
-        context, _inserted, _dropped = self._pack_memories_with_details(memories)
-        return context
-
-    def _pack_memories_with_details(self, memories: list[str]) -> tuple[str, list[str], list[str]]:
-        """Pack memories and return inserted/dropped decisions for debug traces."""
-        if not memories:
-            return "", [], []
-
-        available_tokens = self._memory_max_tokens
-
-        packed_lines = ["Relevant memories:"]
-        current_tokens = self._token_counter.count_text_tokens("Relevant memories:")
-        inserted: list[str] = []
-        dropped: list[str] = []
-
-        for index, memory in enumerate(memories):
-            memory_tokens = self._token_counter.count_text_tokens(memory)
-            if current_tokens + memory_tokens > available_tokens:
-                dropped.extend(memories[index:])
-                break
-            packed_lines.append(f"  - {memory}")
-            current_tokens += memory_tokens
-            inserted.append(memory)
-
-        if len(packed_lines) == 1:
-            return "", inserted, dropped  # No memories fit in budget
-
-        return "\n".join(packed_lines), inserted, dropped
 
     def _debug(self, message: str) -> None:
         """Append a debug line to the configured chat debug log."""

@@ -95,121 +95,43 @@ class CliValidationTests(unittest.TestCase):
             output,
         )
 
-    def test_run_does_not_load_character_facts_when_disabled(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            root = Path(tmp_dir)
-            system_prompt = root / "system_prompt.txt"
-            profile = root / "character_profile.txt"
-            generation = root / "generation_params.json"
-            memories = root / "memories.md"
-            history_dir = root / "chats"
+    def test_default_chat_options(self) -> None:
+        args = parse_args([])
+        self.assertEqual(args.chat_debug_log_file, Path("generated/chat-debug.log"))
+        self.assertEqual(args.chat_history_dir, Path("generated/chats"))
+        self.assertEqual(args.chat_id, "latest")
+        self.assertIsNone(args.context_max_tokens)
+        self.assertEqual(args.context_keep_recent_messages, 8)
 
-            system_prompt.write_text("You are helpful", encoding="utf-8")
-            profile.write_text("Name: Alice\nRole: Assistant", encoding="utf-8")
-            memories.write_text("- Alice loves tea", encoding="utf-8")
-            generation.write_text(
-                json.dumps(
-                    {
-                        "temperature": 0.8,
-                        "top_p": 0.9,
-                        "min_p": 0.05,
-                        "repeat_penalty": 1.1,
-                        "presence_penalty": 0.0,
-                        "frequency_penalty": 0.0,
-                        "max_tokens": 128,
-                    }
-                ),
-                encoding="utf-8",
-            )
+    def test_context_options_arguments(self) -> None:
+        args = parse_args(
+            [
+                "--context-max-tokens",
+                "2048",
+                "--context-keep-recent-messages",
+                "6",
+            ]
+        )
+        self.assertEqual(args.context_max_tokens, 2048)
+        self.assertEqual(args.context_keep_recent_messages, 6)
 
-            with (
-                patch(
-                    "llm_chat.cli.SharedLlamaServerGuard.ensure_server_running",
-                    side_effect=ChatCliError("startup failed for test"),
-                ),
-                patch("llm_chat.cli.parse_memory_markdown") as parse_memories,
-                self.assertRaises(ChatCliError),
-            ):
-                run(
-                    [
-                        "--llama-cpp-path",
-                        str(root / "missing-llama-cpp"),
-                        "--system-prompt",
-                        str(system_prompt),
-                        "--character-profile",
-                        str(profile),
-                        "--generation-params",
-                        str(generation),
-                        "--memories",
-                        str(memories),
-                        "--chat-history-dir",
-                        str(history_dir),
-                        "--chat-id",
-                        "new",
-                    ]
-                )
+    def test_chat_debug_log_file_argument(self) -> None:
+        args = parse_args(["--chat-debug-log-file", "/tmp/custom-chat-debug.log"])
+        self.assertEqual(args.chat_debug_log_file, Path("/tmp/custom-chat-debug.log"))
 
-            parse_memories.assert_not_called()
-
-    def test_run_loads_character_facts_when_enabled(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            root = Path(tmp_dir)
-            system_prompt = root / "system_prompt.txt"
-            profile = root / "character_profile.txt"
-            generation = root / "generation_params.json"
-            memories = root / "memories.md"
-            history_dir = root / "chats"
-            memory_db = root / "memories.db"
-
-            system_prompt.write_text("You are helpful", encoding="utf-8")
-            profile.write_text("Name: Alice\nRole: Assistant", encoding="utf-8")
-            memories.write_text("- Alice loves tea", encoding="utf-8")
-            generation.write_text(
-                json.dumps(
-                    {
-                        "temperature": 0.8,
-                        "top_p": 0.9,
-                        "min_p": 0.05,
-                        "repeat_penalty": 1.1,
-                        "presence_penalty": 0.0,
-                        "frequency_penalty": 0.0,
-                        "max_tokens": 128,
-                    }
-                ),
-                encoding="utf-8",
-            )
-
-            with (
-                patch(
-                    "llm_chat.cli.SharedLlamaServerGuard.ensure_server_running",
-                    side_effect=ChatCliError("startup failed for test"),
-                ),
-                patch("llm_chat.cli.parse_memory_markdown", return_value=[]) as parse_memories,
-                self.assertRaises(ChatCliError),
-            ):
-                run(
-                    [
-                        "--llama-cpp-path",
-                        str(root / "missing-llama-cpp"),
-                        "--system-prompt",
-                        str(system_prompt),
-                        "--character-profile",
-                        str(profile),
-                        "--generation-params",
-                        str(generation),
-                        "--enable-memory",
-                        "--memories",
-                        str(memories),
-                        "--memory-db-path",
-                        str(memory_db),
-                        "--chat-history-dir",
-                        str(history_dir),
-                        "--chat-id",
-                        "new",
-                    ]
-                )
-
-            parse_memories.assert_called_once()
+    def test_chat_history_options(self) -> None:
+        args = parse_args(
+            [
+                "--chat-history-dir",
+                "/tmp/chats",
+                "--chat-id",
+                "session-1",
+                "--list-chats",
+            ]
+        )
+        self.assertEqual(args.chat_history_dir, Path("/tmp/chats"))
+        self.assertEqual(args.chat_id, "session-1")
+        self.assertTrue(args.list_chats)
 
     def test_startup_failure_releases_chat_lock(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:

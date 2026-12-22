@@ -10,13 +10,12 @@ from argparse import Namespace
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import NamedTuple, TypeVar
+from typing import NamedTuple
 
 from llm_chat.assets import GenerationSettings, RoleplayAssets, read_required_text
 from llm_chat.chat import ChatSession
 from llm_chat.errors import ChatCliError
 from llm_chat.history import ChatHistoryRepository, ChatLockHandle
-from llm_chat.memory import MemoryRecord, MemoryRepository
 from llm_chat.runtime import LlmRuntime
 from llm_chat.server import SlotReservationHandle
 from llm_chat.status import ChatStatusBar
@@ -25,17 +24,6 @@ from llm_chat.timing import StepTimingLogger
 
 BuildRuntime = Callable[..., LlmRuntime]
 SleepFn = Callable[[float], None]
-ResultT = TypeVar("ResultT")
-
-
-class _ChatBanner(NamedTuple):
-    """Values displayed when an interactive chat is ready."""
-
-    assets: RoleplayAssets
-    chat_id: str
-    runtime: LlmRuntime
-    debug_log_path: Path | None
-    memory_repo: MemoryRepository | None
 
 
 class _ChatRequest(NamedTuple):
@@ -45,7 +33,6 @@ class _ChatRequest(NamedTuple):
     context: WorkflowContext
     history_repo: ChatHistoryRepository
     chat_id: str
-    memory_repo: MemoryRepository | None
     chat_lock: ChatLockHandle
 
 
@@ -56,18 +43,15 @@ class _ChatSessionState(NamedTuple):
     assets: RoleplayAssets
     chat_id: str
     runtime: LlmRuntime
-    memory_repo: MemoryRepository | None
 
 
 @dataclass(frozen=True)
-class WorkflowDependencies:  # pylint: disable=too-many-instance-attributes
+class WorkflowDependencies:
     """Concrete dependencies injected by the CLI composition layer."""
 
     build_runtime: BuildRuntime
     chat_session_cls: type[ChatSession]
     history_repo_cls: type[ChatHistoryRepository]
-    memory_repo_cls: type[MemoryRepository]
-    parse_memory_markdown: Callable[[str], list[MemoryRecord]]
     sleep: SleepFn
 
 
@@ -94,7 +78,6 @@ class ChatModeWorkflow:  # pylint: disable=too-few-public-methods
         self, assets: RoleplayAssets, context: WorkflowContext
     ) -> int:
         args = context.args
-        memory_repo = self._load_memories(context)
 
         history_repo = self._deps.history_repo_cls(args.chat_history_dir)
         if args.list_chats:
@@ -113,7 +96,6 @@ class ChatModeWorkflow:  # pylint: disable=too-few-public-methods
                 context,
                 history_repo,
                 selected_chat_id,
-                memory_repo,
                 chat_lock,
             )
         )
@@ -140,66 +122,13 @@ class ChatModeWorkflow:  # pylint: disable=too-few-public-methods
                 thinking_slot_reservation.release()
             chat_lock.release()
 
-    def _load_memories(  # pylint: disable=too-complex,too-many-locals
-        self, context: WorkflowContext
-    ) -> MemoryRepository | None:
-        args = context.args
-        if not args.enable_memory:
-            if context.verbose:
-                context.log_step(
-                    "Character fact retrieval disabled (use --enable-memory to turn it on)"
-                )
-            return None
-        if not args.memories.exists():
-            if context.verbose:
-                context.log_step(f"No character facts file found at {args.memories} (optional)")
-            return None
-        with context.step_timing.step("startup.load_memories"):
-            context.log_step(f"Loading character facts from {args.memories}")
-            content = self._memory_operation(
-                args.memories, lambda: args.memories.read_text(encoding="utf-8")
-            )
-            records = self._memory_operation(
-                args.memories, lambda: self._deps.parse_memory_markdown(content)
-            )
-            repository = self._memory_operation(
-                args.memories,
-                lambda: self._deps.memory_repo_cls(args.memory_db_path, verbose=context.verbose),
-            )
-            self._memory_operation(args.memories, repository.initialize)
-            added_count = self._memory_operation(
-                args.memories, lambda: repository.insert_new_memories(records)
-            )
-            context.log_step(
-                f"Character fact index ready with {added_count} new facts added "
-                f"({len(records)} total in file)"
-            )
-            return repository
-
-    @staticmethod
-    def _memory_operation(path: Path, operation: Callable[[], ResultT]) -> ResultT:
-        try:
-            return operation()
-        except ChatCliError:
-            raise
-        except Exception as error:
-            raise ChatCliError(
-                f"Failed to load character facts from {path}: {error}",
-                hints=[
-                    f"Check that {path} is readable",
-                    "Ensure the file is valid UTF-8 encoded text",
-                    "Try checking the file for special character encoding issues",
-                ],
-            ) from error
-
-    def _prepare_chat(  # pylint: disable=too-many-locals,too-many-statements
+    def _prepare_chat(  # pylint: disable=too-many-locals
         self, request: _ChatRequest
     ) -> _ChatSessionState:
         assets = request.assets
         context = request.context
         history_repo = request.history_repo
         chat_id = request.chat_id
-        memory_repo = request.memory_repo
         chat_lock = request.chat_lock
         args = context.args
         with context.step_timing.step("startup.load_chat_history"):
@@ -236,16 +165,11 @@ class ChatModeWorkflow:  # pylint: disable=too-few-public-methods
                 status=status_bar.update,
             )
         if context.verbose and context.debug_log_path is not None:
-            context.log_step(
-                f"Writing chat and character fact debug trace to {context.debug_log_path}"
-            )
+            context.log_step(f"Writing chat debug trace to {context.debug_log_path}")
         session = self._deps.chat_session_cls(
             assets,
             context.generation_settings,
             runtime.client,
-            memory_repo=memory_repo,
-            memory_top_k=args.memory_top_k,
-            memory_max_tokens=args.memory_max_tokens,
             debug_log_path=context.debug_log_path,
             history_repo=history_repo,
             chat_id=chat_id,
@@ -265,18 +189,10 @@ class ChatModeWorkflow:  # pylint: disable=too-few-public-methods
             initial_strategy_summary=chat_state.strategy_summary,
             status_bar=status_bar,
         )
-        return _ChatSessionState(session, assets, chat_id, runtime, memory_repo)
+        return _ChatSessionState(session, assets, chat_id, runtime)
 
     def _run_chat_session(self, state: _ChatSessionState, context: WorkflowContext) -> None:
-        self._print_chat_startup_banner(
-            _ChatBanner(
-                state.assets,
-                state.chat_id,
-                state.runtime,
-                context.debug_log_path,
-                state.memory_repo,
-            )
-        )
+        self._print_chat_startup_banner(state, context.debug_log_path)
         self._deps.sleep(1.0)
         state.session.run()
 
@@ -324,25 +240,17 @@ class ChatModeWorkflow:  # pylint: disable=too-few-public-methods
         return 0
 
     @staticmethod
-    def _print_chat_startup_banner(banner: _ChatBanner) -> None:
-        assets = banner.assets
-        runtime = banner.runtime
+    def _print_chat_startup_banner(state: _ChatSessionState, debug_log_path: Path | None) -> None:
+        runtime = state.runtime
         print(f"llama-server ready at {runtime.server_options.base_url}")
         if runtime.server_status == "reused":
             print("server status: reused existing compatible llama-server")
         else:
             print("server status: started a new llama-server process")
         print(f"log file: {runtime.server_options.log_path}")
-        print(f"character: {assets.character_name}")
-        print(f"chat: {banner.chat_id}")
-        ChatModeWorkflow._print_chat_optional_details(banner)
-
-    @staticmethod
-    def _print_chat_optional_details(banner: _ChatBanner) -> None:
-        if banner.debug_log_path is not None:
-            print(f"chat debug log: {banner.debug_log_path}")
-        if banner.runtime.slot_id is not None:
-            print(f"slot: {banner.runtime.slot_id}")
-        if banner.memory_repo is not None:
-            memory_count = banner.memory_repo.count_memories()
-            print(f"character facts: {memory_count} loaded")
+        print(f"character: {state.assets.character_name}")
+        print(f"chat: {state.chat_id}")
+        if debug_log_path is not None:
+            print(f"chat debug log: {debug_log_path}")
+        if runtime.slot_id is not None:
+            print(f"slot: {runtime.slot_id}")

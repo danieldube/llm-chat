@@ -52,8 +52,7 @@ stateDiagram-v2
 ```
 
 - The base prompt includes the current conversation messages, including the
-  newly submitted user message, the rolling summary, and the system message
-  with any selected character facts.
+  newly submitted user message, the rolling summary, and the system message.
 - Chat triggers reduction when the base prompt exceeds the reduction threshold or
   reaches the context limit. If reduction is unnecessary or there are no older
   messages to summarize, chat checks the current messages as-is.

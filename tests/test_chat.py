@@ -1542,7 +1542,6 @@ Response: \"Busy.\""""
             trace = debug_log.read_text(encoding="utf-8")
             self.assertIn("starting with step request_reply.total", trace)
             self.assertIn("  step request_reply.total took ", trace)
-            self.assertIn("starting with step request_reply.memory_context", trace)
             self.assertIn("starting with step request_reply.context_assembly", trace)
             self.assertIn("starting with step request_reply.primary_generation", trace)
             self.assertIn("Generation timing:", trace)

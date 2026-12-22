@@ -30,7 +30,6 @@ dev = [
   "mypy>=1.11",
   "pre-commit>=3.8",
   "pylint>=4.0",
-  "pytest>=9.0",
   "ruff>=0.6",
 ]
 
@@ -93,8 +92,3 @@ disable = [
   "suppressed-message",
 ]
 enable = ["all"]
-
-[tool.pytest.ini_options]
-pythonpath = ["src"]
-addopts = "-q"
-testpaths = ["tests"]
