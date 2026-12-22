@@ -1,6 +1,6 @@
 # Retire Story Mode
 
-* Status: proposed
+* Status: accepted
 
 ## Context
 
@@ -17,8 +17,8 @@ generation policies that interactive chat does not use.
 
 ## Consequences
 
-* The former `chat` and `story` invocations produce a usage error. Scripts that
-  start interactive chat must drop the `chat` prefix.
+* The former `chat` and `story` invocations are no longer supported. Scripts
+  that start interactive chat must drop the `chat` prefix.
 * The superseded records retain the former story budgeting and streaming policies.
 
 ## Links

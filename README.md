@@ -41,8 +41,10 @@ llm-chat \
 Assets are loaded from the `roleplay/` directory by default.
 
 If you are upgrading, change `llm-chat chat <options>` to `llm-chat <options>`.
-The legacy `chat_cli.py` wrapper also takes options directly. The former `chat`
-prefix, `story` command, and story-only options now produce a CLI usage error.
+The legacy `chat_cli.py` wrapper also takes options directly. This release removes
+the `chat` prefix, the `story` command, and all story-only options.
+Use `llm-chat --help` to see the current options. The old `chat --help` and
+`story --help` invocations still exit successfully and show the same top-level help.
 See [ADR 0019](docs/adrs/0019-retire-story-mode.md) for the retirement decision.
 
 ### Character Facts (Optional Memory)

@@ -1,6 +1,6 @@
 # Test CLI Rejection with Generic Arguments
 
-* Status: proposed
+* Status: accepted
 
 ## Context
 
