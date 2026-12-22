@@ -62,17 +62,10 @@ class CliValidationTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             parse_args(["--context-reduction-threshold-ratio", "1.2"])
 
-    def test_small_thinking_override_does_not_block_story_or_disabled_chat(self) -> None:
-        for mode, extra in (
-            ("story", ["--story-system-prompt", "story/system_prompt.txt"]),
-            ("chat", ["--disable-thinking"]),
-        ):
-            with (
-                self.subTest(mode=mode),
-                patch(f"llm_chat.cli._run_{mode}_mode", return_value=0) as start,
-            ):
-                self.assertEqual(run([mode, "--thinking-max-tokens", "127", *extra]), 0)
-                self.assertEqual(start.call_args.args[0].thinking_max_tokens, 127)
+    def test_small_thinking_override_does_not_block_disabled_chat(self) -> None:
+        with patch("llm_chat.cli._run_chat_mode", return_value=0) as start:
+            self.assertEqual(run(["chat", "--thinking-max-tokens", "127", "--disable-thinking"]), 0)
+            self.assertEqual(start.call_args.args[0].thinking_max_tokens, 127)
 
     def test_help_describes_context_limit_and_reduction_threshold_relationship(self) -> None:
         stream = StringIO()

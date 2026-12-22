@@ -17,7 +17,7 @@ import traceback
 from collections.abc import Callable
 from pathlib import Path
 
-from llm_chat.assets import GenerationSettings, load_roleplay_assets, load_story_assets
+from llm_chat.assets import GenerationSettings, load_roleplay_assets
 from llm_chat.chat import ChatSession
 from llm_chat.errors import ChatCliError
 from llm_chat.history import ChatHistoryRepository
@@ -36,18 +36,11 @@ from llm_chat.server import (
     reserve_slot_for_session,
     reserve_slots_for_session,
 )
-from llm_chat.story import (
-    DEFAULT_STORY_MAX_CONTINUATIONS,
-    DEFAULT_STORY_RESERVED_TOKENS,
-    DEFAULT_STORY_TARGET_USAGE_RATIO,
-    StoryGenerator,
-)
 from llm_chat.thinking import MINIMUM_CHAT_THINKING_TOKENS
 from llm_chat.timing import StepTimingLogger
 from llm_chat.token_counter import LlamaCppTokenCounter
 from llm_chat.workflows import (
     ChatModeWorkflow,
-    StoryModeWorkflow,
     WorkflowContext,
     WorkflowDependencies,
 )
@@ -65,13 +58,8 @@ DEFAULT_SYSTEM_PROMPT_PATH = Path("roleplay/system_prompt.txt")
 DEFAULT_CHARACTER_PROFILE_PATH = Path("roleplay/character_profile.txt")
 DEFAULT_GENERATION_PARAMS_PATH = Path("roleplay/generation_params.json")
 DEFAULT_MEMORIES_PATH = Path("roleplay/memories.md")
-DEFAULT_STORY_SYSTEM_PROMPT_PATH = Path("story/system_prompt.txt")
-DEFAULT_STORY_SETTING_PATH = Path("story/setting.md")
-DEFAULT_STORY_FACTS_PATH = Path("story/facts.md")
-DEFAULT_STORY_GENERATION_PARAMS_PATH = Path("story/generation_params.json")
 DEFAULT_MEMORY_DB_PATH = Path("generated/memories.db")
 DEFAULT_CHAT_DEBUG_LOG_PATH = Path("generated/chat-debug.log")
-DEFAULT_STORY_DEBUG_LOG_PATH = Path("generated/story-debug.log")
 DEFAULT_CHAT_HISTORY_DIR = Path("generated/chats")
 DEFAULT_LOG_PATH = Path("generated/llama-server.log")
 DEFAULT_MEMORY_TOP_K = 5
@@ -121,14 +109,11 @@ def ratio_float(value: str) -> float:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse command-line arguments."""
     raw_args = list(argv) if argv is not None else sys.argv[1:]
-    mode = "chat"
-    if raw_args and raw_args[0] in {"chat", "story"}:
-        mode = raw_args.pop(0)
+    if raw_args and raw_args[0] == "chat":
+        raw_args.pop(0)
 
     parser = argparse.ArgumentParser(
-        description=(
-            "Run an interactive roleplay chat or one-shot story generation backed by llama.cpp."
-        ),
+        description="Run an interactive roleplay chat backed by llama.cpp.",
         formatter_class=CliHelpFormatter,
     )
     parser.add_argument(
@@ -201,12 +186,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--generation-params",
         type=Path,
-        default=None,
-        help=(
-            f"Path to the generation settings JSON file "
-            f"(default: {DEFAULT_GENERATION_PARAMS_PATH} for chat, "
-            f"{DEFAULT_STORY_GENERATION_PARAMS_PATH} for story)"
-        ),
+        default=DEFAULT_GENERATION_PARAMS_PATH,
+        help=f"Path to generation settings JSON (default: {DEFAULT_GENERATION_PARAMS_PATH})",
     )
     parser.add_argument(
         "--enable-memory",
@@ -330,66 +311,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Output token cap for each private thinking stage attempt, including continuations",
     )
-    parser.add_argument(
-        "--story-system-prompt",
-        type=Path,
-        default=DEFAULT_STORY_SYSTEM_PROMPT_PATH,
-        help=f"Path to the story system prompt file (default: {DEFAULT_STORY_SYSTEM_PROMPT_PATH})",
-    )
-    parser.add_argument(
-        "--setting",
-        type=Path,
-        default=DEFAULT_STORY_SETTING_PATH,
-        help=f"Story mode setting file (default: {DEFAULT_STORY_SETTING_PATH})",
-    )
-    parser.add_argument(
-        "--facts",
-        type=Path,
-        default=DEFAULT_STORY_FACTS_PATH,
-        help=f"Story facts file (default: {DEFAULT_STORY_FACTS_PATH})",
-    )
-    parser.add_argument(
-        "--story-debug-log-file",
-        type=Path,
-        default=DEFAULT_STORY_DEBUG_LOG_PATH,
-        help=f"Path to story debug log file (default: {DEFAULT_STORY_DEBUG_LOG_PATH})",
-    )
-    parser.add_argument(
-        "--story-reserved-tokens",
-        type=positive_int,
-        default=DEFAULT_STORY_RESERVED_TOKENS,
-        help=(f"Story output reserve in tokens (default: {DEFAULT_STORY_RESERVED_TOKENS})"),
-    )
-    parser.add_argument(
-        "--story-max-tokens",
-        type=positive_int,
-        default=None,
-        help="Requested story budget in tokens (must fit). Default uses all output room",
-    )
-    parser.add_argument(
-        "--story-min-usage-ratio",
-        type=ratio_float,
-        default=DEFAULT_STORY_TARGET_USAGE_RATIO,
-        help=(
-            "Story usage target as a fraction of the story budget "
-            f"(default: {DEFAULT_STORY_TARGET_USAGE_RATIO})"
-        ),
-    )
-    parser.add_argument(
-        "--story-max-continuations",
-        type=positive_int,
-        default=DEFAULT_STORY_MAX_CONTINUATIONS,
-        help=("Maximum story continuations after eligible normal stops (default: unlimited)"),
-    )
-    args = parser.parse_args(raw_args)
-    args.mode = mode
-    if args.generation_params is None:
-        args.generation_params = (
-            DEFAULT_STORY_GENERATION_PARAMS_PATH
-            if mode == "story"
-            else DEFAULT_GENERATION_PARAMS_PATH
-        )
-    return args
+    return parser.parse_args(raw_args)
 
 
 def _build_llm_runtime(
@@ -407,7 +329,7 @@ def _build_llm_runtime(
     with step_timing.step("startup.configure_server"):
         is_remote_host = args.host.startswith("http://") or args.host.startswith("https://")
         model = args.model
-        thinking_enabled = args.mode == "chat" and not args.disable_thinking
+        thinking_enabled = not args.disable_thinking
         per_slot_ctx_size = args.ctx_size if args.ctx_size is not None else DEFAULT_CTX_SIZE
         ctx_size = per_slot_ctx_size * (2 if thinking_enabled and not is_remote_host else 1)
 
@@ -519,9 +441,7 @@ def _build_llm_runtime(
             )
 
         client = ManagedServerClient(base_client, server_guard)
-        token_counter = LlamaCppTokenCounter(
-            client, enable_thinking=False if args.mode == "chat" else None
-        )
+        token_counter = LlamaCppTokenCounter(client, enable_thinking=False)
 
     slot_reservation: SlotReservationHandle | None = None
     selected_slot_id: int | None = None
@@ -570,7 +490,6 @@ def _build_llm_runtime(
         token_counter=token_counter,
         slot_id=selected_slot_id,
         slot_reservation=slot_reservation,
-        ctx_size=ctx_size,
         context_max_tokens=resolved_context_max_tokens,
         per_slot_ctx_size=per_slot_ctx_size,
         thinking_slot_id=thinking_reservation.slot_id if thinking_reservation else None,
@@ -586,51 +505,8 @@ def _build_workflow_dependencies() -> WorkflowDependencies:
         history_repo_cls=ChatHistoryRepository,
         memory_repo_cls=MemoryRepository,
         parse_memory_markdown=parse_memory_markdown,
-        story_generator_cls=StoryGenerator,
         sleep=time.sleep,
     )
-
-
-def _run_story_mode(
-    args: argparse.Namespace,
-    *,
-    verbose: bool,
-    step_timing: StepTimingLogger,
-    log_step: Callable[[str], None],
-    debug_log: Callable[[str], None],
-    debug_log_path: Path | None,
-) -> int:
-    """Run non-interactive one-shot story generation."""
-    if args.setting is None or args.facts is None:
-        raise ChatCliError(
-            "Story mode requires both --setting and --facts",
-            hints=[
-                "Provide a setting file: --setting story/setting.md",
-                "Provide a facts file: --facts story/facts.md",
-                "Use chat mode without the story subcommand for interactive character chats",
-            ],
-        )
-
-    with step_timing.step("startup.load_story_assets"):
-        log_step(f"Loading story setting from {args.setting}")
-        log_step(f"Loading story facts from {args.facts}")
-        story_assets = load_story_assets(args.setting, args.facts, args.story_system_prompt)
-
-    with step_timing.step("startup.load_generation_settings"):
-        log_step(f"Loading generation settings from {args.generation_params}")
-        generation_settings = GenerationSettings.from_json_file(args.generation_params)
-
-    workflow = StoryModeWorkflow(_build_workflow_dependencies())
-    context = WorkflowContext(
-        args=args,
-        generation_settings=generation_settings,
-        verbose=verbose,
-        step_timing=step_timing,
-        log_step=log_step,
-        debug_log=debug_log,
-        debug_log_path=debug_log_path,
-    )
-    return workflow.run(story_assets, context)
 
 
 def _run_chat_mode(
@@ -669,7 +545,7 @@ def run(argv: list[str] | None = None) -> int:
     """Run the CLI application."""
     args = parse_args(argv)
     limit = args.thinking_max_tokens
-    planning_enabled = args.mode == "chat" and not args.disable_thinking and not args.list_chats
+    planning_enabled = not args.disable_thinking and not args.list_chats
     if planning_enabled and limit is not None and limit < MINIMUM_CHAT_THINKING_TOKENS:
         raise ChatCliError(
             f"--thinking-max-tokens ({limit}) is too small for private chat planning "
@@ -680,11 +556,7 @@ def run(argv: list[str] | None = None) -> int:
             ],
         )
     verbose = args.verbose
-    debug_log_path: Path | None = None
-    if verbose:
-        debug_log_path = (
-            args.story_debug_log_file if args.mode == "story" else args.chat_debug_log_file
-        )
+    debug_log_path = args.chat_debug_log_file if verbose else None
 
     if debug_log_path is not None:
         debug_log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -703,15 +575,6 @@ def run(argv: list[str] | None = None) -> int:
         if verbose:
             debug_log(f"[*] {message}")
 
-    if args.mode == "story":
-        return _run_story_mode(
-            args,
-            verbose=verbose,
-            step_timing=step_timing,
-            log_step=log_step,
-            debug_log=debug_log,
-            debug_log_path=debug_log_path,
-        )
     return _run_chat_mode(
         args,
         verbose=verbose,
