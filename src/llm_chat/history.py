@@ -12,12 +12,13 @@ import json
 import os
 import re
 import tempfile
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO, Any
 
 from llm_chat.errors import ChatCliError
+from llm_chat.recall import RecallState
 
 
 @dataclass(frozen=True)
@@ -37,6 +38,7 @@ class ChatState:
     conversation_summary: str
     strategy_ledger: list[str] = field(default_factory=list)
     strategy_summary: str = ""
+    recall: RecallState | None = None
 
 
 @dataclass
@@ -74,6 +76,9 @@ class ChatHistoryRepository:
         """Resolve persistent storage path for one character."""
         slug = _slugify(character_name)
         return self._base_dir / slug
+
+    def recall_path(self, character_name: str, chat_id: str) -> Path:
+        return self.resolve_character_dir(character_name) / ".recall" / chat_id
 
     def create_chat(self, character_name: str) -> str:
         """Create a new empty chat and return a short numeric chat ID."""
@@ -143,6 +148,8 @@ class ChatHistoryRepository:
         conversation_summary: str = "",
         strategy_ledger: list[str] | None = None,
         strategy_summary: str = "",
+        *,
+        recall: RecallState | None = None,
     ) -> None:
         """Persist chat transcript and rolling summary to disk."""
         if not _is_valid_chat_id(chat_id):
@@ -154,7 +161,7 @@ class ChatHistoryRepository:
                 ],
             )
 
-        payload = {
+        payload: dict[str, Any] = {
             "chat_id": chat_id,
             "character_name": character_name,
             "updated_at": _utc_now_iso(),
@@ -163,6 +170,9 @@ class ChatHistoryRepository:
             "strategy_ledger": strategy_ledger or [],
             "strategy_summary": strategy_summary,
         }
+
+        if recall is not None:
+            payload["recall"] = asdict(recall)
 
         try:
             character_dir = self.resolve_character_dir(character_name)
@@ -261,7 +271,20 @@ class ChatHistoryRepository:
             conversation_summary=conversation_summary,
             strategy_ledger=strategy_ledger,
             strategy_summary=strategy_summary,
+            recall=self._load_recall_state(payload, path),
         )
+
+    @staticmethod
+    def _load_recall_state(payload: dict[str, Any], path: Path) -> RecallState | None:
+        if "recall" not in payload:
+            return None
+        try:
+            return RecallState.from_json(payload["recall"])
+        except (KeyError, ValueError) as error:
+            raise ChatCliError(
+                f"Invalid recall state in {path}",
+                hints=["Restore the saved chat from a backup or use /newchat"],
+            ) from error
 
     def list_chats(self, character_name: str) -> list[ChatSummary]:
         """List saved chats for a character, newest first."""

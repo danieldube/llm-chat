@@ -35,6 +35,25 @@ from llm_chat.context import (
 )
 from llm_chat.errors import ChatCliError
 from llm_chat.history import ChatHistoryRepository, ChatLockHandle
+from llm_chat.recall import (
+    COMMAND,
+    CONTROL_TOKENS,
+    MAX_SEARCHES,
+    OFFER_INSTRUCTION,
+    REVISE_SELECTION_INSTRUCTION,
+    SEARCH_INSTRUCTION,
+    SELECT_INSTRUCTION,
+    CommandGate,
+    RecallArchive,
+    RecallExcerpt,
+    RecallState,
+    RecallSummary,
+    answer_recall_block,
+    answer_recall_lines,
+    parse_query,
+    parse_selection,
+    turn_texts,
+)
 from llm_chat.status import ChatStatusBar
 from llm_chat.thinking import ThinkingMemory, ThinkingPlanner
 from llm_chat.timing import StepTimingLogger
@@ -66,6 +85,8 @@ _TRAILING_RULE_COMMENTARY = re.compile(
     r"checks?|validation)\b|(?:format|rule|compliance)\s+(?:checks?|verified|followed)\b)"
 )
 REPAIR_TEMPERATURE = 0.2
+PRIVATE_GUIDANCE_PREFIX = "PRIVATE RESPONSE GUIDANCE: "
+RECALL_SELECTION_REQUEST = "Recall selection"
 
 MessageSnapshot = tuple[tuple[str, str], ...]
 
@@ -108,6 +129,8 @@ class ChatSession:
         initial_strategy_ledger: list[str] | None = None,
         initial_strategy_summary: str = "",
         status_bar: ChatStatusBar | None = None,
+        recall_archive: RecallArchive | None = None,
+        initial_recall: RecallState | None = None,
     ) -> None:
         self._assets = assets
         self._generation_settings = generation_settings
@@ -117,6 +140,13 @@ class ChatSession:
         self._chat_id = chat_id
         self._chat_lock = chat_lock
         self._messages: list[dict[str, str]] = list(initial_messages or [])
+        self._recall_archive = recall_archive
+        self._recall = initial_recall
+        if recall_archive is not None and self._recall is None:
+            self._recall = RecallState.backfill(self._messages)
+        self._superseded_turn: int | None = None
+        self._recall_warning_shown = False
+        self._recall_summary: RecallSummary | None = None
         self._context_max_tokens = context_max_tokens
         self._context_keep_recent_messages = context_keep_recent_messages
         self._token_counter = token_counter or LlamaCppTokenCounter(
@@ -157,6 +187,8 @@ class ChatSession:
         needs_full_render = True
         try:
             self.validate_startup_context_budget()
+            if self._recall_archive is not None:
+                self._persist_history()
             while True:
                 if needs_full_render:
                     self._render()
@@ -197,6 +229,8 @@ class ChatSession:
                 if user_input == "/reset":
                     self._discard_background_maintenance()
                     self._messages.clear()
+                    if self._recall is not None:
+                        self._recall.reset()
                     self._conversation_summary = ""
                     self._strategy_ledger = []
                     self._strategy_summary = ""
@@ -248,6 +282,8 @@ class ChatSession:
                     print(error.format_for_display(prefix="Turn rejected. "), file=sys.stderr)
                     continue
                 self._messages.append({"role": "assistant", "content": assistant_reply})
+                if self._recall is not None:
+                    self._recall.record(user_input, assistant_reply)
                 if self._last_strategy:
                     self._strategy_ledger.append(self._last_strategy)
                 self._persist_history()
@@ -379,20 +415,58 @@ class ChatSession:
         return [{"role": role, "content": content} for role, content in snapshot]
 
     def _request_reply(self) -> str:
-        """Request a reply from the model."""
+        """Request a reply and report its recall activity in verbose mode."""
+        debug_log_path = self._debug_log_path
+        recall = self._recall
+        if not self._verbose or debug_log_path is None:
+            return self._generate_reply()
+        if self._history_repo is None or self._chat_id is None or recall is None:
+            return self._generate_reply()
+        summary = RecallSummary(
+            turn_id=self._superseded_turn or recall.position + 1,
+            character=self._assets.character_name,
+            chat_id=self._chat_id,
+            generation=recall.generation,
+        )
+        self._recall_summary = summary
+        try:
+            return self._generate_reply()
+        finally:
+            self._recall_summary = None
+            summary.write(debug_log_path.parent)
+
+    def _recall_unavailable(self) -> str | None:
+        if self._recall_archive is None or not self._recall_archive.model_ready:
+            return "the embedding model is unavailable"
+        if self._recall is None or self._recall.position <= len(self._recall.pending):
+            return "there are no indexed earlier turns"
+        return None
+
+    def _generate_reply(self) -> str:
         with self._step_timing.step("request_reply.total"):
             system_message = self._assets.combined_system_message
             with self._step_timing.step("request_reply.context_assembly"):
-                history_messages = self._build_request_messages(system_message)
+                conversation = self._build_request_messages(system_message)
+                unavailable_reason = self._recall_unavailable()
+                planned_recall: list[str] | None = None
+
+                def recall_for_strategy(response: str) -> list[str] | None:
+                    nonlocal planned_recall
+                    planned_recall = self._resolve_strategy_recall(
+                        system_message, conversation, response
+                    )
+                    return planned_recall
+
                 used_thinking = False
                 self._last_strategy = ""
                 if self._thinking_planner is not None:
                     try:
                         result = self._thinking_planner.plan(
                             system_message=system_message,
-                            messages=history_messages,
+                            messages=conversation,
                             strategy_ledger=self._strategy_ledger,
                             strategy_summary=self._strategy_summary,
+                            recall=recall_for_strategy if unavailable_reason is None else None,
                         )
                     except ChatCliError as error:
                         # Planning is an optional quality enhancement. A malformed
@@ -407,14 +481,44 @@ class ChatSession:
                     finally:
                         self._status_bar.clear("Thinking")
                 history_messages, payload = self._build_generation_payload(
-                    system_message, history_messages
+                    system_message, conversation
                 )
+                if planned_recall:
+                    history_messages, payload = self._recall_answer_prompt(
+                        system_message, history_messages, payload, planned_recall
+                    )
+                    if used_thinking and history_messages[-1] != answer_recall_block(
+                        planned_recall
+                    ):
+                        used_thinking = False
+                        self._last_strategy = ""
+                        history_messages, payload = self._build_generation_payload(
+                            system_message, conversation, include_private_guidance=False
+                        )
+                        history_messages, payload = self._recall_answer_prompt(
+                            system_message, history_messages, payload, planned_recall
+                        )
 
             buffered_reply = used_thinking
             reply = ""
             try:
                 with self._step_timing.step("request_reply.primary_generation"):
-                    reply, finish_reason = self._stream_reply(payload, render=not buffered_reply)
+                    if unavailable_reason is None and not used_thinking and planned_recall is None:
+                        history_messages, reply, finish_reason = self._reply_with_recall(
+                            system_message, history_messages, payload, render=not buffered_reply
+                        )
+                    elif planned_recall is not None:
+                        reply, finish_reason = self._stream_recall_answer(
+                            payload, render=not buffered_reply
+                        )
+                    else:
+                        if self._recall_summary is not None and unavailable_reason is not None:
+                            self._recall_summary.instruction_status = (
+                                f"Not sent ({unavailable_reason})"
+                            )
+                        reply, finish_reason = self._stream_reply(
+                            payload, render=not buffered_reply
+                        )
                 reply, finish_reason = self._continue_reply_if_needed(
                     system_message=system_message,
                     history_messages=history_messages,
@@ -448,6 +552,15 @@ class ChatSession:
                         self._request_messages_with_summary(self._messages),
                         include_private_guidance=False,
                     )
+                    recall = [
+                        line
+                        for message in history_messages
+                        for line in answer_recall_lines(message["role"], message["content"])
+                    ]
+                    if recall:
+                        direct_history, direct_payload = self._recall_answer_prompt(
+                            system_message, direct_history, direct_payload, recall
+                        )
                     reply, finish_reason = self._stream_reply(direct_payload, render=True)
                     reply, _ = self._continue_reply_if_needed(
                         system_message=system_message,
@@ -461,6 +574,209 @@ class ChatSession:
                     self._print_buffered_reply(reply)
 
             return reply
+
+    def _recall_payload(
+        self, system: str, history: list[dict[str, str]], *, max_tokens: int | None = None
+    ) -> dict[str, object]:
+        prompt = self._completion_prompt([{"role": "system", "content": system}, *history])
+        return self._completion_engine.build_payload(prompt, max_tokens=max_tokens)
+
+    def _recall_answer_prompt(
+        self,
+        system: str,
+        history: list[dict[str, str]],
+        base: dict[str, object],
+        recall: list[str],
+    ) -> tuple[list[dict[str, str]], dict[str, object]]:
+        for size in range(len(recall), 0, -1):
+            evidence = [*history, answer_recall_block(recall[:size])]
+            trial = self._recall_payload(system, evidence)
+            if self._completion_capacity(trial).output_tokens >= self._recall_reply_reserve(base):
+                return evidence, trial
+        return history, base
+
+    def _resolve_strategy_recall(
+        self, system: str, history: list[dict[str, str]], response: str
+    ) -> list[str] | None:
+        summary = self._recall_summary
+        if summary is not None:
+            summary.instruction_status = "Sent (private strategy)"
+        command = response.lstrip().partition("\n")[0]
+        if not command.startswith(COMMAND):
+            return None
+        if summary is not None:
+            summary.commands.append(("Strategy search command", command))
+        return self._select_recalls(
+            f"{system}\n\n{SEARCH_INSTRUCTION}",
+            history,
+            parse_query(command),
+            self._recall_reply_reserve(self._recall_payload(system, history)),
+            answer_system=system,
+        )
+
+    @staticmethod
+    def _recall_reply_reserve(payload: dict[str, object]) -> int:
+        return min(64, cast(int, payload["max_tokens"]))
+
+    def _reply_with_recall(
+        self, system: str, history: list[dict[str, str]], base: dict[str, object], *, render: bool
+    ) -> tuple[list[dict[str, str]], str, str | None]:
+        recall_system = f"{system}\n\n{SEARCH_INSTRUCTION}"
+        offer = [*history, {"role": "system", "content": OFFER_INSTRUCTION}]
+        payload = self._recall_payload(recall_system, offer)
+        reserve = self._recall_reply_reserve(base)
+        try:
+            capacity = self._completion_capacity(payload)
+        except ChatCliError as error:
+            self._debug(f"Recall prompt could not be rendered: {error.message}")
+            capacity = None
+        if capacity is None or capacity.output_tokens < reserve:
+            if self._recall_summary is not None:
+                reason = (
+                    "the template rejected the prompt" if capacity is None else "context budget"
+                )
+                self._recall_summary.instruction_status = f"Not sent ({reason})"
+            reply, finish = self._stream_reply(base, render=render)
+            return history, reply, finish
+
+        if self._recall_summary is not None:
+            self._recall_summary.instruction_status = "Sent"
+        gate = CommandGate()
+        reply, finish = self._stream_reply(
+            payload,
+            render=render,
+            request_name="Recall offer",
+            capacity=capacity,
+            command_gate=gate,
+        )
+        if gate.command is not True:
+            return history, reply, finish
+
+        query = parse_query(reply)
+        kept = self._select_recalls(recall_system, history, query, reserve, answer_system=system)
+        final_history, final_payload = self._recall_answer_prompt(system, history, base, kept)
+        reply, finish = self._stream_recall_answer(final_payload, render=render)
+        return final_history, reply, finish
+
+    def _stream_recall_answer(
+        self, payload: dict[str, object], *, render: bool
+    ) -> tuple[str, str | None]:
+        gate = CommandGate()
+        reply, finish = self._stream_reply(
+            payload, render=render, request_name="Recall answer", command_gate=gate
+        )
+        if gate.command is True:
+            raise ChatCliError(
+                "The model returned a recall command when an answer was required",
+                hints=[
+                    "Retry the turn",
+                    "Use a model and chat template that follow recall instructions",
+                ],
+            )
+        return reply, finish
+
+    def _select_recalls(
+        self,
+        system: str,
+        prefix: list[dict[str, str]],
+        query: str | None,
+        reserve: int,
+        *,
+        answer_system: str,
+    ) -> list[str]:
+        kept: dict[int, dict[str, str]] = {}
+        retained = set(turn_texts(prefix))
+        searched: set[str] = set()
+        seen: set[int] = set()
+        if self._superseded_turn is not None:
+            seen.add(self._superseded_turn)
+        for _ in range(MAX_SEARCHES):
+            if query is None:
+                break
+            key = " ".join(query.casefold().split())
+            if key in searched:
+                break
+            searched.add(key)
+            candidates = self._find_recalls(query, seen, retained)
+            if self._recall_summary is not None:
+                self._recall_summary.searches.append((query, candidates))
+            possible: dict[int, RecallExcerpt] = {}
+            instruction = SELECT_INSTRUCTION
+            if kept:
+                instruction += f" {REVISE_SELECTION_INSTRUCTION}"
+            control = {"role": "user", "content": instruction}
+            for candidate in candidates:
+                messages = [
+                    *prefix,
+                    *kept.values(),
+                    *(item.message(candidate=True) for item in possible.values()),
+                    candidate.message(candidate=True),
+                    control,
+                ]
+                trial = self._recall_payload(system, messages, max_tokens=CONTROL_TOKENS)
+                if self._completion_capacity(trial).output_tokens >= CONTROL_TOKENS:
+                    possible[candidate.position] = candidate
+            if not possible:
+                if not kept:
+                    break
+                control["content"] += ' There are no new candidates. Return "keep": [].'
+            seen.update(possible)
+            selection_history = [
+                *prefix,
+                *kept.values(),
+                *(item.message(candidate=True) for item in possible.values()),
+                control,
+            ]
+            selection_payload = self._recall_payload(
+                system, selection_history, max_tokens=CONTROL_TOKENS
+            )
+            if (
+                not possible
+                and self._completion_capacity(selection_payload).output_tokens < CONTROL_TOKENS
+            ):
+                break
+            selection_payload["temperature"] = 0.0
+            try:
+                text, finish = self._stream_reply(
+                    selection_payload, render=False, request_name=RECALL_SELECTION_REQUEST
+                )
+            except ChatCliError as error:
+                self._debug(f"Recall selection failed: {error.message}")
+                break
+            selected = (
+                parse_selection(text, possible.keys(), kept.keys()) if finish != "length" else None
+            )
+            if selected is None:
+                self._debug("Recall selection did not match the candidate IDs or format")
+                break
+            query = selected.query
+            self._debug(f"Recall selected turn IDs: {selected.keep}; withdrawn: {selected.drop}")
+            for turn_id in selected.drop:
+                del kept[turn_id]
+            if self._recall_summary is not None:
+                self._recall_summary.withdrawn.extend(selected.drop)
+            for turn_id in selected.keep:
+                message = possible[turn_id].message()
+                lines = [item["content"] for item in kept.values()]
+                lines.append(message["content"])
+                trial = self._recall_payload(answer_system, [*prefix, answer_recall_block(lines)])
+                if self._completion_capacity(trial).output_tokens >= reserve:
+                    kept[turn_id] = message
+        return [message["content"] for message in kept.values()]
+
+    def _find_recalls(
+        self, query: str, seen: set[int], retained: set[tuple[str, str]]
+    ) -> list[RecallExcerpt]:
+        if self._recall_archive is None or self._recall is None:
+            return []
+        if self._history_repo is None or self._chat_id is None:
+            return []
+        path = self._history_repo.recall_path(self._assets.character_name, self._chat_id)
+        try:
+            return self._recall_archive.search(path, self._recall, query, seen, retained=retained)
+        except Exception as error:  # pylint: disable=broad-exception-caught
+            self._debug(f"Recall search failed: {error}")
+            return []
 
     def _build_generation_payload(
         self,
@@ -478,11 +794,10 @@ class ChatSession:
         if include_private_guidance and self._last_strategy:
             history_messages = [
                 *history_messages,
-                {"role": "system", "content": f"PRIVATE RESPONSE GUIDANCE: {self._last_strategy}"},
+                {"role": "system", "content": PRIVATE_GUIDANCE_PREFIX + self._last_strategy},
             ]
         full_prompt_messages = [{"role": "system", "content": system_message}, *history_messages]
-        self._print_request_context(full_prompt_messages)
-        self._debug_request_history(full_prompt_messages, history_messages)
+        self._debug_request_history(history_messages)
         payload = self._completion_engine.build_payload(
             self._completion_prompt(full_prompt_messages)
         )
@@ -492,19 +807,10 @@ class ChatSession:
     def _completion_prompt(messages: list[dict[str, str]]) -> CompletionPrompt:
         return CompletionPrompt.from_messages(messages, enable_thinking=False)
 
-    def _debug_request_history(
-        self,
-        full_prompt_messages: list[dict[str, str]],
-        history_messages: list[dict[str, str]],
-    ) -> None:
-        """Write request token/cost diagnostics to debug log."""
+    def _debug_request_history(self, history_messages: list[dict[str, str]]) -> None:
+        """Write base conversation token estimates to the debug log."""
         if self._debug_log_path is None:
             return
-        if self._verbose:
-            prompt_tokens = self._token_counter.count_completion_tokens(
-                self._completion_prompt(full_prompt_messages)
-            )
-            self._log_token_count(prompt_tokens, full_prompt_messages)
         raw_history_tokens = self._messages_token_cost(self._messages)
         sent_history_tokens = self._messages_token_cost(history_messages)
         compression_ratio = (
@@ -642,6 +948,23 @@ class ChatSession:
                 if self._context_max_tokens is not None
                 else None
             )
+            if capacity is not None and not capacity.admitted:
+                for index, message in enumerate(history_messages):
+                    lines = answer_recall_lines(message["role"], message["content"])
+                    if not lines:
+                        continue
+                    while lines and not capacity.admitted:
+                        lines.pop()
+                        history_messages[index : index + 1] = (
+                            [answer_recall_block(lines)] if lines else []
+                        )
+                        continuation_payload = self._build_continuation_payload(
+                            system_message=system_message,
+                            history_messages=history_messages,
+                            reply_so_far=reply,
+                        )
+                        capacity = self._completion_capacity(continuation_payload)
+                    break
             if capacity is not None and not capacity.admitted:
                 # The rolling summary and live turns precede any guidance or repair prompt.
                 request_suffix = history_messages[1 + len(self._messages) :]
@@ -1441,15 +1764,25 @@ class ChatSession:
         render: bool = True,
         request_name: str = "Chat completion",
         capacity: CompletionCapacity | None = None,
+        command_gate: CommandGate | None = None,
     ) -> tuple[str, str | None]:
         """Stream assistant text and return reply plus finish reason metadata."""
+        if self._debug_log_path is not None and capacity is None:
+            capacity = self._completion_capacity(payload)
         payload = self._bound_completion_payload(
             payload, request_name=request_name, capacity=capacity
         )
+        if self._debug_log_path is not None and capacity is not None:
+            messages = [
+                {"role": role, "content": content}
+                for role, content in CompletionPrompt.from_request_fields(payload).messages
+            ]
+            self._print_request_context(messages, request_name=request_name)
+            self._log_token_count(capacity.prompt_tokens, messages)
         speaker = self._assets.character_name
         chunks: list[str] = []
         chunk_count = 0
-        started_output = self._start_output(speaker, render=render)
+        started_output = self._start_output(speaker, render=render and command_gate is None)
         stream_started_at = time.perf_counter()
         first_chunk_at: float | None = None
         used_fallback = False
@@ -1467,6 +1800,7 @@ class ChatSession:
                 speaker=speaker,
                 started_output=started_output,
                 render=render,
+                command_gate=command_gate,
             )
         except ChatCliError:
             self._status_bar.clear("Reply")
@@ -1490,6 +1824,7 @@ class ChatSession:
                 used_fallback=used_fallback,
                 fallback_seconds=fallback_seconds,
             )
+            self._record_recall_completion(payload, request_name, command_gate, reply)
             return reply, finish_reason
 
         if streamed_delta_count > 0:
@@ -1508,10 +1843,13 @@ class ChatSession:
         reply, finish_reason, fallback_seconds = self._fallback_non_stream_reply(payload)
 
         if reply:
+            visible = reply
+            if command_gate is not None:
+                visible = command_gate.feed(reply) + command_gate.finish()
             if started_output and render:
-                print(reply)
-            elif render:
-                print(f"{speaker}> {reply}")
+                print(visible)
+            elif render and visible:
+                print(f"{speaker}> {visible}")
             self._log_generation_timing(
                 reply=reply,
                 stream_started_at=stream_started_at,
@@ -1521,6 +1859,7 @@ class ChatSession:
                 used_fallback=used_fallback,
                 fallback_seconds=fallback_seconds,
             )
+            self._record_recall_completion(payload, request_name, command_gate, reply)
             return reply, finish_reason
 
         self._debug(f"Non-stream reply returned no visible text (finish_reason={finish_reason})")
@@ -1531,6 +1870,37 @@ class ChatSession:
                 "Check generation_params.json for overly restrictive values",
                 "See logs: generated/llama-server.log",
             ],
+        )
+
+    def _record_recall_completion(
+        self,
+        payload: dict[str, object],
+        request_name: str,
+        command_gate: CommandGate | None,
+        reply: str,
+    ) -> None:
+        summary = self._recall_summary
+        if summary is None:
+            return
+        if request_name == RECALL_SELECTION_REQUEST:
+            summary.commands.append(("Selection", reply.strip()))
+            return
+        if command_gate is not None and command_gate.command:
+            summary.commands.append(("Search command", reply.lstrip().partition("\n")[0]))
+            return
+        recalled = {
+            excerpt.message()["content"]: excerpt
+            for _, results in summary.searches
+            for excerpt in results
+        }
+        messages = CompletionPrompt.from_request_fields(payload).messages
+        summary.answer_contexts.append(
+            [
+                recalled[line]
+                for role, content in messages
+                for line in answer_recall_lines(role, content)
+                if line in recalled
+            ]
         )
 
     def _start_output(self, speaker: str, *, render: bool) -> bool:
@@ -1548,51 +1918,44 @@ class ChatSession:
         speaker: str,
         started_output: bool,
         render: bool,
+        command_gate: CommandGate | None = None,
     ) -> tuple[list[str], int, bool, float | None, int]:
-        """Consume streaming deltas and track first-token timing metadata."""
         chunks: list[str] = []
-        chunk_count = 0
         streamed_delta_count = 0
         first_chunk_at: float | None = None
         pending_delta = ""
+
+        def display(text: str) -> None:
+            nonlocal started_output
+            if not render or not text:
+                return
+            if not started_output:
+                self._status_bar.clear("Reply")
+                print(f"{speaker}> ", end="", flush=True)
+                started_output = True
+            print(text, end="", flush=True)
+
+        def collect(delta: str) -> None:
+            nonlocal first_chunk_at
+            if delta:
+                if first_chunk_at is None:
+                    first_chunk_at = time.perf_counter()
+                chunks.append(delta)
+                display(delta if command_gate is None else command_gate.feed(delta))
+
         for delta in self._client.post_json_stream("/v1/chat/completions", payload):
             streamed_delta_count += 1
             delta, pending_delta, stop_seen = self._completion_engine.consume_stop_filtered_delta(
                 pending=pending_delta,
                 delta=delta,
             )
-            if stop_seen and not delta:
-                break
-            if not delta:
-                continue
-            now = time.perf_counter()
-            if first_chunk_at is None:
-                first_chunk_at = now
-            if not started_output and render:
-                self._status_bar.clear("Reply")
-                print(f"{speaker}> ", end="", flush=True)
-                started_output = True
-            if render:
-                print(delta, end="", flush=True)
-            chunks.append(delta)
-            chunk_count += 1
+            collect(delta)
             if stop_seen:
                 break
-
-        if pending_delta:
-            now = time.perf_counter()
-            if first_chunk_at is None:
-                first_chunk_at = now
-            if not started_output and render:
-                self._status_bar.clear("Reply")
-                print(f"{speaker}> ", end="", flush=True)
-                started_output = True
-            if render:
-                print(pending_delta, end="", flush=True)
-            chunks.append(pending_delta)
-            chunk_count += 1
-
-        return chunks, chunk_count, started_output, first_chunk_at, streamed_delta_count
+        collect(pending_delta)
+        if command_gate is not None:
+            display(command_gate.finish())
+        return chunks, len(chunks), started_output, first_chunk_at, streamed_delta_count
 
     def _strip_trailing_stop_sequences(self, text: str) -> str:
         """Remove leaked trailing stop tokens from completed non-stream or buffered text."""
@@ -1662,7 +2025,9 @@ class ChatSession:
             f"fallback_request_s={fallback_value}"
         )
 
-    def _print_request_context(self, full_prompt_messages: list[dict[str, str]]) -> None:
+    def _print_request_context(
+        self, full_prompt_messages: list[dict[str, str]], *, request_name: str
+    ) -> None:
         """Write full request context to a dedicated markdown file when debug logging is enabled."""
         if self._debug_log_path is None:
             return
@@ -1677,6 +2042,8 @@ class ChatSession:
             f"# Context Window {self._context_snapshot_index:04d}",
             "",
             "Endpoint: `/v1/chat/completions`",
+            "",
+            f"Request: {request_name}",
             "",
         ]
         for index, message in enumerate(full_prompt_messages, start=1):
@@ -1733,6 +2100,11 @@ class ChatSession:
             return
 
         previous_reply = self._messages.pop()
+        recall = self._recall
+        user = recall.last_user if recall is not None else ""
+        if self._messages and self._messages[-1].get("role") == "user":
+            user = self._messages[-1]["content"]
+        self._superseded_turn = recall.position if recall is not None else None
         prior_ledger, prior_summary = list(self._strategy_ledger), self._strategy_summary
         if self._thinking_planner is not None and self._strategy_ledger:
             self._strategy_ledger.pop()
@@ -1745,6 +2117,10 @@ class ChatSession:
             self._messages.append(previous_reply)
             self._strategy_ledger, self._strategy_summary = prior_ledger, prior_summary
             raise
+        finally:
+            self._superseded_turn = None
+        if recall is not None and user:
+            recall.record(user, assistant_reply, regenerate=True)
         self._messages.append({"role": "assistant", "content": assistant_reply})
         if self._last_strategy:
             self._strategy_ledger.append(self._last_strategy)
@@ -1782,6 +2158,7 @@ class ChatSession:
         next_lock = self._history_repo.acquire_chat_lock(self._assets.character_name, next_chat_id)
         previous_lock = self._chat_lock
         self._chat_id = next_chat_id
+        self._recall = RecallState() if self._recall_archive is not None else None
         self._chat_lock = next_lock
         self._messages = []
         self._conversation_summary = ""
@@ -1816,18 +2193,23 @@ class ChatSession:
         self._chat_id = chat_id
         self._chat_lock = next_lock
         self._messages = state.messages
+        self._recall = state.recall
+        if self._recall_archive is not None and self._recall is None:
+            self._recall = RecallState.backfill(self._messages)
         self._conversation_summary = state.conversation_summary
         self._strategy_ledger = list(state.strategy_ledger)
         self._strategy_summary = state.strategy_summary
         if previous_lock is not None:
             previous_lock.release()
+        if self._recall_archive is not None:
+            self._persist_history()
         print(f"Switched to chat: {chat_id}")
 
     def _persist_history(self) -> None:
         """Persist current chat transcript if persistence is configured."""
         if self._history_repo is None or self._chat_id is None:
             return
-        self._history_repo.save_chat(
+        arguments = (
             self._assets.character_name,
             self._chat_id,
             self._messages,
@@ -1835,6 +2217,33 @@ class ChatSession:
             self._strategy_ledger,
             self._strategy_summary,
         )
+        state = self._recall
+        if state is None:
+            self._history_repo.save_chat(*arguments)
+            return
+        self._history_repo.save_chat(*arguments, recall=state)
+        if (
+            self._recall_archive is None
+            or not self._recall_archive.model_ready
+            or not (state.pending or state.cleanup)
+        ):
+            return
+        path = self._history_repo.recall_path(self._assets.character_name, self._chat_id)
+        try:
+            self._recall_archive.flush(path, state)
+        except Exception as error:  # pylint: disable=broad-exception-caught
+            self._debug(f"Recall archive update pending: {error}")
+            if not self._recall_warning_shown:
+                self._recall_warning_shown = True
+                print(
+                    "Recall indexing is pending. Check the archive and embedding cache, "
+                    "then restart chat. Use --verbose for details.",
+                    file=sys.stderr,
+                )
+            return
+        state.pending.clear()
+        state.cleanup = False
+        self._history_repo.save_chat(*arguments, recall=state)
 
     def _release_chat_lock(self) -> None:
         """Release the currently held chat lock if present."""

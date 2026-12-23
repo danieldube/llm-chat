@@ -16,6 +16,7 @@ from unittest.mock import patch
 
 from llm_chat.assets import GenerationSettings
 from llm_chat.errors import ChatCliError
+from llm_chat.recall import answer_recall_block
 from llm_chat.thinking import (
     MAX_THINKING_CONTINUATION_SEGMENTS,
     ThinkingBudgetPolicy,
@@ -90,6 +91,85 @@ def _planner(
 
 
 class ThinkingPlannerCompletionTests(unittest.TestCase):
+    def test_strategy_recall_supplies_evidence_before_comparison(self) -> None:
+        client = _Client(
+            [
+                _response('RECALL {"query":"key"}'),
+                _response(_CANDIDATES),
+                _response(_COMPARISON),
+                _response("Mention the spare key."),
+            ]
+        )
+        planner = _planner(client)
+        summary = {"role": "system", "content": "Rolling conversation summary."}
+        latest = {"role": "user", "content": "Where did we put the key?"}
+        evidence = ['Kept recall from turn 1: "Under the third step."']
+
+        def recall(response):
+            self.assertEqual(len(client.payloads), 1)
+            self.assertEqual(response, 'RECALL {"query":"key"}')
+            return evidence
+
+        with tempfile.TemporaryDirectory() as temp:
+            planner._verbose = True
+            planner._debug_dir = Path(temp)
+            result = planner.plan(
+                system_message="Character settings.",
+                messages=[summary, latest],
+                strategy_ledger=[],
+                recall=recall,
+            )
+            trace = (Path(temp) / "thinking-0001.md").read_text(encoding="utf-8")
+
+        self.assertEqual(result.strategy, "Mention the spare key.")
+        self.assertEqual(len(client.payloads), 4)
+        self.assertIn("RECALL", client.payloads[0]["messages"][-1]["content"])
+        for request in client.payloads[1:]:
+            self.assertEqual(request["id_slot"], 1)
+            self.assertIn(summary, request["messages"])
+            self.assertIn(latest, request["messages"])
+            self.assertIn(answer_recall_block(evidence), request["messages"])
+            self.assertNotIn("RECALL", repr(request["messages"]))
+        self.assertIn("Under the third step.", trace)
+
+    def test_strategy_uses_the_initial_candidates_when_it_does_not_request_recall(self) -> None:
+        client = _Client(
+            [
+                _response(_CANDIDATES),
+                _response(_COMPARISON),
+                _response("Listen before answering."),
+            ]
+        )
+        planner = _planner(client)
+        checked = []
+        result = planner.plan(
+            system_message="Character settings.",
+            messages=[_LATEST],
+            strategy_ledger=[],
+            recall=checked.append,
+        )
+
+        self.assertEqual(result.strategy, "Listen before answering.")
+        self.assertEqual(checked, [_CANDIDATES])
+        self.assertEqual(len(client.payloads), 3)
+        self.assertIn("RECALL", client.payloads[0]["messages"][-1]["content"])
+        self.assertNotIn("RECALL", repr(client.payloads[1]["messages"]))
+
+    def test_strategy_fails_admission_before_dropping_recalled_evidence(self) -> None:
+        client = _Client([_response('RECALL {"query":"key"}')])
+        planner = _planner(client)
+        planner._counter = _ContentTokenCounter()
+
+        with self.assertRaisesRegex(ChatCliError, "planning ceiling"):
+            planner.plan(
+                system_message="Character settings.",
+                messages=[_LATEST],
+                strategy_ledger=[],
+                recall=lambda _: ["required evidence " * 1500],
+            )
+
+        self.assertEqual(len(client.payloads), 1)
+
     def test_compacts_strategy_memory_before_projecting_final_stage(self) -> None:
         comparison = (
             "Strategy 1: Benefit: Direct; Trade-off: Abrupt\n"
@@ -738,7 +818,8 @@ class ThinkingAttemptTests(unittest.TestCase):
         ]
         for override, long_grants, short_grants in rows:
             for stage in ThinkingStage:
-                grants = short_grants if stage == ThinkingStage.CONDENSATION else long_grants
+                short = stage == ThinkingStage.CONDENSATION
+                grants = short_grants if short else long_grants
                 for reason in ("stop", "length"):
                     with self.subTest(override=override, stage=stage, reason=reason):
                         client = _Client(
