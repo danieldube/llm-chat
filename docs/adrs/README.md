@@ -99,3 +99,4 @@ Use the [MADR template](template.md) as your writing example instead.
 * [0055 - Retry a recall command once after selection](0055-retry-a-recall-command-once.md)
 * [0056 - Load recall dependencies during preparation](0056-load-recall-dependencies-during-preparation.md)
 * [0057 - Explain corrections in recalled turns](0057-explain-corrections-in-recalled-turns.md)
+* [0058 - Check each ordinary retry segment for recall commands](0058-check-each-ordinary-retry-segment.md)

@@ -505,6 +505,7 @@ class ChatSession:
                         )
 
             buffered_reply = used_thinking
+            reject_recall_commands = False
             reply = ""
             try:
                 with self._step_timing.step("request_reply.primary_generation"):
@@ -532,6 +533,7 @@ class ChatSession:
                     except _RecallAnswerError:
                         # See ADR 0055 for the one ordinary reply attempt.
                         buffered_reply = False
+                        reject_recall_commands = True
                         self._strategy_ledger, self._strategy_summary = prior_strategy
                         self._last_strategy = ""
                         history_messages, payload = self._build_generation_payload(
@@ -546,6 +548,7 @@ class ChatSession:
                     reply=reply,
                     finish_reason=finish_reason,
                     render=not buffered_reply,
+                    reject_recall_commands=reject_recall_commands,
                 )
             except ChatCliError as error:
                 if not buffered_reply:
@@ -691,10 +694,11 @@ class ChatSession:
         *,
         render: bool,
         request_name: str = "Recall answer",
+        capacity: CompletionCapacity | None = None,
     ) -> tuple[str, str | None]:
         gate = CommandGate()
         reply, finish = self._stream_reply(
-            payload, render=render, request_name=request_name, command_gate=gate
+            payload, render=render, request_name=request_name, capacity=capacity, command_gate=gate
         )
         if gate.command is True:
             raise _RecallAnswerError(
@@ -967,8 +971,13 @@ class ChatSession:
         reply: str,
         finish_reason: str | None,
         render: bool = True,
+        reject_recall_commands: bool = False,
     ) -> tuple[str, str | None]:
         """Request continuation segments when generation ended due to token limit."""
+        # See ADR 0058 for the recall check on each retry segment.
+        stream_segment = (
+            self._stream_recall_answer if reject_recall_commands else self._stream_reply
+        )
         continuation_count = 0
         while finish_reason == "length" and continuation_count < MAX_CHAT_CONTINUATION_SEGMENTS:
             continuation_count += 1
@@ -1019,7 +1028,7 @@ class ChatSession:
             with self._step_timing.step(
                 f"request_reply.continuation_generation.{continuation_count}"
             ):
-                continuation_reply, finish_reason = self._stream_reply(
+                continuation_reply, finish_reason = stream_segment(
                     continuation_payload,
                     render=render,
                     request_name="Reply continuation",

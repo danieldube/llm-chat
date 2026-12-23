@@ -395,19 +395,34 @@ class RecallProtocolTests(unittest.TestCase):
 
     def test_second_recall_command_retries_once_and_keeps_chat_open(self) -> None:
         command = 'RECALL {"query":"key"}'
-        for retry_is_command in (False, True):
-            with self.subTest(retry_is_command=retry_is_command), TemporaryDirectory() as root:
-                retry = command if retry_is_command else "Under the third stair."
+        for retry, continuation, expected in (
+            ("Under the third stair.", None, "Under the third stair."),
+            (command, None, "Hello."),
+            ("Under the third", [" stair."], "Under the third stair."),
+            ("Under the third", ["RE", command[2:]], "Hello."),
+        ):
+            with self.subTest(retry=retry, continuation=continuation), TemporaryDirectory() as root:
                 replies = [[command], ['{"keep":[1]}'], [command], [retry]]
+                finish_reasons = ["stop"] * len(replies)
+                if continuation is not None:
+                    finish_reasons[-1] = "length"
+                    finish_reasons.append("stop")
+                    replies.append(continuation)
                 inputs = ["Where is the key?"]
-                if retry_is_command:
+                rejected = expected == "Hello."
+                if rejected:
                     replies.append(["Hello."])
+                    finish_reasons.append("stop")
                     inputs.append("Hello")
                 repo = ChatHistoryRepository(Path(root))
                 chat_id = repo.create_chat("Guide")
                 archive = Mock(spec=RecallArchive)
                 archive.search.return_value = [RecallExcerpt(1, "The key is under the stair.")]
-                client = _Client(replies)
+                archived: list[ArchivedTurn] = []
+                archive.flush.side_effect = lambda _, state, turns=archived: turns.extend(
+                    state.pending
+                )
+                client = _Client(replies, finish_reasons)
                 session = self._session(
                     client,
                     history_repo=repo,
@@ -431,9 +446,10 @@ class RecallProtocolTests(unittest.TestCase):
                 self.assertNotIn(command, output.getvalue())
                 state = repo.load_chat_state("Guide", chat_id)
                 self.assertEqual(state.messages[-2]["content"], inputs[-1])
-                self.assertEqual(state.messages[-1]["content"], replies[-1][0])
+                self.assertEqual(state.messages[-1]["content"], expected)
                 self.assertEqual(len(state.messages), 3)
-                self.assertEqual("Turn rejected." in warnings.getvalue(), retry_is_command)
+                self.assertEqual(archived, [ArchivedTurn(2, inputs[-1], expected)])
+                self.assertEqual("Turn rejected." in warnings.getvalue(), rejected)
 
     def test_strategy_requests_recall_before_the_final_reply(self) -> None:
         for plan_ok in (True, False):
