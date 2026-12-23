@@ -11,6 +11,7 @@ in interactive chat and token budgeting.
 - Automatic `llama-server` startup and readiness checks
 - Console chat loop with reset and quit commands
 - Clear error messages with actionable hints
+- On-demand recall within the active saved chat
 - Verbose debug mode for troubleshooting
 - Project configured with modern `src/` layout and quality tooling defaults
 
@@ -59,6 +60,68 @@ Shows:
 - `[*] Loading generation settings from ...`
 - `[*] Configuring server: host:port with model`
 - `[*] Starting llama-server (logging to ...)`
+
+## Conversation recall
+
+Interactive chat can search older turns in the active saved chat. The standard
+installation includes recall dependencies. During startup, before the first
+`You>` prompt, FastEmbed loads the English BGE model from its cache or downloads
+the model files. Embedding inference runs locally on CPU.
+
+For offline use, pre-cache the model and keep the same cache directory when
+launching chat.
+
+```bash
+export FASTEMBED_CACHE_PATH="$PWD/generated/embedding-models"
+.venv/bin/python -c 'from fastembed import TextEmbedding; TextEmbedding(model_name="BAAI/bge-small-en-v1.5")'
+HF_HUB_OFFLINE=1 .venv/bin/llm-chat --llama-cpp-path ~/projects/llama.cpp --model <hf-model-ref>
+```
+
+If model setup fails, chat starts with recall unavailable for that session.
+Turns stay queued for indexing on the next launch. Indexing failures also
+leave turns queued for retry.
+With `--verbose`, each turn writes a Markdown summary in the main generated
+directory, for example `generated/recall-2.md`. The report shows whether the recall
+instruction was sent, the model's commands, the retrieved excerpts, and the
+recall included in each answer prompt. Reusing a turn number, including when
+regenerating a reply or changing chats, replaces that numbered report. A
+custom `--chat-debug-log-file` places the reports beside that log. The startup
+banner prints their directory.
+The `context-window-*.md` files show the messages actually sent for each reply
+completion, including recall instructions, selection requests, and kept
+excerpts.
+When indexed earlier turns are available, chat offers recall in the first
+private strategy request. With private thinking disabled, it offers recall in
+the initial visible reply request. The final answer uses the ordinary reply
+system message and a single block of kept excerpts. The model and template
+need to follow the leading recall command and support mid-conversation system
+messages.
+
+Recall combines semantic similarity with exact-word matches. The model can
+request up to three searches per reply and selects which excerpts to keep in
+the current prompt. Searches exclude complete turns already in that prompt.
+During follow-up selection, the model can withdraw a previously kept turn
+using the `drop` list. The archive backfills complete turns still present in
+saved chats. `/` updates the latest archived reply. `/reset` immediately scopes
+future searches to a new archive generation. LanceDB versions may still retain
+older data on disk.
+
+To evaluate recall, compare the same saved-chat prompts under summary-only
+replies, automatic inclusion of search results, and model-selected recall.
+Include paraphrases, exact names, later corrections, and turns that need no
+search. Record accuracy, search frequency, time to first visible text, and
+prompt tokens reprocessed.
+
+```mermaid
+flowchart TD
+    A["User message"] --> B["First strategy or reply request"]
+    B -->|Recall command| C["Search the saved chat's turn archive"]
+    C --> D["Select which excerpts to keep"]
+    D -->|Another query| C
+    D -->|Evidence ready| E["Finish planning if enabled, then answer"]
+    B -->|No recall needed| E
+    E --> F["Archive the completed turn"]
+```
 
 ## Troubleshooting
 
@@ -216,6 +279,12 @@ With `--verbose`, `generated/thinking-*.md` records the projected base, actual h
 retained per stage and segment, measured prompt counts, attempt cap, remaining allowance
 before the request, granted output, and failed admissions. The next turn tries private
 thinking again after a direct fallback.
+
+With private thinking enabled, the planner can request recall before it
+generates strategy candidates. Kept evidence then appears in the strategy
+context and in the final answer prompt. If the planner returns candidates
+immediately, chat uses them and skips a separate recall decision. Verbose
+`thinking-*.md` files show any kept recalls in the projected base context.
 
 The planner receives the character settings and behavioral constraints, but not the
 visible reply's `Action`/`Response` template. This prevents the private task from

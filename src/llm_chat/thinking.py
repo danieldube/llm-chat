@@ -18,6 +18,7 @@ from typing import Any
 from llm_chat.assets import GenerationSettings
 from llm_chat.completion import CompletionAdmission
 from llm_chat.errors import ChatCliError
+from llm_chat.recall import answer_recall_block
 from llm_chat.token_counter import CompletionPrompt, TokenCounter
 
 # Each planning stage is deliberately small, but models can still reach its output
@@ -83,6 +84,13 @@ class ThinkingBudgetPolicy:  # pylint: disable=too-many-public-methods
 # later system message say "Reply only as this character", which competed with its
 # structured planning task and encouraged prose instead of planner output.
 _CHARACTER_PROFILE_MARKER = "\n\nCharacter profile:\n"
+_STRATEGY_RECALL_OFFER = (
+    "Choose one output mode for the latest user request. If it asks about an earlier detail "
+    "and the exact answer is missing, look it up before planning. "
+    'For a lookup, output only RECALL {"query":"<search phrase>"} on the first line. '
+    "Use the user's words for the query. If the answer is available or no lookup is needed, "
+    "follow the strategy task below."
+)
 _PLANNER_ROLEPLAY_CONTEXT = """PRIVATE ROLEPLAY PLANNING CONTEXT
 
 Choose an immediate strategy for the latest user message; do not draft the reply.
@@ -139,6 +147,7 @@ class ThinkingPlanner:
         messages: list[dict[str, str]],
         strategy_ledger: list[str],
         strategy_summary: str = "",
+        recall: Callable[[str], list[str] | None] | None = None,
     ) -> ThinkingResult:
         candidate_task = (
             "Generate exactly three plausible immediate response strategies. "
@@ -190,37 +199,55 @@ class ThinkingPlanner:
             planner_context, ledger, summary = self._prepare_memory(
                 system_message, messages, strategy_ledger, strategy_summary, diagnostics
             )
-            prefix = self._planner_prefix(planner_context)
-            history = messages[:-1]
-            if history and history[0]["role"] == "system":
-                prefix.append(history[0])
-                history = history[1:]
+            prefix, history, latest = self._strategy_context(planner_context, messages)
             required_tail = [
-                *messages[-1:],
+                *latest,
                 {"role": "system", "content": self._memory(summary, ledger)},
             ]
-            projected_tail = [
-                *required_tail,
+            projected_stages = [
                 {"role": "user", "content": candidate_task},
                 {"role": "assistant", "content": ""},
                 {"role": "user", "content": comparison_task},
                 {"role": "assistant", "content": ""},
                 {"role": "user", "content": condensation_task},
             ]
-            history = self._project_history(prefix, history, projected_tail, diagnostics)
+            history = self._project_history(
+                prefix, history, required_tail + projected_stages, diagnostics
+            )
             base = [*prefix, *history, *required_tail]
             for stage, status, task, validate in stage_tasks:
                 self._status(f"Thinking> {status}")
                 tail.append({"role": "user", "content": task})
                 repair: list[dict[str, str]] = []
                 while True:
+                    requesting_recall = stage == ThinkingStage.CANDIDATES and recall is not None
+                    request_tail = tail
+                    if requesting_recall:
+                        request_tail = [
+                            {
+                                "role": "user",
+                                "content": f"{_STRATEGY_RECALL_OFFER}\n\n{task}",
+                            }
+                        ]
                     answer = self._call(
-                        required_tail + tail + repair,
+                        required_tail + request_tail + repair,
                         stage=stage,
                         prefix=prefix,
                         history=history,
                         diagnostics=diagnostics,
                     )
+                    if requesting_recall and recall is not None:
+                        evidence = recall(answer)
+                        recall = None
+                        if evidence is not None:
+                            if evidence:
+                                required_tail.append(answer_recall_block(evidence))
+                                base = [*prefix, *history, *required_tail]
+                                history = self._project_history(
+                                    prefix, history, required_tail + projected_stages, diagnostics
+                                )
+                                base = [*prefix, *history, *required_tail]
+                            continue
                     answers[stage] = answer
                     try:
                         self._require_nonblank(answer)
@@ -264,6 +291,16 @@ class ThinkingPlanner:
             raise
         self._plan_artifact(repair_used, base, answers, diagnostics)
         return ThinkingResult(answers[ThinkingStage.CONDENSATION], summary, tuple(ledger))
+
+    def _strategy_context(
+        self, planner_context: str, messages: list[dict[str, str]]
+    ) -> tuple[list[dict[str, str]], list[dict[str, str]], list[dict[str, str]]]:
+        prefix = self._planner_prefix(planner_context)
+        history = messages[:-1]
+        if history and history[0]["role"] == "system":
+            prefix.append(history[0])
+            history = history[1:]
+        return prefix, history, messages[-1:]
 
     def _plan_artifact(
         self,
