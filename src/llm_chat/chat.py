@@ -515,10 +515,16 @@ class ChatSession:
                             and not used_thinking
                             and planned_recall is None
                         ):
-                            history_messages, reply, finish_reason = self._reply_with_recall(
+                            (
+                                history_messages,
+                                reply,
+                                finish_reason,
+                                reject_recall_commands,
+                            ) = self._reply_with_recall(
                                 system_message, history_messages, payload, render=not buffered_reply
                             )
                         elif planned_recall is not None:
+                            reject_recall_commands = True
                             reply, finish_reason = self._stream_recall_answer(
                                 payload, render=not buffered_reply
                             )
@@ -585,13 +591,15 @@ class ChatSession:
                         direct_history, direct_payload = self._recall_answer_prompt(
                             system_message, direct_history, direct_payload, recall
                         )
-                    reply, finish_reason = self._stream_reply(direct_payload, render=True)
+                    stream_direct = self._stream_recall_answer if recall else self._stream_reply
+                    reply, finish_reason = stream_direct(direct_payload, render=True)
                     reply, _ = self._continue_reply_if_needed(
                         system_message=system_message,
                         history_messages=direct_history,
                         reply=reply,
                         finish_reason=finish_reason,
                         render=True,
+                        reject_recall_commands=bool(recall),
                     )
                 else:
                     reply = guided_reply
@@ -654,7 +662,7 @@ class ChatSession:
 
     def _reply_with_recall(
         self, system: str, history: list[dict[str, str]], base: dict[str, object], *, render: bool
-    ) -> tuple[list[dict[str, str]], str, str | None]:
+    ) -> tuple[list[dict[str, str]], str, str | None, bool]:
         recall_system = f"{system}\n\n{SEARCH_INSTRUCTION}"
         offer = [*history, {"role": "system", "content": OFFER_INSTRUCTION}]
         payload = self._recall_payload(recall_system, offer)
@@ -667,7 +675,7 @@ class ChatSession:
                 )
                 self._recall_summary.instruction_status = f"Not sent ({reason})"
             reply, finish = self._stream_reply(base, render=render)
-            return history, reply, finish
+            return history, reply, finish, False
 
         if self._recall_summary is not None:
             self._recall_summary.instruction_status = "Sent"
@@ -680,13 +688,13 @@ class ChatSession:
             command_gate=gate,
         )
         if gate.command is not True:
-            return history, reply, finish
+            return history, reply, finish, False
 
         query = parse_query(reply)
         kept = self._select_recalls(recall_system, history, query, reserve, answer_system=system)
         final_history, final_payload = self._recall_answer_prompt(system, history, base, kept)
         reply, finish = self._stream_recall_answer(final_payload, render=render)
-        return final_history, reply, finish
+        return final_history, reply, finish, True
 
     def _stream_recall_answer(
         self,
@@ -974,7 +982,7 @@ class ChatSession:
         reject_recall_commands: bool = False,
     ) -> tuple[str, str | None]:
         """Request continuation segments when generation ended due to token limit."""
-        # See ADR 0058 for the recall check on each retry segment.
+        # See ADRs 0058 and 0059 for the command gate on answer continuations.
         stream_segment = (
             self._stream_recall_answer if reject_recall_commands else self._stream_reply
         )

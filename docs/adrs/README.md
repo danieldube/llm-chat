@@ -100,3 +100,4 @@ Use the [MADR template](template.md) as your writing example instead.
 * [0056 - Load recall dependencies during preparation](0056-load-recall-dependencies-during-preparation.md)
 * [0057 - Explain corrections in recalled turns](0057-explain-corrections-in-recalled-turns.md)
 * [0058 - Check each ordinary retry segment for recall commands](0058-check-each-ordinary-retry-segment.md)
+* [0059 - Check answer continuations after recall selection](0059-check-answer-continuations-after-recall-selection.md)

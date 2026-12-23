@@ -393,16 +393,23 @@ class RecallProtocolTests(unittest.TestCase):
         self.assertIn("prefer an explicit correction over the value it supersedes", evidence)
         self.assertIn('Kept recall from turn 3: "The current code is VIOLET-29.', evidence)
 
-    def test_second_recall_command_retries_once_and_keeps_chat_open(self) -> None:
+    def test_commands_in_answers_after_recall_stay_out_of_completed_turns(self) -> None:
         command = 'RECALL {"query":"key"}'
-        for retry, continuation, expected in (
-            ("Under the third stair.", None, "Under the third stair."),
-            (command, None, "Hello."),
-            ("Under the third", [" stair."], "Under the third stair."),
-            ("Under the third", ["RE", command[2:]], "Hello."),
+        for answer, retry, continuation, expected in (
+            (command, "Under the third stair.", None, "Under the third stair."),
+            (command, command, None, "Hello."),
+            (command, "Under the third", [" stair."], "Under the third stair."),
+            (command, "Under the third", ["RE", command[2:]], "Hello."),
+            ("Under the third", None, [" stair."], "Under the third stair."),
+            ("Under the third", None, ["RE", command[2:]], "Hello."),
         ):
-            with self.subTest(retry=retry, continuation=continuation), TemporaryDirectory() as root:
-                replies = [[command], ['{"keep":[1]}'], [command], [retry]]
+            with (
+                self.subTest(answer=answer, retry=retry, continuation=continuation),
+                TemporaryDirectory() as root,
+            ):
+                replies = [[command], ['{"keep":[1]}'], [answer]]
+                if retry is not None:
+                    replies.append([retry])
                 finish_reasons = ["stop"] * len(replies)
                 if continuation is not None:
                     finish_reasons[-1] = "length"
@@ -440,9 +447,10 @@ class RecallProtocolTests(unittest.TestCase):
 
                 archive.search.assert_called_once()
                 self.assertEqual(len(client.requests), len(replies))
-                ordinary = repr(client.requests[3]["messages"])
-                self.assertNotIn("CLI recall command", ordinary)
-                self.assertNotIn("Recalled turns for this answer", ordinary)
+                if retry is not None:
+                    ordinary = repr(client.requests[3]["messages"])
+                    self.assertNotIn("CLI recall command", ordinary)
+                    self.assertNotIn("Recalled turns for this answer", ordinary)
                 self.assertNotIn(command, output.getvalue())
                 state = repo.load_chat_state("Guide", chat_id)
                 self.assertEqual(state.messages[-2]["content"], inputs[-1])
