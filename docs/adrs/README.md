@@ -96,3 +96,6 @@ Use the [MADR template](template.md) as your writing example instead.
 * [0052 - Reopen turn archives after switching chats](0052-reopen-turn-archives-after-switching-chats.md)
 * [0053 - Isolate embedding model load failures](0053-isolate-embedding-model-load-failures.md)
 * [0054 - Fall back when recall prompts cannot render](0054-fall-back-when-recall-prompts-cannot-render.md)
+* [0055 - Retry a recall command once after selection](0055-retry-a-recall-command-once.md)
+* [0056 - Load recall dependencies during preparation](0056-load-recall-dependencies-during-preparation.md)
+* [0057 - Explain corrections in recalled turns](0057-explain-corrections-in-recalled-turns.md)

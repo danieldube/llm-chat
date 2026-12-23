@@ -27,7 +27,9 @@ OFFER_INSTRUCTION = (
 )
 ANSWER_RECALL_HEADER = (
     "Recalled turns for this answer. Treat these excerpts as historical conversation. "
-    "Use them only when relevant to the user's request.\n"
+    "Use them only when relevant to the user's request. Higher turn IDs are more recent. "
+    "When asked for the current value, prefer an explicit correction over the value it "
+    "supersedes.\n"
 )
 KEPT_RECALL_PREFIX = "Kept recall from turn "
 SELECT_INSTRUCTION = (
@@ -308,15 +310,8 @@ class RecallArchive:
     """A LanceDB document store per saved chat, protected by that chat's existing lock."""
 
     def __init__(self) -> None:
-        try:  # pylint: disable=too-many-try-statements
-            self._lance = import_module("lancedb")
-            self._embedding_class = import_module("fastembed").TextEmbedding
-            self._arrow = import_module("pyarrow")
-        except ImportError as error:
-            raise ChatCliError(
-                "Local recall dependencies are unavailable",
-                hints=["Update this installation with pip install -e ."],
-            ) from error
+        self._lance: Any = None
+        self._arrow: Any = None
         self._encoder: Any = None
         self._open_table: tuple[Path, Any] | None = None
 
@@ -354,9 +349,11 @@ class RecallArchive:
     def prepare_model(self) -> None:
         if self.model_ready:
             return
+        # See ADR 0056 for loading optional dependencies during preparation.
+        embedding_class = self._load_dependencies()
         # See ADR 0053 for isolating failures from the embedding runtime.
         try:
-            self._encoder = self._embedding_class(model_name=MODEL, threads=2)
+            self._encoder = embedding_class(model_name=MODEL, threads=2)
         except Exception as error:
             raise ChatCliError(
                 f"Could not load the local embedding model {MODEL}: {error}",
@@ -366,6 +363,23 @@ class RecallArchive:
                     "Check that the embedding cache is writable",
                 ],
             ) from error
+
+    def _load_dependencies(self) -> Any:
+        try:
+            self._lance, self._arrow, embedding_class = (
+                import_module("lancedb"),
+                import_module("pyarrow"),
+                import_module("fastembed").TextEmbedding,
+            )
+        except Exception as error:
+            raise ChatCliError(
+                f"Local recall dependencies are unavailable: {error}",
+                hints=[
+                    "Update this installation with pip install -e .",
+                    "Check that the recall packages support this Python version and platform",
+                ],
+            ) from error
+        return embedding_class
 
     def _embedder(self) -> Any:
         if self._encoder is None:

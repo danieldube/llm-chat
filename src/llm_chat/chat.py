@@ -95,6 +95,10 @@ class _ChatContextError(ChatCliError):
     """The required chat context could not be prepared."""
 
 
+class _RecallAnswerError(ChatCliError):
+    """The model emitted a recall command where the CLI needed an answer."""
+
+
 @dataclass(frozen=True, slots=True)
 class _MaintenanceBatch:
     """Background thinking job and the live-state snapshots it may replace."""
@@ -264,7 +268,7 @@ class ChatSession:
                     self._discard_background_maintenance()
                     try:
                         self._regenerate_last_reply()
-                    except _ChatContextError as error:
+                    except (_ChatContextError, _RecallAnswerError) as error:
                         print(
                             error.format_for_display(prefix="Regeneration failed. "),
                             file=sys.stderr,
@@ -277,7 +281,7 @@ class ChatSession:
                 print()
                 try:
                     assistant_reply = self._request_reply()
-                except _ChatContextError as error:
+                except (_ChatContextError, _RecallAnswerError) as error:
                     self._messages.pop()
                     print(error.format_for_display(prefix="Turn rejected. "), file=sys.stderr)
                     continue
@@ -457,6 +461,7 @@ class ChatSession:
                     )
                     return planned_recall
 
+                prior_strategy = self._strategy_ledger, self._strategy_summary
                 used_thinking = False
                 self._last_strategy = ""
                 if self._thinking_planner is not None:
@@ -503,21 +508,37 @@ class ChatSession:
             reply = ""
             try:
                 with self._step_timing.step("request_reply.primary_generation"):
-                    if unavailable_reason is None and not used_thinking and planned_recall is None:
-                        history_messages, reply, finish_reason = self._reply_with_recall(
-                            system_message, history_messages, payload, render=not buffered_reply
-                        )
-                    elif planned_recall is not None:
-                        reply, finish_reason = self._stream_recall_answer(
-                            payload, render=not buffered_reply
-                        )
-                    else:
-                        if self._recall_summary is not None and unavailable_reason is not None:
-                            self._recall_summary.instruction_status = (
-                                f"Not sent ({unavailable_reason})"
+                    try:
+                        if (
+                            unavailable_reason is None
+                            and not used_thinking
+                            and planned_recall is None
+                        ):
+                            history_messages, reply, finish_reason = self._reply_with_recall(
+                                system_message, history_messages, payload, render=not buffered_reply
                             )
-                        reply, finish_reason = self._stream_reply(
-                            payload, render=not buffered_reply
+                        elif planned_recall is not None:
+                            reply, finish_reason = self._stream_recall_answer(
+                                payload, render=not buffered_reply
+                            )
+                        else:
+                            if self._recall_summary is not None and unavailable_reason is not None:
+                                self._recall_summary.instruction_status = (
+                                    f"Not sent ({unavailable_reason})"
+                                )
+                            reply, finish_reason = self._stream_reply(
+                                payload, render=not buffered_reply
+                            )
+                    except _RecallAnswerError:
+                        # See ADR 0055 for the one ordinary reply attempt.
+                        buffered_reply = False
+                        self._strategy_ledger, self._strategy_summary = prior_strategy
+                        self._last_strategy = ""
+                        history_messages, payload = self._build_generation_payload(
+                            system_message, conversation, include_private_guidance=False
+                        )
+                        reply, finish_reason = self._stream_recall_answer(
+                            payload, render=True, request_name="Ordinary reply after recall"
                         )
                 reply, finish_reason = self._continue_reply_if_needed(
                     system_message=system_message,
@@ -665,14 +686,18 @@ class ChatSession:
         return final_history, reply, finish
 
     def _stream_recall_answer(
-        self, payload: dict[str, object], *, render: bool
+        self,
+        payload: dict[str, object],
+        *,
+        render: bool,
+        request_name: str = "Recall answer",
     ) -> tuple[str, str | None]:
         gate = CommandGate()
         reply, finish = self._stream_reply(
-            payload, render=render, request_name="Recall answer", command_gate=gate
+            payload, render=render, request_name=request_name, command_gate=gate
         )
         if gate.command is True:
-            raise ChatCliError(
+            raise _RecallAnswerError(
                 "The model returned a recall command when an answer was required",
                 hints=[
                     "Retry the turn",

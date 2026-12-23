@@ -108,13 +108,13 @@ class RecallProtocolTests(unittest.TestCase):
         state.record("Where is the key?", "On the desk.")
 
         archive = RecallArchive()
-        with patch.object(archive, "_embedding_class", return_value=encoder):
+        with patch("fastembed.TextEmbedding", return_value=encoder):
             archive.prepare_model()
         archive.flush(path, state)
         state.pending.clear()
 
         reopened = RecallArchive()
-        with patch.object(reopened, "_embedding_class", return_value=encoder):
+        with patch("fastembed.TextEmbedding", return_value=encoder):
             reopened.prepare_model()
         (original,) = reopened.search(path, state, "key", set())
         self.assertEqual(original.position, 1)
@@ -140,7 +140,7 @@ class RecallProtocolTests(unittest.TestCase):
         encoder.query_embed.side_effect = lambda _: [vector]
         reader, writer = RecallArchive(), RecallArchive()
         for archive in (reader, writer):
-            with patch.object(archive, "_embedding_class", return_value=encoder):
+            with patch("fastembed.TextEmbedding", return_value=encoder):
                 archive.prepare_model()
 
         repo = ChatHistoryRepository(self.debug_log.parent / "chats")
@@ -306,7 +306,7 @@ class RecallProtocolTests(unittest.TestCase):
             return_value=SimpleNamespace(TextEmbedding=encoder_factory),
         ):
             archive = RecallArchive()
-        archive.prepare_model()
+            archive.prepare_model()
         table = Mock()
         table.search.return_value.where.return_value.to_list.return_value = [
             {"position": 1, "user": "Same question", "reply": "Same reply"},
@@ -369,6 +369,71 @@ class RecallProtocolTests(unittest.TestCase):
         self.assertIn(answer[-1]["content"], snapshot)
         self.assertNotIn("RECALL", snapshot)
         self.assertEqual(output.getvalue(), "Guide> Under the third stair.\n")
+
+    def test_answer_prompt_explains_how_to_apply_recalled_corrections(self) -> None:
+        client = _Client(
+            [['RECALL {"query":"exhibit code"}'], ['{"keep":[3],"drop":[]}'], ["VIOLET-29"]]
+        )
+        archive = Mock(spec=RecallArchive)
+        archive.search.return_value = [
+            RecallExcerpt(3, "The current code is VIOLET-29. It replaces SILVER-18."),
+        ]
+        session = self._session(
+            client,
+            history_repo=ChatHistoryRepository(self.debug_log.parent / "chats"),
+            chat_id="1",
+            recall_archive=archive,
+            initial_recall=RecallState(position=3),
+        )
+        with redirect_stdout(io.StringIO()):
+            session._request_reply()
+
+        evidence = client.requests[-1]["messages"][-1]["content"]
+        self.assertIn("Higher turn IDs are more recent", evidence)
+        self.assertIn("prefer an explicit correction over the value it supersedes", evidence)
+        self.assertIn('Kept recall from turn 3: "The current code is VIOLET-29.', evidence)
+
+    def test_second_recall_command_retries_once_and_keeps_chat_open(self) -> None:
+        command = 'RECALL {"query":"key"}'
+        for retry_is_command in (False, True):
+            with self.subTest(retry_is_command=retry_is_command), TemporaryDirectory() as root:
+                retry = command if retry_is_command else "Under the third stair."
+                replies = [[command], ['{"keep":[1]}'], [command], [retry]]
+                inputs = ["Where is the key?"]
+                if retry_is_command:
+                    replies.append(["Hello."])
+                    inputs.append("Hello")
+                repo = ChatHistoryRepository(Path(root))
+                chat_id = repo.create_chat("Guide")
+                archive = Mock(spec=RecallArchive)
+                archive.search.return_value = [RecallExcerpt(1, "The key is under the stair.")]
+                client = _Client(replies)
+                session = self._session(
+                    client,
+                    history_repo=repo,
+                    chat_id=chat_id,
+                    recall_archive=archive,
+                    initial_recall=RecallState(position=1),
+                    thinking_planner=None,
+                )
+                with (
+                    patch.object(session._status_bar, "read_input", side_effect=[*inputs, "/exit"]),
+                    redirect_stdout(io.StringIO()) as output,
+                    redirect_stderr(io.StringIO()) as warnings,
+                ):
+                    session.run()
+
+                archive.search.assert_called_once()
+                self.assertEqual(len(client.requests), len(replies))
+                ordinary = repr(client.requests[3]["messages"])
+                self.assertNotIn("CLI recall command", ordinary)
+                self.assertNotIn("Recalled turns for this answer", ordinary)
+                self.assertNotIn(command, output.getvalue())
+                state = repo.load_chat_state("Guide", chat_id)
+                self.assertEqual(state.messages[-2]["content"], inputs[-1])
+                self.assertEqual(state.messages[-1]["content"], replies[-1][0])
+                self.assertEqual(len(state.messages), 3)
+                self.assertEqual("Turn rejected." in warnings.getvalue(), retry_is_command)
 
     def test_strategy_requests_recall_before_the_final_reply(self) -> None:
         for plan_ok in (True, False):
@@ -623,18 +688,17 @@ class RecallProtocolTests(unittest.TestCase):
     def test_archive_uses_only_the_encoder_prepared_at_startup(self) -> None:
         encoder_factory = Mock()
         encoder_factory.return_value.passage_embed.return_value = []
-        with patch(
-            "llm_chat.recall.import_module",
-            return_value=SimpleNamespace(TextEmbedding=encoder_factory),
-        ):
-            archive = RecallArchive()
-
+        archive = RecallArchive()
         turn = ArchivedTurn(1, "Question", "Answer")
         with self.assertRaisesRegex(ChatCliError, "was not prepared at startup"):
             archive._document(turn, 0)
         encoder_factory.assert_not_called()
 
-        archive.prepare_model()
+        with patch(
+            "llm_chat.recall.import_module",
+            return_value=SimpleNamespace(TextEmbedding=encoder_factory),
+        ):
+            archive.prepare_model()
         archive._document(turn, 0)
         archive._document(turn, 0)
         encoder_factory.assert_called_once()
@@ -642,14 +706,14 @@ class RecallProtocolTests(unittest.TestCase):
     def test_unavailable_encoder_leaves_turns_queued_without_retrying(self) -> None:
         runtime = import_module("onnxruntime.capi.onnxruntime_pybind11_state")
         encoder_factory = Mock(side_effect=runtime.InvalidProtobuf("Corrupt cached ONNX file"))
-        with patch(
-            "llm_chat.recall.import_module",
-            return_value=SimpleNamespace(TextEmbedding=encoder_factory),
-        ):
-            archive = RecallArchive()
+        archive = RecallArchive()
         context = Mock()
         context.step_timing.step.return_value = nullcontext()
         with (
+            patch(
+                "llm_chat.recall.import_module",
+                return_value=SimpleNamespace(TextEmbedding=encoder_factory),
+            ),
             patch("llm_chat.workflows.RecallArchive", return_value=archive),
             redirect_stderr(io.StringIO()) as warnings,
         ):
