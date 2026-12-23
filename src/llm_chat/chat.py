@@ -581,6 +581,13 @@ class ChatSession:
         prompt = self._completion_prompt([{"role": "system", "content": system}, *history])
         return self._completion_engine.build_payload(prompt, max_tokens=max_tokens)
 
+    def _recall_capacity(self, payload: dict[str, object]) -> CompletionCapacity | None:
+        try:
+            return self._completion_capacity(payload)
+        except ChatCliError as error:
+            self._debug(f"Recall prompt could not be rendered: {error.message}")
+            return None
+
     def _recall_answer_prompt(
         self,
         system: str,
@@ -591,7 +598,10 @@ class ChatSession:
         for size in range(len(recall), 0, -1):
             evidence = [*history, answer_recall_block(recall[:size])]
             trial = self._recall_payload(system, evidence)
-            if self._completion_capacity(trial).output_tokens >= self._recall_reply_reserve(base):
+            capacity = self._recall_capacity(trial)
+            if capacity is None:
+                break
+            if capacity.output_tokens >= self._recall_reply_reserve(base):
                 return evidence, trial
         return history, base
 
@@ -625,11 +635,7 @@ class ChatSession:
         offer = [*history, {"role": "system", "content": OFFER_INSTRUCTION}]
         payload = self._recall_payload(recall_system, offer)
         reserve = self._recall_reply_reserve(base)
-        try:
-            capacity = self._completion_capacity(payload)
-        except ChatCliError as error:
-            self._debug(f"Recall prompt could not be rendered: {error.message}")
-            capacity = None
+        capacity = self._recall_capacity(payload)
         if capacity is None or capacity.output_tokens < reserve:
             if self._recall_summary is not None:
                 reason = (
@@ -714,7 +720,10 @@ class ChatSession:
                     control,
                 ]
                 trial = self._recall_payload(system, messages, max_tokens=CONTROL_TOKENS)
-                if self._completion_capacity(trial).output_tokens >= CONTROL_TOKENS:
+                capacity = self._recall_capacity(trial)
+                if capacity is None:
+                    return []
+                if capacity.output_tokens >= CONTROL_TOKENS:
                     possible[candidate.position] = candidate
             if not possible:
                 if not kept:
@@ -730,11 +739,12 @@ class ChatSession:
             selection_payload = self._recall_payload(
                 system, selection_history, max_tokens=CONTROL_TOKENS
             )
-            if (
-                not possible
-                and self._completion_capacity(selection_payload).output_tokens < CONTROL_TOKENS
-            ):
-                break
+            if not possible:
+                capacity = self._recall_capacity(selection_payload)
+                if capacity is None:
+                    return []
+                if capacity.output_tokens < CONTROL_TOKENS:
+                    break
             selection_payload["temperature"] = 0.0
             try:
                 text, finish = self._stream_reply(
@@ -760,7 +770,10 @@ class ChatSession:
                 lines = [item["content"] for item in kept.values()]
                 lines.append(message["content"])
                 trial = self._recall_payload(answer_system, [*prefix, answer_recall_block(lines)])
-                if self._completion_capacity(trial).output_tokens >= reserve:
+                capacity = self._recall_capacity(trial)
+                if capacity is None:
+                    return []
+                if capacity.output_tokens >= reserve:
                     kept[turn_id] = message
         return [message["content"] for message in kept.values()]
 
@@ -2202,6 +2215,8 @@ class ChatSession:
         if previous_lock is not None:
             previous_lock.release()
         if self._recall_archive is not None:
+            # See ADR 0052 for the lifetime of a cached turn archive table.
+            self._recall_archive.invalidate_table()
             self._persist_history()
         print(f"Switched to chat: {chat_id}")
 

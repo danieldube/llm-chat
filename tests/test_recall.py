@@ -9,7 +9,8 @@ from __future__ import annotations
 import io
 import json
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import ExitStack, nullcontext, redirect_stderr, redirect_stdout
+from importlib import import_module
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -31,6 +32,7 @@ from llm_chat.recall import (
 )
 from llm_chat.thinking import ThinkingPlanner, ThinkingResult
 from llm_chat.token_counter import CompletionPrompt
+from llm_chat.workflows import ChatModeWorkflow
 
 
 class _Counter:
@@ -129,6 +131,50 @@ class RecallProtocolTests(unittest.TestCase):
         state.reset()
         reopened.flush(path, state)
         self.assertEqual(reopened.search(path, state, "key", set()), [])
+
+    def test_switching_back_reads_replaced_archive_turn(self) -> None:
+        vector = Mock()
+        vector.tolist.return_value = [1.0, 0.0]
+        encoder = Mock()
+        encoder.passage_embed.side_effect = lambda passages: [vector] * len(passages)
+        encoder.query_embed.side_effect = lambda _: [vector]
+        reader, writer = RecallArchive(), RecallArchive()
+        for archive in (reader, writer):
+            with patch.object(archive, "_embedding_class", return_value=encoder):
+                archive.prepare_model()
+
+        repo = ChatHistoryRepository(self.debug_log.parent / "chats")
+        chat_id = repo.create_chat("Guide")
+        path = repo.recall_path("Guide", chat_id)
+        state = RecallState()
+        state.record("Where is the key?", "On the desk.")
+        initial_lock = repo.acquire_chat_lock("Guide", chat_id)
+        session = self._session(
+            _Client([]),
+            history_repo=repo,
+            chat_id=chat_id,
+            chat_lock=initial_lock,
+            recall_archive=reader,
+            initial_recall=state,
+        )
+        self.addCleanup(session._release_chat_lock)
+        session._persist_history()
+        (original,) = reader.search(path, state, "key", set())
+        self.assertIn("On the desk.", original.text)
+
+        with redirect_stdout(io.StringIO()):
+            session._start_new_chat()
+            with ExitStack() as writer_lock:
+                writer_lock.callback(repo.acquire_chat_lock("Guide", chat_id).release)
+                updated = repo.load_chat_state("Guide", chat_id).recall
+                updated.record("Where is the key?", "Under the stairs.", regenerate=True)
+                writer.flush(path, updated)
+                updated.pending.clear()
+                repo.save_chat("Guide", chat_id, [], recall=updated)
+            session._switch_chat(chat_id)
+
+        (replacement,) = session._find_recalls("key", set(), set())
+        self.assertIn("Under the stairs.", replacement.text)
 
     def test_fragmented_commands_and_unselected_excerpts_stay_out_of_reply(self) -> None:
         client = _Client(
@@ -414,6 +460,56 @@ class RecallProtocolTests(unittest.TestCase):
         self.assertEqual(len(client.requests), 2)
         self.assertNotIn("historical context", repr(client.requests[-1]))
 
+    def test_template_rejection_during_recall_admission_uses_ordinary_reply(self) -> None:
+        counter = _Counter()
+        for rejected, reject_on, selection_replies in (
+            ("Candidate recall from turn", 1, []),
+            ("Recalled turns for this answer.", 1, [['{"keep":[1]}']]),
+            ("Recalled turns for this answer.", 2, [['{"keep":[1]}']]),
+        ):
+            with self.subTest(rejected=rejected, reject_on=reject_on):
+                client = _Client(
+                    [['RECALL {"query":"key"}'], *selection_replies, ["I don't remember."]]
+                )
+                archive = Mock(spec=RecallArchive)
+                archive.search.return_value = [RecallExcerpt(1, "The key is under the stairs.")]
+                session = self._session(
+                    client,
+                    history_repo=Mock(spec=ChatHistoryRepository),
+                    chat_id="1",
+                    recall_archive=archive,
+                    initial_recall=RecallState(position=1),
+                )
+                matching_renders = Mock()
+
+                def render(
+                    prompt: CompletionPrompt,
+                    marker=rejected,
+                    renders=matching_renders,
+                    attempt=reject_on,
+                ) -> int:
+                    if any(text.startswith(marker) for _, text in prompt.messages):
+                        renders()
+                        if renders.call_count == attempt:
+                            raise ChatCliError("The chat template rejected the recall prompt")
+                    return counter.count_completion_tokens(prompt)
+
+                with (
+                    patch.object(
+                        session._token_counter, "count_completion_tokens", side_effect=render
+                    ),
+                    redirect_stdout(io.StringIO()) as output,
+                ):
+                    self.assertEqual(session._request_reply(), "I don't remember.")
+
+                self.assertEqual(output.getvalue(), "Guide> I don't remember.\n")
+                self.assertEqual(len(client.requests), 2 + len(selection_replies))
+                self.assertEqual(matching_renders.call_count, reject_on)
+                ordinary = _Client([["I don't remember."]])
+                with redirect_stdout(io.StringIO()):
+                    self._session(ordinary)._request_reply()
+                self.assertEqual(client.requests[-1]["messages"], ordinary.requests[0]["messages"])
+
     def test_ordinary_reply_streams_in_one_request_with_recall_enabled(self) -> None:
         client = _Client([["The spare", " key is missing."]])
         archive = Mock(spec=RecallArchive)
@@ -544,8 +640,23 @@ class RecallProtocolTests(unittest.TestCase):
         encoder_factory.assert_called_once()
 
     def test_unavailable_encoder_leaves_turns_queued_without_retrying(self) -> None:
-        archive = Mock(spec=RecallArchive)
-        archive.model_ready = False
+        runtime = import_module("onnxruntime.capi.onnxruntime_pybind11_state")
+        encoder_factory = Mock(side_effect=runtime.InvalidProtobuf("Corrupt cached ONNX file"))
+        with patch(
+            "llm_chat.recall.import_module",
+            return_value=SimpleNamespace(TextEmbedding=encoder_factory),
+        ):
+            archive = RecallArchive()
+        context = Mock()
+        context.step_timing.step.return_value = nullcontext()
+        with (
+            patch("llm_chat.workflows.RecallArchive", return_value=archive),
+            redirect_stderr(io.StringIO()) as warnings,
+        ):
+            self.assertIs(ChatModeWorkflow._prepare_recall_archive(context), archive)
+        self.assertIn("Recall unavailable for this session", warnings.getvalue())
+        self.assertIn("Corrupt cached ONNX file", warnings.getvalue())
+        self.assertFalse(archive.model_ready)
         state = RecallState()
         state.record("Question", "Answer")
         repo = Mock(spec=ChatHistoryRepository)
@@ -558,9 +669,8 @@ class RecallProtocolTests(unittest.TestCase):
         session._persist_history()
 
         self.assertEqual(len(client.requests), 1)
-        archive.prepare_model.assert_not_called()
-        archive.search.assert_not_called()
-        archive.flush.assert_not_called()
+        encoder_factory.assert_called_once()
+        repo.recall_path.assert_not_called()
         self.assertEqual(
             repo.save_chat.call_args.kwargs["recall"].pending,
             [ArchivedTurn(1, "Question", "Answer")],

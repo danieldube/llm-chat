@@ -320,6 +320,9 @@ class RecallArchive:
         self._encoder: Any = None
         self._open_table: tuple[Path, Any] | None = None
 
+    def invalidate_table(self) -> None:
+        self._open_table = None
+
     def _open(self, path: Path) -> Any:
         if self._open_table is not None and self._open_table[0] == path:
             return self._open_table[1]
@@ -351,14 +354,16 @@ class RecallArchive:
     def prepare_model(self) -> None:
         if self.model_ready:
             return
+        # See ADR 0053 for isolating failures from the embedding runtime.
         try:
             self._encoder = self._embedding_class(model_name=MODEL, threads=2)
-        except (OSError, RuntimeError, ValueError) as error:
+        except Exception as error:
             raise ChatCliError(
                 f"Could not load the local embedding model {MODEL}: {error}",
                 hints=[
                     "Check the network or pre-cache the model for offline use",
-                    "Check that the embedding cache is writable and restart chat",
+                    "If the cached model is corrupt, remove its cached files and restart chat",
+                    "Check that the embedding cache is writable",
                 ],
             ) from error
 

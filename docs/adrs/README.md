@@ -93,3 +93,6 @@ Use the [MADR template](template.md) as your writing example instead.
 * [0049 - Revise private strategy after recall](0049-revise-private-strategy-after-recall.md)
 * [0050 - Let private thinking request recall before planning](0050-let-private-thinking-request-recall-before-planning.md) (supersedes 0049)
 * [0051 - Escape template delimiters in recall excerpts](0051-escape-template-delimiters-in-recall-excerpts.md)
+* [0052 - Reopen turn archives after switching chats](0052-reopen-turn-archives-after-switching-chats.md)
+* [0053 - Isolate embedding model load failures](0053-isolate-embedding-model-load-failures.md)
+* [0054 - Fall back when recall prompts cannot render](0054-fall-back-when-recall-prompts-cannot-render.md)
