@@ -31,3 +31,6 @@ generated/*
 # Local roleplay assets and memories
 /roleplay/local/
 /roleplay/memories.md
+
+# Local evaluation report
+/docs/testing/live-chat-verification-2026-12-23.md
