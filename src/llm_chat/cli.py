@@ -377,14 +377,13 @@ def _build_llm_runtime(
             # slot.  Keep the thinking slot aligned with a reused server rather
             # than retaining the pre-discovery default.
             per_slot_ctx_size = detected_ctx_size
-        elif thinking_enabled and server_status == "reused":
-            # A reused server may have been started with a smaller context than --ctx-size.
-            # Keep the explicit setting for visible chat and for servers without /props metadata.
+        elif server_status == "reused":
+            # See ADR 0062.
             try:
                 per_slot_ctx_size = discover_remote_context_size(base_client)
             except ChatCliError as error:
                 log_step(
-                    f"Using --ctx-size for private thinking because context discovery failed: "
+                    "Using --ctx-size for the slot window after context discovery failed: "
                     f"{error.message}"
                 )
 
