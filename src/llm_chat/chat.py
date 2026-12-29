@@ -1045,6 +1045,18 @@ class ChatSession:
             if not continuation_reply:
                 break
             reply = self._append_reply_segment(reply, continuation_reply)
+            # See ADR 0061 for retaining a displayed reply at the limit.
+            if (
+                render
+                and finish_reason == "length"
+                and continuation_count == MAX_CHAT_CONTINUATION_SEGMENTS
+            ):
+                print(
+                    f"Reply is incomplete. Reached the limit of "
+                    f"{MAX_CHAT_CONTINUATION_SEGMENTS} continuations.",
+                    file=sys.stderr,
+                )
+                return reply, finish_reason
         if finish_reason == "length":
             raise ChatCliError(
                 "Assistant response was cut off before completion",

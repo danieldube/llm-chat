@@ -13,7 +13,7 @@ for formulas, thresholds, and workflow diagrams.
 | **Saved chat** | A conversation that can be reopened by chat ID. It stores retained messages, the rolling summary, and private strategy memory when present. Chat IDs are scoped by character. |
 | **Message** | One entry with a role and text. A user message and an assistant message each count as one when applying a message retention setting. |
 | **Turn** | An exchange initiated by a user message and completed by an assistant reply. A turn can be rejected during preparation. |
-| **Reply** | The assistant's visible answer to a user message, potentially assembled from several completion segments. A **partial reply** is incomplete text that chat can preserve when it was already displayed and a continuation cannot fit. |
+| **Reply** | The assistant's visible answer to a user message, potentially assembled from several completion segments. A **partial reply** is incomplete text that chat can preserve after displaying it if a continuation cannot fit or reaches the continuation limit. |
 | **Reply regeneration** | Generating a replacement for the latest assistant reply with the `/` command. |
 | **Retained messages** | The verbatim conversation messages still held after any context reduction. **Recent messages** are the newest messages protected by `--context-keep-recent-messages`. Before reduction, the conversation can hold more messages than this setting. |
 | **Rolling summary** | The running account of older messages that have been summarized. An update uses the prior rolling summary and all messages eligible for context reduction. |

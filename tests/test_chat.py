@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import io
+import json
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -1428,7 +1429,7 @@ Response: \"Busy.\""""
             "before ending with the final point.",
         )
 
-    def test_request_reply_rejects_output_that_remains_length_limited(self) -> None:
+    def test_buffered_reply_rejects_output_that_remains_length_limited(self) -> None:
         class MockClient(HttpJsonClient):
             def post_json_stream(self, path: str, payload: dict[str, Any]) -> Any:
                 self._last_stream_finish_reason = "length"
@@ -1449,7 +1450,13 @@ Response: \"Busy.\""""
             redirect_stdout(io.StringIO()),
             self.assertRaisesRegex(ChatCliError, "cut off before completion"),
         ):
-            session._request_reply()
+            session._continue_reply_if_needed(
+                system_message=self.assets.combined_system_message,
+                history_messages=session._messages,
+                reply="unfinished",
+                finish_reason="length",
+                render=False,
+            )
 
     def test_verbose_mode_does_not_print_context_window_to_stderr(self) -> None:
         class MockClient(HttpJsonClient):
@@ -1697,6 +1704,65 @@ class ChatSwitchingTests(unittest.TestCase):
                 ],
             )
             self.assertEqual(urlopen.call_count, 1)
+
+    def test_continuation_limit_saves_displayed_reply_and_returns_to_input(self) -> None:
+        def segment(text: str, reason: str) -> bytes:
+            data = {"choices": [{"delta": {"content": text}, "finish_reason": reason}]}
+            return f"data: {json.dumps(data)}\n\ndata: [DONE]\n\n".encode()
+
+        fragments = ["Part 1", *(f" part {index}" for index in range(2, 10))]
+        for last_reason in ("length", "stop"):
+            with self.subTest(last_reason=last_reason), tempfile.TemporaryDirectory() as tmp_dir:
+                history_repo = ChatHistoryRepository(Path(tmp_dir) / "chats")
+                chat_id = history_repo.create_chat("Alice")
+                session = ChatSession(
+                    self.assets,
+                    self.settings,
+                    HttpJsonClient("http://localhost:8080"),
+                    history_repo=history_repo,
+                    chat_id=chat_id,
+                    token_counter=self.token_counter,
+                )
+                responses = [
+                    segment("Complete", "stop"),
+                    *(segment(fragment, "length") for fragment in fragments[:-1]),
+                    segment(fragments[-1], last_reason),
+                    segment("Still chatting", "stop"),
+                ]
+                with (
+                    patch("builtins.input", side_effect=["First", "Second", "Third", "/quit"]),
+                    patch(
+                        "llm_chat.server.urlopen",
+                        side_effect=map(self._sse_response, responses),
+                    ) as urlopen,
+                    redirect_stdout(io.StringIO()) as output,
+                    redirect_stderr(io.StringIO()) as errors,
+                ):
+                    session.run()
+
+                self.assertEqual(urlopen.call_count, 11)
+                self.assertEqual(
+                    errors.getvalue(),
+                    "Reply is incomplete. Reached the limit of 8 continuations.\n"
+                    if last_reason == "length"
+                    else "",
+                )
+                for fragment in fragments:
+                    self.assertIn(fragment.strip(), output.getvalue())
+                reply = "".join(fragments)
+                next_request = json.loads(urlopen.call_args.args[0].data)
+                self.assertIn({"role": "assistant", "content": reply}, next_request["messages"])
+                self.assertEqual(
+                    history_repo.load_chat("Alice", chat_id),
+                    [
+                        {"role": "user", "content": "First"},
+                        {"role": "assistant", "content": "Complete"},
+                        {"role": "user", "content": "Second"},
+                        {"role": "assistant", "content": reply},
+                        {"role": "user", "content": "Third"},
+                        {"role": "assistant", "content": "Still chatting"},
+                    ],
+                )
 
     def test_interrupted_stream_preserves_previous_saved_turn(self) -> None:
         completed = b'data: {"choices":[{"delta":{"content":"Complete"}}]}\n\ndata: [DONE]\n\n'

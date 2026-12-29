@@ -143,6 +143,7 @@ checks context, summarizes older messages, and sizes each reply.
 - Context reduction uses the prior rolling summary and every message outside the configured recent messages. Chat only applies the reduction once the proposed context leaves output room.
 - After you submit a user message, chat measures the rendered base prompt and checks whether context reduction is due. The `/summarize` command requests reduction independently of the threshold.
 - After a length cutoff, if the continuation cannot fit, chat tries to summarize eligible older messages and continue the same reply. If it still cannot fit, chat can save an already displayed partial reply.
+- If the eighth continuation returns text and hits the output token limit, chat warns, saves the displayed partial reply, and returns to input.
 - Admission uses the rendered prompt token count directly. Cached recent-message selection runs only for diagnostics.
 - If the rolling summary request cannot fit, the server reports a length cutoff, or the proposed conversation context leaves no output room, chat rejects the reduction and keeps the previous rolling summary and retained messages. This also applies to `/summarize` and reply regeneration (`/`).
 - If the request fails or the response is empty or malformed without a length cutoff, chat builds a local summary. It can shorten individual messages. If the resulting context fits, this summary replaces the older verbatim messages.
