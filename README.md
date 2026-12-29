@@ -127,6 +127,13 @@ flowchart TD
 
 Error messages include suggestions and log file locations. Common issues:
 
+### Completion stream ended before completion
+
+If a completion stream ends before the server signals completion, the CLI
+reports an error and exits if it cannot produce a complete reply. Any partial
+text already displayed is left out of the saved chat. Check the server logs,
+then reopen the chat and resend your message.
+
 ### Context Reduction And Summaries
 
 The [token budgeting state diagrams](docs/token-budgeting.md) show how chat
