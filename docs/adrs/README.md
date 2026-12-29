@@ -102,3 +102,4 @@ Use the [MADR template](template.md) as your writing example instead.
 * [0058 - Check each ordinary retry segment for recall commands](0058-check-each-ordinary-retry-segment.md)
 * [0059 - Check answer continuations after recall selection](0059-check-answer-continuations-after-recall-selection.md)
 * [0060 - Require a server completion marker for streamed replies](0060-require-stream-completion-marker.md)
+* [0061 - Preserve displayed replies at the continuation limit](0061-preserve-displayed-replies-at-the-continuation-limit.md)

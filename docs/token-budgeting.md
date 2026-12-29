@@ -92,12 +92,14 @@ stateDiagram-v2
     state "Generate next segment" as Continue
     state "Return assembled reply" as Done
     state "Save partial reply or fall back to a direct reply" as NoRoom
+    state "Warn and save displayed partial reply" as Partial
     state "Raise a cutoff error" as Cutoff
 
     [*] --> Segment
     Segment --> Count: Length cutoff, can try again
     Segment --> Done: No length cutoff
-    Segment --> Cutoff: Length cutoff, cannot try again
+    Segment --> Partial: Length cutoff with displayed text at the limit
+    Segment --> Cutoff: Length cutoff on empty continuation or buffered reply at the limit
     Count --> Reduce: No output room
     Count --> Continue: Output room available
     Reduce --> Continue: Recount confirms room
@@ -106,8 +108,10 @@ stateDiagram-v2
 ```
 
 Chat can make up to eight continuations after `finish_reason="length"`.
-A length cutoff after the last allowed continuation, or an empty continuation
-segment with a length cutoff, raises a cutoff error. The continuation prompt
+A length cutoff on the eighth continuation warns and saves the displayed
+partial reply if that segment returned text. Chat then returns to input.
+A buffered guided reply at the limit or an empty continuation segment
+with a length cutoff still raises a cutoff error. The continuation prompt
 includes the reply so far, and recovery uses the context limit regardless of the
 reduction threshold. If recovery cannot fit the continuation, chat marks an
 already displayed reply as incomplete and saves it. A buffered guided reply
