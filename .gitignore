@@ -27,3 +27,7 @@ dist/
 # Runtime/generated outputs
 generated/*
 
+
+# Local roleplay assets and memories
+/roleplay/local/
+/roleplay/memories.md
