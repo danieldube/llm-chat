@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+from email.message import Message
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -476,6 +477,7 @@ class HttpJsonClientHeaderTests(unittest.TestCase):
     class _FakeResponse:
         def __init__(self, body: bytes) -> None:
             self._body = body
+            self.headers = Message()
 
         def __enter__(self):
             return self
@@ -487,7 +489,7 @@ class HttpJsonClientHeaderTests(unittest.TestCase):
             return self._body
 
         def __iter__(self):
-            return iter(())
+            return iter(self._body.splitlines())
 
     def test_get_json_sends_llm_chat_user_agent(self) -> None:
         client = HttpJsonClient("https://example.com")
@@ -509,12 +511,32 @@ class HttpJsonClientHeaderTests(unittest.TestCase):
 
         def fake_urlopen(request, timeout):
             captured_user_agent.append(request.headers.get("User-agent", ""))
-            return self._FakeResponse(b"")
+            return self._FakeResponse(b'{"choices":[{"message":{"content":"JSON reply"}}]}')
 
         with patch("llm_chat.server.urlopen", side_effect=fake_urlopen):
-            list(client.post_json_stream("/v1/chat/completions", {"stream": True}))
+            self.assertEqual(list(client.post_json_stream("/v1/chat/completions", {})), [])
 
         self.assertEqual(captured_user_agent, ["llm-chat/1.0"])
+
+    def test_stream_yields_final_delta_and_preserves_finish_reason(self) -> None:
+        client = HttpJsonClient("https://example.com")
+        response = self._FakeResponse(
+            b'data: {"choices":[{"delta":{"content":"Answer"},"finish_reason":"stop"}]}\n\n'
+        )
+        response.headers["Content-Type"] = "text/event-stream"
+        with patch("llm_chat.server.urlopen", return_value=response):
+            self.assertEqual(list(client.post_json_stream("/v1/chat/completions", {})), ["Answer"])
+        self.assertEqual(client.last_stream_finish_reason, "stop")
+
+    def test_empty_event_stream_is_incomplete(self) -> None:
+        client = HttpJsonClient("https://example.com")
+        response = self._FakeResponse(b"")
+        response.headers["Content-Type"] = "text/event-stream"
+        with (
+            patch("llm_chat.server.urlopen", return_value=response),
+            self.assertRaisesRegex(ChatCliError, "stream ended before completion"),
+        ):
+            list(client.post_json_stream("/v1/chat/completions", {}))
 
 
 if __name__ == "__main__":

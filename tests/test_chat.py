@@ -13,9 +13,10 @@ import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
+from http.client import HTTPResponse
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from llm_chat.assets import GenerationSettings, RoleplayAssets
 from llm_chat.chat import ChatSession
@@ -1660,6 +1661,100 @@ class ChatSwitchingTests(unittest.TestCase):
             max_tokens=200,
         )
         self.token_counter = _DeterministicTokenCounter()
+
+    def test_local_stop_suppresses_continuation_after_separate_length_event(self) -> None:
+        stopped = (
+            b'data: {"choices":[{"delta":{"content":"Complete<|im_end|>"}}]}\n\n'
+            b'data: {"choices":[{"delta":{},"finish_reason":"length"}]}\n\n'
+        )
+        continuation = b'data: {"choices":[{"delta":{"content":" Extra"}}]}\n\ndata: [DONE]\n\n'
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            history_repo = ChatHistoryRepository(Path(tmp_dir) / "chats")
+            chat_id = history_repo.create_chat("Alice")
+            session = ChatSession(
+                self.assets,
+                self.settings,
+                HttpJsonClient("http://localhost:8080"),
+                history_repo=history_repo,
+                chat_id=chat_id,
+                token_counter=self.token_counter,
+            )
+            with (
+                patch("builtins.input", side_effect=["First", "/quit"]),
+                patch(
+                    "llm_chat.server.urlopen",
+                    side_effect=map(self._sse_response, (stopped, continuation)),
+                ) as urlopen,
+                redirect_stdout(io.StringIO()),
+            ):
+                session.run()
+
+            self.assertEqual(
+                history_repo.load_chat("Alice", chat_id),
+                [
+                    {"role": "user", "content": "First"},
+                    {"role": "assistant", "content": "Complete"},
+                ],
+            )
+            self.assertEqual(urlopen.call_count, 1)
+
+    def test_interrupted_stream_preserves_previous_saved_turn(self) -> None:
+        completed = b'data: {"choices":[{"delta":{"content":"Complete"}}]}\n\ndata: [DONE]\n\n'
+        partial = b'data: {"choices":[{"delta":{"content":"Partial"}}]}\n\n'
+        stop = b'data: {"choices":[{"delta":{"content":"<|im_end|>"}}]}\n\n'
+        length = b'data: {"choices":[{"delta":{},"finish_reason":"length"}]}\n\n'
+        for case, responses in (
+            ("clean EOF", [self._sse_response(partial)]),
+            ("missing final chunk", [self._sse_response(partial, chunked=True)]),
+            ("local stop before EOF", [self._sse_response(partial + stop)]),
+            (
+                "interrupted continuation",
+                [self._sse_response(partial + length), self._sse_response(partial)],
+            ),
+        ):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp_dir:
+                history_repo = ChatHistoryRepository(Path(tmp_dir) / "chats")
+                chat_id = history_repo.create_chat("Alice")
+                session = ChatSession(
+                    self.assets,
+                    self.settings,
+                    HttpJsonClient("http://localhost:8080"),
+                    history_repo=history_repo,
+                    chat_id=chat_id,
+                    token_counter=self.token_counter,
+                )
+                with (
+                    patch("builtins.input", side_effect=["First", "Second", "/quit"]),
+                    patch(
+                        "llm_chat.server.urlopen",
+                        side_effect=[self._sse_response(completed), *responses],
+                    ) as urlopen,
+                    redirect_stdout(io.StringIO()) as output,
+                    self.assertRaisesRegex(ChatCliError, "stream ended before completion"),
+                ):
+                    session.run()
+
+                self.assertIn("Partial", output.getvalue())
+                self.assertEqual(urlopen.call_count, 1 + len(responses))
+                self.assertEqual(
+                    history_repo.load_chat("Alice", chat_id),
+                    [
+                        {"role": "user", "content": "First"},
+                        {"role": "assistant", "content": "Complete"},
+                    ],
+                )
+
+    @staticmethod
+    def _sse_response(body: bytes, *, chunked: bool = False) -> HTTPResponse:
+        headers = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+        if chunked:
+            headers += b"Transfer-Encoding: chunked\r\n"
+            body = f"{len(body):x}\r\n".encode() + body + b"\r\n"
+        socket = Mock()
+        socket.makefile.return_value = io.BufferedReader(io.BytesIO(headers + b"\r\n" + body))
+        response = HTTPResponse(socket)
+        response.begin()
+        return response
 
     def test_newchat_and_switch_commands_change_active_history(self) -> None:
         class MockClient(HttpJsonClient):

@@ -18,6 +18,7 @@ import subprocess
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from http.client import IncompleteRead
 from pathlib import Path
 from typing import IO, Any, Literal
 from urllib.error import HTTPError, URLError
@@ -319,10 +320,12 @@ class HttpJsonClient:
 
         try:
             with urlopen(request, timeout=self._timeout_seconds) as response:
+                is_event_stream = response.headers.get_content_type() == "text/event-stream"
                 for raw_line in response:
                     line = raw_line.decode("utf-8", errors="replace").strip()
                     if not line or not line.startswith("data:"):
                         continue
+                    is_event_stream = True
                     data_line = line[5:].strip()
                     if data_line == "[DONE]":
                         return
@@ -363,6 +366,10 @@ class HttpJsonClient:
 
                     if isinstance(delta, str) and delta:
                         yield delta
+                    if self._last_stream_finish_reason is not None:
+                        return
+                if is_event_stream:
+                    raise self._incomplete_stream_error(path)
         except HTTPError as error:
             message = error.read().decode("utf-8", errors="replace")
             raise ChatCliError(
@@ -382,6 +389,19 @@ class HttpJsonClient:
                     "llama-server may still be initializing - wait a moment",
                 ],
             ) from error
+        except (IncompleteRead, ConnectionError, TimeoutError) as error:
+            raise self._incomplete_stream_error(path) from error
+
+    @staticmethod
+    def _incomplete_stream_error(path: str) -> ChatCliError:
+        return ChatCliError(
+            f"{path} stream ended before completion",
+            hints=[
+                "Check whether llama-server is still running",
+                "Resend your last message after reopening the chat",
+            ],
+            log_path=Path("generated/llama-server.log"),
+        )
 
     def _request_json(
         self,

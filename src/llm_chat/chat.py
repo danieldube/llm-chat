@@ -1850,6 +1850,7 @@ class ChatSession:
                 started_output,
                 first_chunk_at,
                 streamed_delta_count,
+                local_stop_seen,
             ) = self._collect_stream_chunks(
                 payload=payload,
                 speaker=speaker,
@@ -1857,16 +1858,13 @@ class ChatSession:
                 render=render,
                 command_gate=command_gate,
             )
-        except ChatCliError:
+        finally:
             self._status_bar.clear("Reply")
-            if started_output and render:
-                print()
-            raise
-
-        self._status_bar.clear("Reply")
 
         reply = self._strip_trailing_stop_sequences("".join(chunks))
         finish_reason = self._last_stream_finish_reason()
+        if local_stop_seen and finish_reason == "length":
+            finish_reason = "stop"
         if reply:
             if started_output and render:
                 print()
@@ -1974,7 +1972,7 @@ class ChatSession:
         started_output: bool,
         render: bool,
         command_gate: CommandGate | None = None,
-    ) -> tuple[list[str], int, bool, float | None, int]:
+    ) -> tuple[list[str], int, bool, float | None, int, bool]:
         chunks: list[str] = []
         streamed_delta_count = 0
         first_chunk_at: float | None = None
@@ -1998,19 +1996,27 @@ class ChatSession:
                 chunks.append(delta)
                 display(delta if command_gate is None else command_gate.feed(delta))
 
-        for delta in self._client.post_json_stream("/v1/chat/completions", payload):
-            streamed_delta_count += 1
-            delta, pending_delta, stop_seen = self._completion_engine.consume_stop_filtered_delta(
-                pending=pending_delta,
-                delta=delta,
-            )
-            collect(delta)
-            if stop_seen:
-                break
+        stop_seen = False
+        try:
+            for delta in self._client.post_json_stream("/v1/chat/completions", payload):
+                if stop_seen:
+                    continue
+                streamed_delta_count += 1
+                delta, pending_delta, stop_seen = (
+                    self._completion_engine.consume_stop_filtered_delta(
+                        pending=pending_delta,
+                        delta=delta,
+                    )
+                )
+                collect(delta)
+        except ChatCliError:
+            if started_output:
+                print()
+            raise
         collect(pending_delta)
         if command_gate is not None:
             display(command_gate.finish())
-        return chunks, len(chunks), started_output, first_chunk_at, streamed_delta_count
+        return chunks, len(chunks), started_output, first_chunk_at, streamed_delta_count, stop_seen
 
     def _strip_trailing_stop_sequences(self, text: str) -> str:
         """Remove leaked trailing stop tokens from completed non-stream or buffered text."""
