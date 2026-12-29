@@ -1662,6 +1662,42 @@ class ChatSwitchingTests(unittest.TestCase):
         )
         self.token_counter = _DeterministicTokenCounter()
 
+    def test_local_stop_suppresses_continuation_after_separate_length_event(self) -> None:
+        stopped = (
+            b'data: {"choices":[{"delta":{"content":"Complete<|im_end|>"}}]}\n\n'
+            b'data: {"choices":[{"delta":{},"finish_reason":"length"}]}\n\n'
+        )
+        continuation = b'data: {"choices":[{"delta":{"content":" Extra"}}]}\n\ndata: [DONE]\n\n'
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            history_repo = ChatHistoryRepository(Path(tmp_dir) / "chats")
+            chat_id = history_repo.create_chat("Alice")
+            session = ChatSession(
+                self.assets,
+                self.settings,
+                HttpJsonClient("http://localhost:8080"),
+                history_repo=history_repo,
+                chat_id=chat_id,
+                token_counter=self.token_counter,
+            )
+            with (
+                patch("builtins.input", side_effect=["First", "/quit"]),
+                patch(
+                    "llm_chat.server.urlopen",
+                    side_effect=map(self._sse_response, (stopped, continuation)),
+                ) as urlopen,
+                redirect_stdout(io.StringIO()),
+            ):
+                session.run()
+
+            self.assertEqual(
+                history_repo.load_chat("Alice", chat_id),
+                [
+                    {"role": "user", "content": "First"},
+                    {"role": "assistant", "content": "Complete"},
+                ],
+            )
+            self.assertEqual(urlopen.call_count, 1)
+
     def test_interrupted_stream_preserves_previous_saved_turn(self) -> None:
         completed = b'data: {"choices":[{"delta":{"content":"Complete"}}]}\n\ndata: [DONE]\n\n'
         partial = b'data: {"choices":[{"delta":{"content":"Partial"}}]}\n\n'

@@ -19,6 +19,8 @@ exchange as a turn also makes the partial reply available to later prompts.
   text delta through and retain the finish reason for continuation handling.
 * Keep reading after filtering a stop sequence so the server can confirm
   completion. Treat premature EOF and broken reads as completion errors.
+* Treat a confirmed stream with a local stop sequence and a server length
+  cutoff as a normal stop so the chat never continues past the sequence.
 * Reuse the chat's completion error path before the turn is saved. Keep the
   existing non-streaming fallback for servers that respond with plain JSON.
 

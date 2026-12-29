@@ -1850,6 +1850,7 @@ class ChatSession:
                 started_output,
                 first_chunk_at,
                 streamed_delta_count,
+                local_stop_seen,
             ) = self._collect_stream_chunks(
                 payload=payload,
                 speaker=speaker,
@@ -1862,6 +1863,8 @@ class ChatSession:
 
         reply = self._strip_trailing_stop_sequences("".join(chunks))
         finish_reason = self._last_stream_finish_reason()
+        if local_stop_seen and finish_reason == "length":
+            finish_reason = "stop"
         if reply:
             if started_output and render:
                 print()
@@ -1969,7 +1972,7 @@ class ChatSession:
         started_output: bool,
         render: bool,
         command_gate: CommandGate | None = None,
-    ) -> tuple[list[str], int, bool, float | None, int]:
+    ) -> tuple[list[str], int, bool, float | None, int, bool]:
         chunks: list[str] = []
         streamed_delta_count = 0
         first_chunk_at: float | None = None
@@ -2013,7 +2016,7 @@ class ChatSession:
         collect(pending_delta)
         if command_gate is not None:
             display(command_gate.finish())
-        return chunks, len(chunks), started_output, first_chunk_at, streamed_delta_count
+        return chunks, len(chunks), started_output, first_chunk_at, streamed_delta_count, stop_seen
 
     def _strip_trailing_stop_sequences(self, text: str) -> str:
         """Remove leaked trailing stop tokens from completed non-stream or buffered text."""
