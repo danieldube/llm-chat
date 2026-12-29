@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import sys
 from argparse import Namespace
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -17,6 +18,7 @@ from llm_chat.chat import ChatSession
 from llm_chat.context import ContextReductionStrategy
 from llm_chat.errors import ChatCliError
 from llm_chat.history import ChatHistoryRepository, ChatLockHandle
+from llm_chat.recall import RecallArchive
 from llm_chat.runtime import LlmRuntime
 from llm_chat.server import SlotReservationHandle
 from llm_chat.status import ChatStatusBar
@@ -125,7 +127,7 @@ class ChatModeWorkflow:  # pylint: disable=too-few-public-methods
                 thinking_slot_reservation.release()
             chat_lock.release()
 
-    def _prepare_chat(  # pylint: disable=too-many-locals
+    def _prepare_chat(  # pylint: disable=too-many-locals,too-many-statements
         self, request: _ChatRequest
     ) -> _ChatSessionState:
         assets = request.assets
@@ -136,6 +138,7 @@ class ChatModeWorkflow:  # pylint: disable=too-few-public-methods
         args = context.args
         with context.step_timing.step("startup.load_chat_history"):
             chat_state = history_repo.load_chat_state(assets.character_name, chat_id)
+        recall_archive = self._prepare_recall_archive(context)
         runtime = self._build_runtime(context)
         status_bar = ChatStatusBar()
         planner = None
@@ -191,8 +194,24 @@ class ChatModeWorkflow:  # pylint: disable=too-few-public-methods
                 runtime, context.generation_settings
             ),
             status_bar=status_bar,
+            recall_archive=recall_archive,
         )
         return _ChatSessionState(session, assets, chat_id, runtime)
+
+    @staticmethod
+    def _prepare_recall_archive(context: WorkflowContext) -> RecallArchive:
+        recall_archive = RecallArchive()
+        with context.step_timing.step("startup.prepare_embedding_model"):
+            try:
+                recall_archive.prepare_model()
+            except ChatCliError as error:
+                print(
+                    error.format_for_display(prefix="Recall unavailable for this session. "),
+                    file=sys.stderr,
+                    flush=True,
+                )
+                context.debug_log(f"Recall model setup failed: {error.message}")
+        return recall_archive
 
     def _run_chat_session(self, state: _ChatSessionState, context: WorkflowContext) -> None:
         self._print_chat_startup_banner(state, context.debug_log_path)
@@ -255,5 +274,6 @@ class ChatModeWorkflow:  # pylint: disable=too-few-public-methods
         print(f"chat: {state.chat_id}")
         if debug_log_path is not None:
             print(f"chat debug log: {debug_log_path}")
+            print(f"recall summaries: {debug_log_path.parent.resolve()}")
         if runtime.slot_id is not None:
             print(f"slot: {runtime.slot_id}")

@@ -515,7 +515,7 @@ class ModelDrivenContextReduction:
             proposal = self._decode(
                 self._client.post_json("/v1/chat/completions", payload), allowed_ids
             )
-            # See ADR 0044 for when the draft needs to be regenerated.
+            # See ADR 0082 for when the draft needs to be regenerated.
             if proposal is not None and proposal.through_id != allowed_ids[-1]:
                 return self._summarize_selected_prefix(request, proposal.through_id)
             return proposal

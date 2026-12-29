@@ -65,3 +65,13 @@ for formulas, thresholds, and workflow diagrams.
 | **Prompt ceiling** | The maximum rendered prompt size allowed by a private planning policy. The **strategy-memory ceiling** limits the rendered size of strategy memory separately. |
 | **Format repair** | A bounded retry for completed output that failed format validation. Private planning and guided replies have their own repair rules. |
 | **Direct fallback** | Generating a direct reply when private planning or a guided reply cannot be completed under its rules. |
+
+## Conversation recall
+
+| Term | Meaning |
+| --- | --- |
+| **Turn archive** | The local searchable record of completed turns, scoped to a saved chat and its current archive generation. |
+| **Recall command** | The leading command emitted by the model to request a search of the turn archive. |
+| **Candidate recall** | A retrieved excerpt shown to the model for a keep decision. |
+| **Kept recall** | A selected excerpt admitted to the current reply prompt under its token budget. |
+| **Archive generation** | The scope advanced by `/reset` so earlier turns cannot be recalled from that saved chat. |

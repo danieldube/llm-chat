@@ -23,7 +23,7 @@ classifiers = [
   "Topic :: Software Development :: Libraries",
   "Topic :: Utilities",
 ]
-dependencies = []
+dependencies = ["lancedb>=0.42,<1", "fastembed==0.10.0", "pyarrow>=16"]
 
 [project.optional-dependencies]
 dev = [
