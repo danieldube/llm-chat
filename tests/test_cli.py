@@ -546,7 +546,13 @@ class CliValidationTests(unittest.TestCase):
                 self.assertEqual(run(explicit_context + ["7000"]), 0)
                 self.assertEqual(planner_cls.call_args.kwargs["context_max_tokens"], 16384)
 
-    def test_reused_server_props_timeout_keeps_explicit_thinking_context_size(self) -> None:  # pylint: disable=too-complex
+    def test_reused_server_props_timeout_keeps_explicit_thinking_context_size(self) -> None:
+        self._assert_reused_server_props_timeout(disable_thinking=False)
+
+    def test_reused_server_stalled_props_keeps_explicit_direct_context_size(self) -> None:
+        self._assert_reused_server_props_timeout(disable_thinking=True)
+
+    def _assert_reused_server_props_timeout(self, *, disable_thinking: bool) -> None:  # pylint: disable=too-complex
         props_requested = Event()
         release_response = Event()
         model = "/workspace/models/test.gguf"
@@ -558,7 +564,7 @@ class CliValidationTests(unittest.TestCase):
                 elif self.path == "/props":
                     # The first request validates the model on the reused server.
                     if props_requested.is_set():
-                        release_response.wait(timeout=5)
+                        release_response.wait(timeout=8)
                     props_requested.set()
                     payload = {"model_path": model, "n_ctx": 4096}
                 elif self.path == "/slots":
@@ -590,8 +596,6 @@ class CliValidationTests(unittest.TestCase):
                 model,
                 "--ctx-size",
                 "16384",
-                "--request-timeout",
-                "0.25",
                 "--character-profile",
                 str(profile),
                 "--log-file",
@@ -601,6 +605,10 @@ class CliValidationTests(unittest.TestCase):
                 "--chat-id",
                 "new",
             ]
+            if disable_thinking:
+                argv.append("--disable-thinking")
+            else:
+                argv.extend(["--request-timeout", "0.25"])
             thread = Thread(target=server.serve_forever)
             thread.start()
             try:
@@ -613,7 +621,11 @@ class CliValidationTests(unittest.TestCase):
                 ):
                     self.assertEqual(entrypoint(), 0, errors.getvalue())
                 session.return_value.run.assert_called_once()
-                self.assertEqual(planner.call_args.kwargs["context_max_tokens"], 16384)
+                self.assertEqual(session.call_args.kwargs["context_max_tokens"], 14000)
+                if disable_thinking:
+                    planner.assert_not_called()
+                else:
+                    self.assertEqual(planner.call_args.kwargs["context_max_tokens"], 16384)
             finally:
                 release_response.set()
                 server.shutdown()
