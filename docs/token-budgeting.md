@@ -125,7 +125,8 @@ input after rejecting a turn during context preparation. Exact rendered
 counts drive admission. The recent-message estimates described in
 [ADR 0003](adrs/0003-cached-token-estimates-for-recent-window.md) serve diagnostics
 in the current code. Context discovery follows
-[ADR 0005](adrs/0005-context-window-auto-discovery-after-server-ready.md).
+[ADR 0005](adrs/0005-context-window-auto-discovery-after-server-ready.md) and
+[ADR 0062](adrs/0062-cap-chat-context-by-the-reused-server-slot.md).
 
 The current implementation schedules strategy-memory reduction
 while waiting for input and prepares rolling summary updates after the user

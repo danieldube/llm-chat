@@ -408,6 +408,42 @@ class CliValidationTests(unittest.TestCase):
             session_kwargs = chat_session_cls.call_args.kwargs
             self.assertEqual(session_kwargs["context_max_tokens"], 7000)
 
+    def test_direct_chat_uses_reused_server_slot_capacity(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as tmp_dir,
+            patch(
+                "llm_chat.cli.SharedLlamaServerGuard.ensure_server_running",
+                return_value="reused",
+            ),
+            patch("llm_chat.cli.discover_remote_context_size", return_value=8192) as discover,
+            patch(
+                "llm_chat.cli.discover_server_slots",
+                return_value=SlotInventory(True, [SlotInfo(slot_id=0, in_use=False)]),
+            ),
+            patch("llm_chat.cli.ChatSession", autospec=True) as session,
+            patch("llm_chat.workflows.RecallArchive"),
+        ):
+            argv = [
+                "--model",
+                DEFAULT_MODEL,
+                "--disable-thinking",
+                "--ctx-size",
+                "16384",
+                "--chat-history-dir",
+                tmp_dir,
+                "--chat-id",
+                "new",
+            ]
+            for configured_limit, expected_limit in ((14000, 8192), (7000, 7000)):
+                with self.subTest(configured_limit=configured_limit):
+                    self.assertEqual(run(argv + ["--context-max-tokens", str(configured_limit)]), 0)
+                    self.assertEqual(session.call_args.kwargs["context_max_tokens"], expected_limit)
+
+            discover.side_effect = ChatCliError("Server did not report a context size")
+            self.assertEqual(run(argv + ["--context-max-tokens", "14000"]), 0)
+            self.assertEqual(session.call_args.kwargs["context_max_tokens"], 14000)
+            self.assertEqual(discover.call_count, 3)
+
     def test_remote_context_discovery_updates_the_thinking_slot_budget(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             root = Path(tmp_dir)
@@ -496,18 +532,27 @@ class CliValidationTests(unittest.TestCase):
                 self.assertEqual(discover_model.call_count, 2)
                 self.assertEqual(ensure_server.call_count, 2)
 
-                explicit_context = argv + ["--ctx-size", "16384", "--context-max-tokens", "7000"]
-                self.assertEqual(run(explicit_context), 0)
+                explicit_context = argv + ["--ctx-size", "16384", "--context-max-tokens"]
+                self.assertEqual(run(explicit_context + ["7000"]), 0)
                 guard = ensure_server.call_args.args[0]
                 self.assertEqual(guard._server_options.ctx_size, 16384)
                 self.assertEqual(chat_session_cls.call_args.kwargs["context_max_tokens"], 7000)
                 self.assertEqual(planner_cls.call_args.kwargs["context_max_tokens"], 8192)
 
+                self.assertEqual(run(explicit_context + ["14000"]), 0)
+                self.assertEqual(chat_session_cls.call_args.kwargs["context_max_tokens"], 8192)
+
                 discover_context.side_effect = ChatCliError("Server did not report a context size")
-                self.assertEqual(run(explicit_context), 0)
+                self.assertEqual(run(explicit_context + ["7000"]), 0)
                 self.assertEqual(planner_cls.call_args.kwargs["context_max_tokens"], 16384)
 
-    def test_reused_server_props_timeout_keeps_explicit_thinking_context_size(self) -> None:  # pylint: disable=too-complex
+    def test_reused_server_props_timeout_keeps_explicit_thinking_context_size(self) -> None:
+        self._assert_reused_server_props_timeout(disable_thinking=False)
+
+    def test_reused_server_stalled_props_keeps_explicit_direct_context_size(self) -> None:
+        self._assert_reused_server_props_timeout(disable_thinking=True)
+
+    def _assert_reused_server_props_timeout(self, *, disable_thinking: bool) -> None:  # pylint: disable=too-complex
         props_requested = Event()
         release_response = Event()
         model = "/workspace/models/test.gguf"
@@ -519,7 +564,7 @@ class CliValidationTests(unittest.TestCase):
                 elif self.path == "/props":
                     # The first request validates the model on the reused server.
                     if props_requested.is_set():
-                        release_response.wait(timeout=5)
+                        release_response.wait(timeout=8)
                     props_requested.set()
                     payload = {"model_path": model, "n_ctx": 4096}
                 elif self.path == "/slots":
@@ -551,8 +596,6 @@ class CliValidationTests(unittest.TestCase):
                 model,
                 "--ctx-size",
                 "16384",
-                "--request-timeout",
-                "0.25",
                 "--character-profile",
                 str(profile),
                 "--log-file",
@@ -562,6 +605,10 @@ class CliValidationTests(unittest.TestCase):
                 "--chat-id",
                 "new",
             ]
+            if disable_thinking:
+                argv.append("--disable-thinking")
+            else:
+                argv.extend(["--request-timeout", "0.25"])
             thread = Thread(target=server.serve_forever)
             thread.start()
             try:
@@ -574,7 +621,11 @@ class CliValidationTests(unittest.TestCase):
                 ):
                     self.assertEqual(entrypoint(), 0, errors.getvalue())
                 session.return_value.run.assert_called_once()
-                self.assertEqual(planner.call_args.kwargs["context_max_tokens"], 16384)
+                self.assertEqual(session.call_args.kwargs["context_max_tokens"], 14000)
+                if disable_thinking:
+                    planner.assert_not_called()
+                else:
+                    self.assertEqual(planner.call_args.kwargs["context_max_tokens"], 16384)
             finally:
                 release_response.set()
                 server.shutdown()

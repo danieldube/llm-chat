@@ -103,3 +103,5 @@ Use the [MADR template](template.md) as your writing example instead.
 * [0059 - Check answer continuations after recall selection](0059-check-answer-continuations-after-recall-selection.md)
 * [0060 - Require a server completion marker for streamed replies](0060-require-stream-completion-marker.md)
 * [0061 - Preserve displayed replies at the continuation limit](0061-preserve-displayed-replies-at-the-continuation-limit.md)
+* [0062 - Cap chat context by the reused server slot](0062-cap-chat-context-by-the-reused-server-slot.md)
+* [0063 - Bound optional slot context discovery during startup](0063-bound-optional-slot-context-discovery.md)

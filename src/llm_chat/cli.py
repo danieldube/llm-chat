@@ -53,6 +53,7 @@ DEFAULT_THREADS = 8
 DEFAULT_THREADS_BATCH = 6
 DEFAULT_TIMEOUT_SECONDS = 360.0
 DEFAULT_REQUEST_TIMEOUT_SECONDS = 600.0
+STARTUP_PROBE_TIMEOUT_SECONDS = 5.0
 DEFAULT_SYSTEM_PROMPT_PATH = Path("roleplay/system_prompt.txt")
 DEFAULT_CHARACTER_PROFILE_PATH = Path("roleplay/character_profile.txt")
 DEFAULT_GENERATION_PARAMS_PATH = Path("roleplay/generation_params.json")
@@ -301,7 +302,9 @@ def _build_llm_runtime(
                 startup_timeout_seconds=args.startup_timeout,
                 log_path=args.log_file,
             )
-            discovery_client = HttpJsonClient(discovery_options.base_url, timeout_seconds=5.0)
+            discovery_client = HttpJsonClient(
+                discovery_options.base_url, timeout_seconds=STARTUP_PROBE_TIMEOUT_SECONDS
+            )
 
             if is_remote_host:
                 model = discover_remote_default_model(discovery_client)
@@ -377,14 +380,17 @@ def _build_llm_runtime(
             # slot.  Keep the thinking slot aligned with a reused server rather
             # than retaining the pre-discovery default.
             per_slot_ctx_size = detected_ctx_size
-        elif thinking_enabled and server_status == "reused":
-            # A reused server may have been started with a smaller context than --ctx-size.
-            # Keep the explicit setting for visible chat and for servers without /props metadata.
+        elif server_status == "reused":
+            # See ADRs 0062 and 0063.
+            slot_context_client = HttpJsonClient(
+                server_options.base_url,
+                timeout_seconds=min(args.request_timeout, STARTUP_PROBE_TIMEOUT_SECONDS),
+            )
             try:
-                per_slot_ctx_size = discover_remote_context_size(base_client)
+                per_slot_ctx_size = discover_remote_context_size(slot_context_client)
             except ChatCliError as error:
                 log_step(
-                    f"Using --ctx-size for private thinking because context discovery failed: "
+                    "Using --ctx-size for the slot window after context discovery failed: "
                     f"{error.message}"
                 )
 
