@@ -415,18 +415,22 @@ discretion over time can restore trust.
 Use a fresh chat for each draft and keep the user messages, model, sampling
 settings and private thinking mode fixed. You can reuse a compatible
 llama.cpp server with `--port 8000` if it is already listening there. Check
-that it has two free slots for private thinking. Keep each run's saved chats
-and debug log in a separate location with `--chat-history-dir` and
-`--chat-debug-log-file`.
+that it has two free slots for private thinking. Enable `--verbose` and
+give each run its own `--chat-history-dir`. Put each `--chat-debug-log-file`
+in a separate directory so the numbered thinking traces stay with that run.
 
 Record prompt fit, reply format, and conversation behavior separately.
-Check the debug log for planning fallbacks and confirm that context
-reduction actually ran. Use `/summarize` in a shorter replay to exercise
-reduction, then repeat the key questions. In a long run, verify the same
-facts after automatic reduction. A model that exposes planning or recall
-instructions or repeatedly fails the planner's stage format needs a separate
-compatibility check. Try a direct reply with `--disable-thinking` to see
-which failure occurs without private planning.
+Check the debug log for planning fallbacks. In a shorter replay, follow the
+decision with enough unrelated messages to move every mention of it outside
+the retained window (`--context-keep-recent-messages`, eight messages by
+default). Run `/summarize` and confirm that context reduction applied. In
+the saved chat JSON, check that `conversation_summary` records the decision
+and its basis and that the retained `messages` omit them. Then ask about
+the decision again. In a long run, make the same checks after automatic
+reduction. A model that exposes planning or recall instructions or
+repeatedly fails the planner's stage format needs a separate compatibility
+check. Try a direct reply with `--disable-thinking` to see which failure
+occurs without private planning.
 
 ### What the bundled Mira Vale replay showed
 
@@ -439,9 +443,11 @@ a test of trust.
 
 A 14-turn follow-up with revised prompts followed the film discussion,
 distinguished an unsent refusal from a completed decision, and kept the
-case closed after a manual summary. Short opening replays still sometimes
-implied a visit after a bare greeting or brief reply. A local Dolphin 8B
-run also missed reply labels, exposed recall instructions and fell back to
-a direct reply after comparison failed validation. These are observations
-from individual runs with those models. Repeat the relevant exchanges with
-your intended model and score adherence and conversation quality separately.
+case closed after a manual summary. Use the saved chat checks above to
+verify what the rolling summary carried. Short opening replays still
+sometimes implied a visit after a bare greeting or brief reply. A local
+Dolphin 8B run also missed reply labels, exposed recall instructions and
+fell back to a direct reply after comparison failed validation. These are
+observations from individual runs with those models. Repeat the relevant
+exchanges with your intended model and score adherence and conversation
+quality separately.
