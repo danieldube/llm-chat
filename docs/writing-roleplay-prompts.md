@@ -25,8 +25,9 @@ Use short headings and plain sentences. Give each rule one home.
 | System prompt | How should the character interact with the user? | 400 | 500 |
 | Thinking prompt | How should the planner choose the next move? | 180 | 220 |
 
-These are writing targets for Gemma 4 with 8,192 tokens per slot.
-The app does not enforce them. Spend fewer tokens when the intent is clear.
+Use these as writing targets across server setups. Spend fewer tokens when the
+intent is clear. Check that the rendered prompts and output fit the context
+available on your server.
 
 ## 1. Build the character sheet
 
@@ -300,7 +301,11 @@ and 138 for the thinking prompt. These are raw counts from the llama.cpp Gemma 4
 vocabulary. They exclude chat formatting and app instructions.
 
 Budget each request separately. Two slots do not combine into one larger window.
-The estimates below use the full writing targets.
+The server's per-slot context window can be smaller or larger than 8,192 tokens.
+The visible reply uses the smaller of the resolved chat context limit and the
+slot window. Private planning uses the slot window to calculate its own budget.
+The worked example below assumes 8,192 tokens per slot and uses the full
+writing targets.
 
 When the CLI discovers an 8,192-token slot and derives the chat context limit
 from that size, the limit is 7,000. With private thinking enabled on a fresh

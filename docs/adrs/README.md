@@ -105,4 +105,4 @@ Use the [MADR template](template.md) as your writing example instead.
 * [0061 - Preserve displayed replies at the continuation limit](0061-preserve-displayed-replies-at-the-continuation-limit.md)
 * [0062 - Cap chat context by the reused server slot](0062-cap-chat-context-by-the-reused-server-slot.md)
 * [0063 - Bound optional slot context discovery during startup](0063-bound-optional-slot-context-discovery.md)
-* [0064 - Use separate prompt writing targets for 8K chat](0064-prompt-writing-targets.md)
+* [0064 - Use separate roleplay prompt writing targets](0064-prompt-writing-targets.md)

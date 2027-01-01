@@ -1,4 +1,4 @@
-# Use separate prompt writing targets for 8K chat
+# Use separate roleplay prompt writing targets
 
 * Status: proposed
 
@@ -16,9 +16,8 @@
 
 * Suggest 700 tokens for the profile, 400 for the system prompt and 180 for
   the thinking prompt. This leaves room for shared history in both requests.
-* Keep these targets advisory. Chat templates and conversation lengths vary.
-* Pin the example's chat context limit so the visible reply budget is
-  reproducible with either discovered or explicit slot sizing.
+* Keep these targets advisory across server slot sizes.
+* Use an 8,192-token slot as a worked example and pin its visible reply budget.
 
 ## Consequences
 
