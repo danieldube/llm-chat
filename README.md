@@ -39,6 +39,7 @@ llm-chat \
 ```
 
 Assets are loaded from the `roleplay/` directory by default.
+See [Writing roleplay prompts](docs/writing-roleplay-prompts.md) for a step-by-step guide.
 
 If you are upgrading, change `llm-chat chat <options>` to `llm-chat <options>`.
 The legacy `chat_cli.py` wrapper also takes options directly. This release removes
