@@ -387,3 +387,67 @@ Look for repeated patterns even when the words change.
 Inspect the private planning output when available. Do the options differ in purpose?
 Can you explain a surprising choice from earlier events? Did the planner lose relevant
 messages? If a test fails, revise the section responsible and repeat the same exchange.
+
+### Diagnose the first turn that goes wrong
+
+Check the character's assumptions as well as the reply format. An answer can
+have both labels and still invent a visit, a client's request or a user's
+reaction. Start with a greeting and at least two brief replies in a fresh chat.
+Unless the user establishes a shared setting, a message exchange gives the
+character room to act without placing the user in the scene.
+
+Read the candidates, comparison, selected private guidance and visible reply
+in order. If the planner treats an ignored question as unfinished business,
+tell it to set that tactic aside and choose a purpose for the current topic.
+If the guidance respects the user's choices and the reply invents a visit
+anyway, revise the system prompt and replay the opening. Keep any recurring
+failure in the test notes.
+
+Test a decision in stages. Ask whether a draft has been sent, establish when
+the action actually happens, then change the subject. Check again after
+context reduction. A rolling summary should carry the outcome and the basis
+for it. A private intention or a draft alone leaves the action pending.
+After a breach of trust, check that an apology can ease tension and that
+discretion over time can restore trust.
+
+### Run a repeatable comparison
+
+Use a fresh chat for each draft and keep the user messages, model, sampling
+settings and private thinking mode fixed. You can reuse a compatible
+llama.cpp server with `--port 8000` if it is already listening there. Check
+that it has two free slots for private thinking. Enable `--verbose` and
+give each run its own `--chat-history-dir`. Put each `--chat-debug-log-file`
+in a separate directory so the numbered thinking traces stay with that run.
+
+Record prompt fit, reply format, and conversation behavior separately.
+Check the debug log for planning fallbacks. In a shorter replay, follow the
+decision with enough unrelated messages to move every mention of it outside
+the retained window (`--context-keep-recent-messages`, eight messages by
+default). Run `/summarize` and confirm that context reduction applied. In
+the saved chat JSON, check that `conversation_summary` records the decision
+and its basis and that the retained `messages` omit them. Then ask about
+the decision again. In a long run, make the same checks after automatic
+reduction. A model that exposes planning or recall instructions or
+repeatedly fails the planner's stage format needs a separate compatibility
+check. Try a direct reply with `--disable-thinking` to see which failure
+occurs without private planning.
+
+### What the bundled Mira Vale replay showed
+
+On RPBizkit-Gemma4-v2-26B-A4B, an early draft completed 50 guided turns
+with both reply labels and one automatic context reduction. Mira recalled
+what the brass lighter was for and kept the client's decision closed.
+She also kept steering unrelated topics back to the same witness question.
+The planning trace showed that the repeated question was being selected as
+a test of trust.
+
+A 14-turn follow-up with revised prompts followed the film discussion,
+distinguished an unsent refusal from a completed decision, and kept the
+case closed after a manual summary. Use the saved chat checks above to
+verify what the rolling summary carried. Short opening replays still
+sometimes implied a visit after a bare greeting or brief reply. A local
+Dolphin 8B run also missed reply labels, exposed recall instructions and
+fell back to a direct reply after comparison failed validation. These are
+observations from individual runs with those models. Repeat the relevant
+exchanges with your intended model and score adherence and conversation
+quality separately.
