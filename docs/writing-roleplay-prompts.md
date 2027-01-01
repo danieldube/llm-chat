@@ -302,9 +302,16 @@ vocabulary. They exclude chat formatting and app instructions.
 Budget each request separately. Two slots do not combine into one larger window.
 The estimates below use the full writing targets.
 
+When the CLI discovers an 8,192-token slot and derives the chat context limit
+from that size, the limit is 7,000. With private thinking enabled on a fresh
+local launch, `--ctx-size 8192` configures two 8,192-token slots. The CLI then
+derives a 14,000-token limit from the 16,384-token server setting and caps it
+at 8,192. Set `--context-max-tokens 7000` to reproduce the visible-reply
+budget below.
+
 | Request | Example budget with 8,192 tokens per slot |
 | --- | --- |
-| Visible reply | The default chat limit is 7,000. Allow 1,100 for the system prompt and profile, 550 for output, 500 for the rolling summary and 350 for formatting and guidance. That leaves about 4,500 for messages. |
+| Visible reply | With a chat context limit of 7,000, allow 1,100 for the system prompt and profile, 550 for output, 500 for the rolling summary and 350 for formatting and guidance. That leaves about 4,500 for messages. |
 | Private planning | The prompt ceiling is 4,505. The profile and thinking prompt use about 880. With 1,228 for private strategy memory, 2,397 remain for history, stage instructions, intermediate results and formatting. |
 
 The visible allowances are estimates. Recall and long messages can use more space.
@@ -327,6 +334,26 @@ Keep details that explain several choices. Keep test expectations outside the pr
 - [ ] Do all three texts fit their targets without repeated rules or fixed future events?
 
 ## 6. Test the conversation
+
+Save the three drafts before running the scenarios. From the repository root,
+the CLI uses these paths by default.
+
+| Draft | Default path | Option for a separate draft file |
+| --- | --- | --- |
+| Character profile | `roleplay/character_profile.txt` | `--character-profile` |
+| System prompt | `roleplay/system_prompt.txt` | `--system-prompt` |
+| Thinking prompt | `roleplay/thinking_prompt.txt` | `--thinking-prompt` |
+
+For example, save your drafts under `drafts/` and start a new local chat with
+the slot size and chat context limit used in the budget example.
+
+```bash
+llm-chat --llama-cpp-path ~/projects/llama.cpp \
+  --character-profile drafts/character_profile.txt \
+  --system-prompt drafts/system_prompt.txt \
+  --thinking-prompt drafts/thinking_prompt.txt \
+  --ctx-size 8192 --context-max-tokens 7000 --chat-id new
+```
 
 Run the same conversations several times. Keep the model and sampling settings fixed
 while comparing drafts. Test sampling changes separately.
