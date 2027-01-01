@@ -18,6 +18,7 @@
   the thinking prompt. This leaves room for shared history in both requests.
 * Keep these targets advisory across server slot sizes.
 * Use an 8,192-token slot as a worked example and pin its visible reply budget.
+  Run it on an unused port to avoid reusing a server with a different slot size.
 
 ## Consequences
 

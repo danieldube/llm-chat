@@ -349,8 +349,9 @@ the CLI uses these paths by default.
 | System prompt | `roleplay/system_prompt.txt` | `--system-prompt` |
 | Thinking prompt | `roleplay/thinking_prompt.txt` | `--thinking-prompt` |
 
-For example, save your drafts under `drafts/` and start a new local chat with
-the slot size and chat context limit used in the budget example.
+For example, save your drafts under `drafts/` and run the following command
+on an unused local port so the CLI starts a server with two 8,192-token slots.
+If the default port (8080) is in use, add `--port` with an unused port number.
 
 ```bash
 llm-chat --llama-cpp-path ~/projects/llama.cpp \
