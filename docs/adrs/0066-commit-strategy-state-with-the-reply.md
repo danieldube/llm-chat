@@ -26,3 +26,5 @@
 * A single bounded checkpoint supports regeneration across restarts.
 * A failed planning turn leaves the next review to reconcile the old goals
   with the latest exchange.
+
+See the [strategy lifecycle](../strategy-lifecycle.md).
