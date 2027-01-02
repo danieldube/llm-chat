@@ -253,6 +253,36 @@ A failed tactic may leave the objective intact. A new topic can put it on hold.
 If the band withdraws, Jo needs another way to pay rent. If the rent is paid,
 retire that objective. The wish to own the workshop can remain.
 
+### How chat strategies change
+
+The default planner reviews both strategies in one request. The chart shows
+the order of its decisions. For Jo, a rejected job offer can change the next
+step while the rent objective remains. Once the rent is paid, Jo can clear
+that objective and its next step.
+
+```mermaid
+stateDiagram-v2
+    direction TB
+    state "Saved goal and next step" as Saved
+    state "Review the long-term goal" as Goal
+    state "Review the existing next step" as Step
+    state "Choose a step for the new goal" as Replace
+    state "Strategy pair ready for the reply" as Proposed
+    state "Direct reply" as Direct
+
+    [*] --> Saved
+    Saved --> Goal: New user message
+    Goal --> Step: Keep the goal
+    Goal --> Replace: Set or revise the goal
+    Goal --> Proposed: Withdraw the goal and clear the step
+    Step --> Proposed: Keep, revise, or withdraw the step
+    Replace --> Proposed: Set a fresh step or clear it
+    Proposed --> Saved: Accept the guided reply and save the proposed pair
+    Goal --> Direct: Review fails
+    Proposed --> Direct: Guided reply fails
+    Direct --> Saved: Keep the previous pair
+```
+
 ### Draft the instructions
 
 ```text
