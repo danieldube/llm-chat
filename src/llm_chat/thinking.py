@@ -7,9 +7,11 @@
 
 from __future__ import annotations
 
+import json
 import re
+import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from enum import StrEnum
 from itertools import count as sequence_count
 from pathlib import Path
@@ -19,6 +21,7 @@ from llm_chat.assets import GenerationSettings
 from llm_chat.completion import CompletionAdmission
 from llm_chat.errors import ChatCliError
 from llm_chat.recall import answer_recall_block
+from llm_chat.strategies import MAX_STRATEGY_CHARS, StrategyPair, parse_strategy_review
 from llm_chat.token_counter import CompletionPrompt, TokenCounter
 
 # Each planning stage is deliberately small, but models can still reach its output
@@ -28,6 +31,7 @@ MAX_THINKING_CONTINUATION_SEGMENTS = 3
 
 
 class ThinkingStage(StrEnum):
+    REVIEW = "strategy review"
     CANDIDATES = "candidate generation"
     COMPARISON = "comparison"
     CONDENSATION = "strategy condensation"
@@ -41,6 +45,7 @@ class StageBudget:
 
 
 _STAGE_BUDGETS = {
+    ThinkingStage.REVIEW: StageBudget(256, 128),
     ThinkingStage.CANDIDATES: StageBudget(256, 128),
     ThinkingStage.COMPARISON: StageBudget(256, 128),
     ThinkingStage.CONDENSATION: StageBudget(96, 48),
@@ -93,11 +98,35 @@ _STRATEGY_RECALL_OFFER = (
 )
 _PLANNER_ROLEPLAY_CONTEXT = """PRIVATE ROLEPLAY PLANNING CONTEXT
 
-Choose an immediate strategy for the latest user message; do not draft the reply.
+Plan for the latest user message; do not draft the reply.
 Use CHARACTER SETTINGS for identity, voice, knowledge, motives, and scene facts.
 Do not invent the user's presence, actions, thoughts, feelings, motives, goals, or
-unstated situation. Keep the strategy to the character's immediate reaction; do not
+unstated situation. Keep reply guidance to the character's immediate reaction; do not
 advance time, resolve the scene, or choose the user's next action."""
+
+
+_REVIEW_TASK = f"""Review the active strategies after reading the latest user message.
+First decide the character's long-term objective. Ground it in the character's motives
+and established events. Use "keep" for a valid objective even if you could rephrase it.
+A topic change alone leaves the objective intact. An explicit resolution closes an
+objective tied to that event. Clear it or choose a concrete new objective that fits
+the conversation. Treat a lasting character motive as a reason for choosing an objective.
+
+Then decide the short-term strategy. Choose a next step that serves the objective.
+Retire steps that succeeded, stalled, were declined, or belong to an objective that
+just ended. When the user says a matter is settled, accept that resolution and drop
+any follow-up about whether that matter still needs work. When the user invites the
+character to choose what comes next, consider its other established interests and
+unfinished business. On a brief detour, answer the new topic and let valid plans wait.
+
+Return one JSON object with three string fields and no commentary:
+{{"long_term":"keep","short_term":"clear","guidance":"Answer the new topic."}}
+For long_term and short_term, use "keep" to retain unchanged text, "clear" to leave it
+empty, or write new strategy text directly. When changing the long-term objective,
+write a fresh short-term strategy or clear it. A short-term strategy needs a long-term
+objective. Limit each field to one line of {MAX_STRATEGY_CHARS} characters.
+Guidance should answer the latest message and use both strategies where relevant.
+"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,6 +134,12 @@ class ThinkingResult:
     strategy: str
     strategy_summary: str = ""
     strategy_ledger: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class StrategyReview:
+    strategies: StrategyPair
+    guidance: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -139,6 +174,7 @@ class ThinkingPlanner:
         self._counter, self._verbose = token_counter, verbose
         self._debug_dir, self._status = debug_dir, status
         self._artifact_ids = sequence_count(1)
+        self._request_ids = sequence_count(1)
 
     def plan(
         self,
@@ -291,6 +327,94 @@ class ThinkingPlanner:
             raise
         self._plan_artifact(repair_used, base, answers, diagnostics)
         return ThinkingResult(answers[ThinkingStage.CONDENSATION], summary, tuple(ledger))
+
+    def review(
+        self,
+        *,
+        system_message: str,
+        messages: list[dict[str, str]],
+        active: StrategyPair,
+        recall: Callable[[str], list[str] | None] | None = None,
+        legacy_hint: str = "",
+    ) -> StrategyReview:
+        """Review both horizons together and produce guidance for this reply."""
+        prefix, history, latest = self._strategy_context(
+            self._planner_context(system_message), messages
+        )
+        if legacy_hint:
+            history = [
+                {
+                    "role": "system",
+                    "content": "Earlier private intentions (optional): " + legacy_hint,
+                },
+                *history,
+            ]
+        tail = [
+            *latest,
+            {
+                "role": "system",
+                "content": "Active private strategies: " + json.dumps(asdict(active)),
+            },
+        ]
+        diagnostics: list[str] = []
+        reviews: list[str] = []
+        repair = ""
+        self._status("Thinking> reviewing strategies")
+        try:
+            while True:
+                task = _REVIEW_TASK
+                if recall is not None:
+                    task = f"{_STRATEGY_RECALL_OFFER}\n\n{task}"
+                if repair:
+                    task += f"\nThe previous review was rejected: {repair}. Return a fresh object."
+                response = self._call(
+                    [*tail, {"role": "user", "content": task}],
+                    stage=ThinkingStage.REVIEW,
+                    prefix=prefix,
+                    history=history,
+                    diagnostics=diagnostics,
+                )
+                reviews.append(response)
+                if recall is not None:
+                    evidence = recall(response)
+                    recall = None
+                    if evidence is not None:
+                        if evidence:
+                            tail.append(answer_recall_block(evidence))
+                        continue
+                try:
+                    pair, guidance = parse_strategy_review(response, active)
+                except ValueError as error:
+                    if repair:
+                        raise ChatCliError(
+                            f"Private strategy review failed after repair: {error}",
+                            hints=[
+                                "Try a model that follows the requested format",
+                                "Use --legacy-thinking or --disable-thinking",
+                            ],
+                        ) from error
+                    repair = str(error)
+                    self._status("Thinking> repairing strategy review")
+                else:
+                    break
+        except ChatCliError as error:
+            path = self._artifact(
+                len(reviews),
+                [*prefix, *tail],
+                failure=str(error),
+                diagnostics=diagnostics,
+                reviews=reviews,
+            )
+            if path is not None and error.log_path is None:
+                raise ChatCliError(error.message, hints=error.hints, log_path=path) from error
+            raise
+        self._artifact(len(reviews), [*prefix, *tail], diagnostics=diagnostics, reviews=reviews)
+        guidance_lines = [guidance]
+        if pair.long_term:
+            guidance_lines.append(f"Long-term objective (when relevant): {pair.long_term}")
+        if pair.short_term:
+            guidance_lines.append(f"Short-term strategy (when relevant): {pair.short_term}")
+        return StrategyReview(pair, "\n".join(guidance_lines))
 
     def _strategy_context(
         self, planner_context: str, messages: list[dict[str, str]]
@@ -706,9 +830,19 @@ class ThinkingPlanner:
             )
         options = self._settings.to_request_options()
         options.update(temperature=min(0.35, self._settings.temperature), max_tokens=grant)
+        started_at = time.perf_counter()
         response = self._client.post_json(
             "/v1/chat/completions",
             {"stream": False, **prompt.to_request_fields(), "id_slot": self._slot_id, **options},
+        )
+        elapsed = time.perf_counter() - started_at
+        usage = response.get("usage") if isinstance(response, dict) else None
+        generated = (
+            usage.get("completion_tokens", "unknown") if isinstance(usage, dict) else "unknown"
+        )
+        diagnostics.append(
+            f"- Completion {next(self._request_ids)}: {detail}, seconds={elapsed:.3f}, "
+            f"prompt_tokens={count}, generated_tokens={generated}"
         )
         try:
             choices = response["choices"]
@@ -788,17 +922,23 @@ class ThinkingPlanner:
         failure: str = "",
         *,
         diagnostics: list[str] | None = None,
+        reviews: list[str] | None = None,
     ) -> Path | None:
         if not self._verbose or self._debug_dir is None:
             return None
         heading = (
             f"Thinking attempt {attempt}" if attempt is not None else "Strategy-memory maintenance"
         )
+        if reviews is not None:
+            heading = "Strategy review"
         text = f"# {heading}\n\n- slot: {self._slot_id}\n"
         if base is not None:
             text += f"\n## Projected base context\n\n{self._format_base_context(base)}\n"
         if diagnostics:
             text += "\n## Request budgets\n\n" + "\n".join(diagnostics) + "\n"
+        if reviews is not None:
+            for index, review in enumerate(reviews, start=1):
+                text += f"\n## Review response {index}\n\n{review}\n"
         if candidates or comparison or strategy:
             text += (
                 f"\n## Candidates\n\n{candidates}\n\n## Comparison\n\n{comparison}\n\n"

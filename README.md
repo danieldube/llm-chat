@@ -206,19 +206,25 @@ cat generated/llama-server.log | tail -30  # View errors
 
 ## Private thinking
 
-Chat mode privately plans each reply by generating three immediate strategies, comparing
-them, and sending only a short selected instruction to the visible reply request. Chat
-displays the visible reply, and chat history stores only compact strategy memory from
-the planner. Private thinking is on by
-default for chat and requires two available llama.cpp slots; use `--disable-thinking` to
-restore direct replies. Configure it with `--thinking-prompt`,
-`--thinking-keep-recent-messages`, and `--thinking-max-tokens`. It automatically uses the
-server's per-slot context window. Private thinking falls back to a direct reply if
-planning fails or a guided reply remains malformed after one clean, lower-variance
-format repair.
+Chat mode reviews two private strategies after each user message. The long-term
+strategy is an objective the character chooses from its motives and the established
+conversation. The short-term strategy is a next step that serves that objective.
+The planner can keep, change, or clear either strategy and uses both to guide the
+reply when relevant. An unrelated turn can leave the long-term objective in place.
+
+An accepted guided reply saves the strategy pair with the chat. Older saves start
+with an empty pair. Reopening or switching restores the pair, `/reset` clears it,
+and reply regeneration starts with the pair from before the original reply. A
+failed review or guided reply falls back to a direct reply.
+
+Private thinking is on by default and requires two available llama.cpp slots.
+Use `--legacy-thinking` to select the previous candidate/comparison/condensation
+planner or `--disable-thinking` for direct replies. The planner uses the server's
+per-slot context window. Configure its shared instructions with `--thinking-prompt`
+and its attempt cap with `--thinking-max-tokens`.
 When `--verbose` is enabled, rejected guided replies and repairs are recorded in
 `generated/guided-reply-*.md`; private planner artifacts use `generated/thinking-*.md`.
-Strategy-memory reduction can run on the private slot while input remains editable.
+In legacy mode, strategy-memory reduction can run while input remains editable.
 Chat prepares rolling summary updates after a user message is submitted or when a command requests one.
 
 Private thinking uses its own stage budgets, independent of visible reply settings.
@@ -227,6 +233,7 @@ shows how each request spends that allowance.
 
 | Stage | Request target | Initial minimum | Default attempt cap |
 |---|---:|---:|---:|
+| Strategy review | 256 | 128 | 768 |
 | Candidate generation | 256 | 128 | 768 |
 | Comparison | 256 | 128 | 768 |
 | Strategy condensation | 96 | 48 | 288 |
@@ -243,7 +250,7 @@ These are the request grants with ample context if every preceding response ends
 `finish_reason="length"`. A confirmed `stop` with usable text ends the attempt
 immediately, including on the last grant.
 
-| Override | Candidate generation, comparison, or memory reduction (each) | Strategy condensation |
+| Override | Strategy review, candidate generation, comparison, or memory reduction (each) | Strategy condensation |
 |---|---|---|
 | Unset | 256 + 256 + 256 | 96 + 96 + 96 |
 | 128 | 128 | 96 + 32 |
@@ -269,7 +276,7 @@ maintenance. See [ADR 0018](docs/adrs/0018-bound-private-planning-and-fall-back-
 for the completion and repair rules.
 
 The prompt ceiling is 55% of the discovered per-slot context, rounded down. The planner
-also reserves the applicable minimum output before posting each request. The initial
+also reserves the applicable minimum output before posting each request. In legacy mode, the initial
 condensation projection reserves one request allowance each for candidates and comparison.
 This preserves useful history on ordinary turns. Longer generated text, repair feedback,
 and partial answers can make the actual prompt larger, so the planner measures again and
@@ -278,7 +285,7 @@ the projected history. Continuations can only shorten that attempt's retained hi
 The latest user message and any leading rolling summary supplied by chat remain in the
 foreground prompt.
 
-Foreground planning and background maintenance use the same rendered strategy-memory
+Legacy foreground planning and background maintenance use the same rendered strategy-memory
 ceiling of 15% of the slot, rounded down. Strategy-memory preparation summarizes older strategy ledger
 entries with the prior strategy summary and retains the newest entries. If that exceeds the ceiling,
 it compresses the whole result once more and verifies the size. Each summarization can remove
@@ -290,18 +297,18 @@ before the request, granted output, and failed admissions. The next turn tries p
 thinking again after a direct fallback.
 
 With private thinking enabled, the planner can request recall before it
-generates strategy candidates. Kept evidence then appears in the strategy
-context and in the final answer prompt. If the planner returns candidates
-immediately, chat uses them and skips a separate recall decision. Verbose
+returns its review. Kept evidence appears in the strategy context and final
+answer prompt. A review returned on the first request can be used immediately.
+Legacy mode offers recall during candidate generation. Verbose
 `thinking-*.md` files show any kept recalls in the projected base context.
 
 The planner receives the character settings and behavioral constraints, but not the
 visible reply's `Action`/`Response` template. This prevents the private task from
-competing with the visible output format. Candidate selection explicitly rejects invented
+competing with the visible output format. Legacy candidate selection explicitly rejects invented
 user presence, actions, motives, goals, or unstated situations. Guided replies are
 buffered until their required `Action`/`Response` structure is checked. The check accepts
 ordinary blank-line variation, but rejects repeated labels and rule/format commentary. A failed
-repair uses a direct reply without private guidance. Each planner comparison must state a
+repair uses a direct reply without private guidance. Each legacy planner comparison must state a
 concrete benefit and trade-off for every candidate before selecting one, so it cannot merely
 restate the options.
 

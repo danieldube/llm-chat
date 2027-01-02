@@ -14,6 +14,7 @@ import re
 import string
 import sys
 import time
+from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
@@ -55,6 +56,7 @@ from llm_chat.recall import (
     turn_texts,
 )
 from llm_chat.status import ChatStatusBar
+from llm_chat.strategies import StrategyPair, StrategyState
 from llm_chat.thinking import ThinkingMemory, ThinkingPlanner
 from llm_chat.timing import StepTimingLogger
 from llm_chat.token_counter import CompletionPrompt, LlamaCppTokenCounter, TokenCounter
@@ -135,6 +137,8 @@ class ChatSession:
         status_bar: ChatStatusBar | None = None,
         recall_archive: RecallArchive | None = None,
         initial_recall: RecallState | None = None,
+        initial_strategies: StrategyState | None = None,
+        review_strategies: bool = False,
     ) -> None:
         self._assets = assets
         self._generation_settings = generation_settings
@@ -179,6 +183,9 @@ class ChatSession:
         self._strategy_ledger = list(initial_strategy_ledger or [])
         self._strategy_summary = initial_strategy_summary.strip()
         self._last_strategy = ""
+        self._strategies = initial_strategies or StrategyState()
+        self._review_strategies = review_strategies
+        self._proposed_strategies: StrategyPair | None = None
         self._status_bar = status_bar or ChatStatusBar()
         self._maintenance_executor = ThreadPoolExecutor(
             max_workers=2,
@@ -238,6 +245,7 @@ class ChatSession:
                     self._conversation_summary = ""
                     self._strategy_ledger = []
                     self._strategy_summary = ""
+                    self._strategies = StrategyState()
                     self._persist_history()
                     needs_full_render = True
                     continue
@@ -288,8 +296,7 @@ class ChatSession:
                 self._messages.append({"role": "assistant", "content": assistant_reply})
                 if self._recall is not None:
                     self._recall.record(user_input, assistant_reply)
-                if self._last_strategy:
-                    self._strategy_ledger.append(self._last_strategy)
+                self._accept_reply_strategy()
                 self._persist_history()
                 self._debug(f"Assistant reply: {assistant_reply}")
                 print()
@@ -305,8 +312,10 @@ class ChatSession:
 
         source_messages = self._snapshot_messages(self._messages)
         thinking_future: Future[ThinkingMemory] | None = None
-        if self._thinking_planner is not None and self._thinking_planner.needs_memory_reduction(
-            self._strategy_ledger
+        if (
+            self._thinking_planner is not None
+            and not self._review_strategies
+            and self._thinking_planner.needs_memory_reduction(self._strategy_ledger)
         ):
             thinking_future = self._maintenance_executor.submit(
                 self._prepare_thinking_compression,
@@ -446,6 +455,47 @@ class ChatSession:
             return "there are no indexed earlier turns"
         return None
 
+    def _plan_reply(
+        self,
+        planner: ThinkingPlanner,
+        system_message: str,
+        conversation: list[dict[str, str]],
+        recall: Callable[[str], list[str] | None] | None,
+    ) -> str:
+        if self._review_strategies:
+            hint = ""
+            if self._strategies == StrategyState():
+                hint = " ".join((self._strategy_summary, *self._strategy_ledger[-1:])).strip()
+            review = planner.review(
+                system_message=system_message,
+                messages=conversation,
+                active=self._strategies.active,
+                recall=recall,
+                legacy_hint=hint[:480],
+            )
+            self._proposed_strategies = review.strategies
+            return review.guidance
+        result = planner.plan(
+            system_message=system_message,
+            messages=conversation,
+            strategy_ledger=self._strategy_ledger,
+            strategy_summary=self._strategy_summary,
+            recall=recall,
+        )
+        self._strategy_ledger = list(result.strategy_ledger)
+        self._strategy_summary = result.strategy_summary
+        return result.strategy
+
+    def _accept_reply_strategy(self) -> None:
+        proposal = self._proposed_strategies if self._last_strategy else None
+        before = self._strategies.active
+        if proposal is not None or self._strategies != StrategyState():
+            self._strategies = StrategyState(
+                active=proposal if proposal is not None else before, previous=before
+            )
+        if self._last_strategy and not self._review_strategies:
+            self._strategy_ledger.append(self._last_strategy)
+
     def _generate_reply(self) -> str:
         with self._step_timing.step("request_reply.total"):
             system_message = self._assets.combined_system_message
@@ -464,14 +514,14 @@ class ChatSession:
                 prior_strategy = self._strategy_ledger, self._strategy_summary
                 used_thinking = False
                 self._last_strategy = ""
+                self._proposed_strategies = None
                 if self._thinking_planner is not None:
                     try:
-                        result = self._thinking_planner.plan(
-                            system_message=system_message,
-                            messages=conversation,
-                            strategy_ledger=self._strategy_ledger,
-                            strategy_summary=self._strategy_summary,
-                            recall=recall_for_strategy if unavailable_reason is None else None,
+                        self._last_strategy = self._plan_reply(
+                            self._thinking_planner,
+                            system_message,
+                            conversation,
+                            recall_for_strategy if unavailable_reason is None else None,
                         )
                     except ChatCliError as error:
                         # Planning is an optional quality enhancement. A malformed
@@ -479,9 +529,6 @@ class ChatSession:
                         # user from receiving the ordinary visible reply.
                         self._debug(f"Private thinking skipped for this turn: {error.message}")
                     else:
-                        self._strategy_ledger = list(result.strategy_ledger)
-                        self._strategy_summary = result.strategy_summary
-                        self._last_strategy = result.strategy
                         used_thinking = True
                     finally:
                         self._status_bar.clear("Thinking")
@@ -510,6 +557,12 @@ class ChatSession:
             try:
                 with self._step_timing.step("request_reply.primary_generation"):
                     try:
+                        capacity = None
+                        if used_thinking and self._review_strategies:
+                            # See ADR 0065 for the visible output reserve.
+                            capacity = self._completion_capacity(payload)
+                            if capacity.output_tokens < self._recall_reply_reserve(payload):
+                                raise ChatCliError("Strategy guidance leaves too little reply room")
                         if (
                             unavailable_reason is None
                             and not used_thinking
@@ -526,7 +579,7 @@ class ChatSession:
                         elif planned_recall is not None:
                             reject_recall_commands = True
                             reply, finish_reason = self._stream_recall_answer(
-                                payload, render=not buffered_reply
+                                payload, render=not buffered_reply, capacity=capacity
                             )
                         else:
                             if self._recall_summary is not None and unavailable_reason is not None:
@@ -534,7 +587,7 @@ class ChatSession:
                                     f"Not sent ({unavailable_reason})"
                                 )
                             reply, finish_reason = self._stream_reply(
-                                payload, render=not buffered_reply
+                                payload, render=not buffered_reply, capacity=capacity
                             )
                     except _RecallAnswerError:
                         # See ADR 0055 for the one ordinary reply attempt.
@@ -2179,7 +2232,14 @@ class ChatSession:
             user = self._messages[-1]["content"]
         self._superseded_turn = recall.position if recall is not None else None
         prior_ledger, prior_summary = list(self._strategy_ledger), self._strategy_summary
-        if self._thinking_planner is not None and self._strategy_ledger:
+        prior_strategies = self._strategies
+        if prior_strategies.previous is not None:
+            self._strategies = StrategyState(prior_strategies.previous, prior_strategies.previous)
+        if (
+            self._thinking_planner is not None
+            and not self._review_strategies
+            and self._strategy_ledger
+        ):
             self._strategy_ledger.pop()
         self._debug("Regenerating last assistant reply")
         print()
@@ -2189,14 +2249,14 @@ class ChatSession:
             # Keep transcript stable if regeneration fails.
             self._messages.append(previous_reply)
             self._strategy_ledger, self._strategy_summary = prior_ledger, prior_summary
+            self._strategies = prior_strategies
             raise
         finally:
             self._superseded_turn = None
         if recall is not None and user:
             recall.record(user, assistant_reply, regenerate=True)
         self._messages.append({"role": "assistant", "content": assistant_reply})
-        if self._last_strategy:
-            self._strategy_ledger.append(self._last_strategy)
+        self._accept_reply_strategy()
         self._persist_history()
         self._debug(f"Assistant reply regenerated: {assistant_reply}")
         print()
@@ -2226,6 +2286,7 @@ class ChatSession:
             self._messages = []
             self._strategy_ledger = []
             self._strategy_summary = ""
+            self._strategies = StrategyState()
             return
         next_chat_id = self._history_repo.create_chat(self._assets.character_name)
         next_lock = self._history_repo.acquire_chat_lock(self._assets.character_name, next_chat_id)
@@ -2237,6 +2298,7 @@ class ChatSession:
         self._conversation_summary = ""
         self._strategy_ledger = []
         self._strategy_summary = ""
+        self._strategies = StrategyState()
         if previous_lock is not None:
             previous_lock.release()
         print(f"Switched to new chat: {self._chat_id}")
@@ -2272,6 +2334,7 @@ class ChatSession:
         self._conversation_summary = state.conversation_summary
         self._strategy_ledger = list(state.strategy_ledger)
         self._strategy_summary = state.strategy_summary
+        self._strategies = state.strategies
         if previous_lock is not None:
             previous_lock.release()
         if self._recall_archive is not None:
@@ -2294,9 +2357,9 @@ class ChatSession:
         )
         state = self._recall
         if state is None:
-            self._history_repo.save_chat(*arguments)
+            self._history_repo.save_chat(*arguments, strategies=self._strategies)
             return
-        self._history_repo.save_chat(*arguments, recall=state)
+        self._history_repo.save_chat(*arguments, recall=state, strategies=self._strategies)
         if (
             self._recall_archive is None
             or not self._recall_archive.model_ready
@@ -2318,7 +2381,7 @@ class ChatSession:
             return
         state.pending.clear()
         state.cleanup = False
-        self._history_repo.save_chat(*arguments, recall=state)
+        self._history_repo.save_chat(*arguments, recall=state, strategies=self._strategies)
 
     def _release_chat_lock(self) -> None:
         """Release the currently held chat lock if present."""

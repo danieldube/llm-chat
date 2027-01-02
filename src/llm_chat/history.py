@@ -19,6 +19,7 @@ from typing import IO, Any
 
 from llm_chat.errors import ChatCliError
 from llm_chat.recall import RecallState
+from llm_chat.strategies import StrategyState
 
 
 @dataclass(frozen=True)
@@ -31,7 +32,7 @@ class ChatSummary:
 
 
 @dataclass(frozen=True)
-class ChatState:
+class ChatState:  # pylint: disable=too-many-instance-attributes
     """Saved conversation state needed to reopen a chat."""
 
     messages: list[dict[str, str]]
@@ -39,6 +40,7 @@ class ChatState:
     strategy_ledger: list[str] = field(default_factory=list)
     strategy_summary: str = ""
     recall: RecallState | None = None
+    strategies: StrategyState = StrategyState()
 
 
 @dataclass
@@ -150,6 +152,7 @@ class ChatHistoryRepository:
         strategy_summary: str = "",
         *,
         recall: RecallState | None = None,
+        strategies: StrategyState | None = None,
     ) -> None:
         """Persist chat transcript and rolling summary to disk."""
         if not _is_valid_chat_id(chat_id):
@@ -173,6 +176,8 @@ class ChatHistoryRepository:
 
         if recall is not None:
             payload["recall"] = asdict(recall)
+        if strategies is not None and strategies != StrategyState():
+            payload["strategies"] = asdict(strategies)
 
         try:
             character_dir = self.resolve_character_dir(character_name)
@@ -272,7 +277,20 @@ class ChatHistoryRepository:
             strategy_ledger=strategy_ledger,
             strategy_summary=strategy_summary,
             recall=self._load_recall_state(payload, path),
+            strategies=self._load_strategy_state(payload, path),
         )
+
+    @staticmethod
+    def _load_strategy_state(payload: dict[str, Any], path: Path) -> StrategyState:
+        if "strategies" not in payload:
+            return StrategyState()
+        try:
+            return StrategyState.from_json(payload["strategies"])
+        except ValueError as error:
+            raise ChatCliError(
+                f"Invalid strategies in {path}: {error}",
+                hints=["Restore a known good copy of this saved chat", "Start a new chat"],
+            ) from error
 
     @staticmethod
     def _load_recall_state(payload: dict[str, Any], path: Path) -> RecallState | None:

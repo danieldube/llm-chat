@@ -10,7 +10,7 @@ for formulas, thresholds, and workflow diagrams.
 | --- | --- |
 | **Interactive chat** | The workflow in which a user exchanges messages with a character and can open, switch, or reset saved chats. |
 | **Chat session** | A running CLI interaction. One session can switch between saved chats. |
-| **Saved chat** | A conversation that can be reopened by chat ID. It stores retained messages, the rolling summary, and private strategy memory when present. Chat IDs are scoped by character. |
+| **Saved chat** | A conversation that can be reopened by chat ID. It stores retained messages, the rolling summary, and private strategies when present. Chat IDs are scoped by character. |
 | **Message** | One entry with a role and text. A user message and an assistant message each count as one when applying a message retention setting. |
 | **Turn** | An exchange initiated by a user message and completed by an assistant reply. A turn can be rejected during preparation. |
 | **Reply** | The assistant's visible answer to a user message, potentially assembled from several completion segments. A **partial reply** is incomplete text that chat can preserve after displaying it if a continuation cannot fit or reaches the continuation limit. |
@@ -53,13 +53,16 @@ for formulas, thresholds, and workflow diagrams.
 
 | Term | Meaning |
 | --- | --- |
-| **Private thinking** | Chat's optional reply planning on a dedicated slot. The planner generates candidate strategies, compares them, and condenses the selected strategy into private guidance. |
+| **Private thinking** | Chat's optional reply planning on a dedicated slot. The planner reviews both strategy horizons to produce private guidance. The legacy planner generates and compares candidates before condensing the selected one. |
+| **Long-term strategy** | The character's current objective across exchanges, grounded in its motives and the established conversation. |
+| **Short-term strategy** | The next step that serves the long-term strategy and suits the current exchange. |
+| **Strategy review** | A bounded private task that decides whether to keep, set, or clear each strategy and provides private guidance for the reply. |
 | **Private guidance** | A short instruction from the planner added to the visible reply prompt. |
 | **Guided reply** | A reply generated with private guidance and checked against the required `Action`/`Response` format. A **direct reply** is generated without private guidance. |
-| **Strategy memory** | The private planner's compact record of earlier strategies. It consists of a **strategy ledger** of retained strategy entries and a **strategy summary** of older entries. |
+| **Strategy memory** | The legacy planner's compact record of earlier strategies. It consists of a **strategy ledger** of retained strategy entries and a **strategy summary** of older entries. |
 | **Strategy-memory reduction** | Updating the strategy summary and retaining recent strategy entries within the planner's memory ceiling. It can run as background maintenance while the user is at the input prompt. |
 | **Background maintenance** | Strategy-memory reduction started while chat waits for input. Its result is applied only if the corresponding state snapshot still matches. |
-| **Planning stage** | One bounded private task. Stages include candidate generation, comparison, strategy condensation, and strategy-memory reduction. |
+| **Planning stage** | One bounded private task. Stages include strategy review, candidate generation, comparison, strategy condensation, and strategy-memory reduction. |
 | **Stage attempt** | One try at completing a planning stage, including its initial request and any continuations. The **attempt cap** is its cumulative output allowance. The **request target** applies to one request within the attempt. |
 | **Prompt ceiling** | The maximum rendered prompt size allowed by a private planning policy. The **strategy-memory ceiling** limits the rendered size of strategy memory separately. |
 | **Format repair** | A bounded retry for completed output that failed format validation. Private planning and guided replies have their own repair rules. |

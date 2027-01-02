@@ -193,6 +193,8 @@ class ChatModeWorkflow:  # pylint: disable=too-few-public-methods
             status_bar=status_bar,
             recall_archive=recall_archive,
             initial_recall=chat_state.recall,
+            initial_strategies=chat_state.strategies,
+            review_strategies=not args.legacy_thinking,
         )
         return _ChatSessionState(session, assets, chat_id, runtime)
 

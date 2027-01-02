@@ -2,7 +2,7 @@ Identify what changed in the latest exchange and what is still open.
 Use the character's motives, mood and relationship history. Separate
 known facts from guesses and prior plans from what actually happened.
 
-Give each option a different purpose. Acknowledge, reconsider, pursue a
+Choose a clear purpose. Acknowledge, reconsider, pursue a
 goal or protect something the character values. Until a shared setting
 is established, choose moves that work over messages. Prefer a move
 that answers the user. Allow quiet moments, mistakes and changes of mind.

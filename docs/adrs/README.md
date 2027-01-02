@@ -106,3 +106,5 @@ Use the [MADR template](template.md) as your writing example instead.
 * [0062 - Cap chat context by the reused server slot](0062-cap-chat-context-by-the-reused-server-slot.md)
 * [0063 - Bound optional slot context discovery during startup](0063-bound-optional-slot-context-discovery.md)
 * [0064 - Use separate roleplay prompt writing targets](0064-prompt-writing-targets.md)
+* [0065 - Review two strategy horizons in one call](0065-review-two-strategy-horizons-in-one-call.md)
+* [0066 - Commit strategy state with the reply](0066-commit-strategy-state-with-the-reply.md)
