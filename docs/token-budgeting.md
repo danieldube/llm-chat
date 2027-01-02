@@ -128,7 +128,7 @@ in the current code. Context discovery follows
 [ADR 0005](adrs/0005-context-window-auto-discovery-after-server-ready.md) and
 [ADR 0062](adrs/0062-cap-chat-context-by-the-reused-server-slot.md).
 
-The current implementation schedules strategy-memory reduction
+Legacy private thinking schedules strategy-memory reduction
 while waiting for input and prepares rolling summary updates after the user
 submits a message.
 [ADR 0014](adrs/0014-background-maintenance-and-chat-status-bar.md) also describes
@@ -136,6 +136,17 @@ speculative conversation summarization. Guided reply format fallback follows
 [ADR 0017](adrs/0017-guided-reply-format-failures-fall-back-to-direct-generation.md).
 
 ## Private thinking
+
+The default planner reviews both strategies in one stage with a 256-token
+request target, 128-token initial minimum, and 768-token default attempt cap.
+Its latest user message, active strategies, rolling summary, and admitted
+recall evidence stay in the rendered planning prompt. It can drop older
+optional history to meet the prompt ceiling. The visible guided reply must
+leave room for 64 output tokens, or the configured maximum if it is smaller.
+When guidance cannot fit, chat falls back to a direct reply.
+
+The candidate, comparison, condensation, and strategy-memory reduction stages
+below apply to `--legacy-thinking`.
 
 Each stage attempt uses the dedicated slot's context window and has its own
 attempt cap. The output grant is the smallest of the stage's request target,

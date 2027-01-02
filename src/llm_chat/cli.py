@@ -251,6 +251,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Disable private thinking and use direct replies",
     )
     parser.add_argument(
+        "--legacy-thinking",
+        action="store_true",
+        help="Use the three-stage private planner and strategy ledger",
+    )
+    parser.add_argument(
         "--thinking-prompt",
         type=Path,
         default=DEFAULT_THINKING_PROMPT_PATH,
@@ -260,7 +265,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--thinking-keep-recent-messages",
         type=positive_int,
         default=DEFAULT_CONTEXT_KEEP_RECENT_MESSAGES,
-        help="Number of recent strategy ledger entries to retain",
+        help="Number of recent strategy ledger entries to retain with --legacy-thinking",
     )
     parser.add_argument(
         "--thinking-max-tokens",

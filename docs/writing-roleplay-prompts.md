@@ -234,9 +234,11 @@ Response: <one to three sentences of dialogue in the character's voice>
 
 ## 3. Write the thinking prompt
 
-The app's private planner generates three options, compares them and condenses
-the selected one into brief guidance. The app supplies the stage formats.
-Use the thinking prompt to explain what makes a choice good.
+The app's private planner reviews the character's long-term objective and
+short-term strategy together, then gives the reply brief private guidance.
+The app supplies the review format. Use the thinking prompt to explain what
+makes a choice good. If you use `--legacy-thinking`, the planner generates
+three options, compares them and condenses the selected one into guidance.
 
 ### Separate the goal from the tactic
 
@@ -259,7 +261,7 @@ relationship history. Identify what changed and what remains unresolved.
 Keep facts separate from suspicions. Never invent the user's situation
 or response.
 
-Give each option a different purpose. Consider what to share or protect.
+Choose a purpose for the exchange. Consider what to share or protect.
 Prefer a move that engages with the user and fits the evidence.
 Allow honest mistakes, quiet moments and unexpected choices.
 
@@ -293,7 +295,8 @@ If the user changes topics, let the unfinished decision wait.
 
 Keep stable traits and formative events in the profile. Let the conversation
 establish new facts. The rolling summary carries older events, disclosures and
-relationship changes. Private strategy memory tracks unfinished intentions.
+relationship changes. The active strategy pair tracks the character's objective
+and next step.
 A plan to tell someone a secret does not mean they have heard it.
 
 The examples use 587 tokens for the character sheet, 262 for the system prompt
@@ -317,7 +320,8 @@ budget below.
 | Request | Example budget with 8,192 tokens per slot |
 | --- | --- |
 | Visible reply | With a chat context limit of 7,000, allow 1,100 for the system prompt and profile, 550 for output, 500 for the rolling summary and 350 for formatting and guidance. That leaves about 4,500 for messages. |
-| Private planning | The prompt ceiling is 4,505. The profile and thinking prompt use about 880. With 1,228 for private strategy memory, 2,397 remain for history, stage instructions, intermediate results and formatting. |
+| Strategy review | The prompt ceiling is 4,505. The profile and thinking prompt use about 880. The rest holds the strategy pair, exchange, review instructions and formatting. |
+| Legacy private planning | The prompt ceiling is 4,505. The profile and thinking prompt use about 880. With 1,228 for private strategy memory, 2,397 remain for history, stage instructions, intermediate results and formatting. |
 
 The visible allowances are estimates. Recall and long messages can use more space.
 The planner can drop older messages to fit. A longer profile costs space in both requests.
@@ -384,7 +388,7 @@ Look for repeated patterns even when the words change.
 | Every pause triggers a complication | Allow silence and ordinary exchanges. |
 | Every move tests trust | Give the character another social motive. Check whether the prior test already settled the issue. |
 
-Inspect the private planning output when available. Do the options differ in purpose?
+Inspect the private planning output when available. Does the next step serve the objective?
 Can you explain a surprising choice from earlier events? Did the planner lose relevant
 messages? If a test fails, revise the section responsible and repeat the same exchange.
 
@@ -396,8 +400,7 @@ reaction. Start with a greeting and at least two brief replies in a fresh chat.
 Unless the user establishes a shared setting, a message exchange gives the
 character room to act without placing the user in the scene.
 
-Read the candidates, comparison, selected private guidance and visible reply
-in order. If the planner treats an ignored question as unfinished business,
+Read the strategy review, private guidance and visible reply in order. If the planner treats an ignored question as unfinished business,
 tell it to set that tactic aside and choose a purpose for the current topic.
 If the guidance respects the user's choices and the reply invents a visit
 anyway, revise the system prompt and replay the opening. Keep any recurring
